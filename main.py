@@ -1,5 +1,5 @@
 import torch
-import IntervalTensor
+import src.IntervalTensor as IntervalTensor
 
 
 def main():
