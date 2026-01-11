@@ -1,6 +1,6 @@
 import torch
 
-from ..src.IntervalTensor import IntervalTensor
+from interval_analysis import IntervalTensor
 
 
 def test_division_with_zero_crossing_returns_infinite_interval():
