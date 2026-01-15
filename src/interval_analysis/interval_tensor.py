@@ -20,6 +20,7 @@ class IntervalTensor:
 
   @staticmethod
   def _inflate(lower, upper):
+    # do we need this? If so, why?
     lower_inf = torch.nextafter(lower, torch.full_like(lower, float("-inf")))
     upper_inf = torch.nextafter(upper, torch.full_like(upper, float("inf")))
     return lower_inf, upper_inf
@@ -40,6 +41,8 @@ class IntervalTensor:
   def __repr__(self):
     return f"IntervalTensor(lower={self.lower}, upper={self.upper})"
 
+    # Inside the IntervalTensor class
+
   def __add__(self, other):
     if isinstance(other, IntervalTensor):
       new_lower = self.lower + other.lower
@@ -56,26 +59,31 @@ class IntervalTensor:
 
   def __sub__(self, other):
     if isinstance(other, IntervalTensor):
-      new_lower = self.lower - other.lower
-      new_upper = self.upper - other.upper
+      new_lower = self.lower - other.upper
+      new_upper = self.upper - other.lower
       new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(new_lower, new_upper)
+      return IntervalTensor(torch.min(new_lower, new_upper), torch.max(new_lower, new_upper))
     elif isinstance(other, (int, float, torch.Tensor)):
       new_lower = self.lower - other
       new_upper = self.upper - other
       new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(new_lower, new_upper)
+      return IntervalTensor(torch.min(new_lower, new_upper), torch.max(new_lower, new_upper))
     else:
       return NotImplemented
 
   def __mul__(self, other):
     if isinstance(other, IntervalTensor):
+      # Implement interval multiplication logic
+      # This is more complex than addition/subtraction
+      # Consider all four products: lower*lower, lower*upper, upper*lower, upper*upper
+      # And take min/max for the new lower/upper bounds
       ll = self.lower * other.lower
       lu = self.lower * other.upper
       ul = self.upper * other.lower
       uu = self.upper * other.upper
       new_lower = torch.min(torch.min(ll, lu), torch.min(ul, uu))
       new_upper = torch.max(torch.max(ll, lu), torch.max(ul, uu))
+      # the above could potentially be optimized by stacking and rowwise min
       new_lower, new_upper = self._inflate(new_lower, new_upper)
       return IntervalTensor(new_lower, new_upper)
     elif isinstance(other, (int, float, torch.Tensor)):
@@ -109,3 +117,9 @@ class IntervalTensor:
     uu = torch.max(torch.abs(self.lower), torch.abs(self.upper))
     ll, uu = self._inflate(ll, uu)
     return IntervalTensor(ll, uu)
+  # ... other methods for arithmetic operations
+
+
+# also figure out how to add float + IntervalTensor (above we implement IntervalTensor + float (l. 51))
+
+# also make lower and upper two columns in one tensor and select the columns using slicing
