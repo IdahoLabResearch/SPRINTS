@@ -2,124 +2,290 @@ import torch
 
 
 class IntervalTensor:
-  """Interval-valued tensor with outward-rounded arithmetic in float64."""
-  def __init__(self, lower, upper):
-    if not isinstance(lower, torch.Tensor) or not isinstance(upper, torch.Tensor):
-      raise TypeError("Lower and upper bounds must be PyTorch Tensors.")
-    if lower.shape != upper.shape:
-      raise ValueError("Lower and upper bound tensors must have the same shape.")
-    if lower.dtype != torch.float64:
-      lower = lower.to(dtype=torch.float64)
-    if upper.dtype != torch.float64:
-      upper = upper.to(dtype=torch.float64)
-    if torch.any(lower > upper):
-      raise ValueError("Lower bounds must be less than or equal to upper bounds.")
+    """Interval-valued tensor with outward-rounded arithmetic.
 
-    self.lower = lower
-    self.upper = upper
+    In interval arithmetic, each operation must return bounds that *contain* the
+    mathematically exact (real) result.
 
-  @staticmethod
-  def _inflate(lower, upper):
-    # do we need this? If so, why?
-    lower_inf = torch.nextafter(lower, torch.full_like(lower, float("-inf")))
-    upper_inf = torch.nextafter(upper, torch.full_like(upper, float("inf")))
-    return lower_inf, upper_inf
+    PyTorch floating-point ops are rounded-to-nearest, so naive formulas can
+    produce bounds that accidentally exclude the true result. This class uses
+    `torch.nextafter` to implement *outward rounding*:
 
-  @staticmethod
-  def _reciprocal_interval(lower, upper):
-    zero_crossing = (lower <= 0) & (upper >= 0)
-    reciprocal_lower = torch.reciprocal(lower)
-    reciprocal_upper = torch.reciprocal(upper)
-    new_lower = torch.minimum(reciprocal_lower, reciprocal_upper)
-    new_upper = torch.maximum(reciprocal_lower, reciprocal_upper)
-    neg_inf = torch.full_like(new_lower, float("-inf"))
-    pos_inf = torch.full_like(new_upper, float("inf"))
-    new_lower = torch.where(zero_crossing, neg_inf, new_lower)
-    new_upper = torch.where(zero_crossing, pos_inf, new_upper)
-    return IntervalTensor._inflate(new_lower, new_upper)
+      - lower bounds are nudged toward -inf (round-down surrogate)
+      - upper bounds are nudged toward +inf (round-up surrogate)
 
-  def __repr__(self):
-    return f"IntervalTensor(lower={self.lower}, upper={self.upper})"
+    Notes
+    -----
+    * All bounds are stored as float64 for tighter ulp spacing.
+    * This is a conservative approach. True directed rounding modes are not
+      generally exposed per-op in PyTorch, so `nextafter` is a practical proxy.
+    """
 
-    # Inside the IntervalTensor class
+    def __init__(self, lower: torch.Tensor, upper: torch.Tensor):
+        if not isinstance(lower, torch.Tensor) or not isinstance(upper, torch.Tensor):
+            raise TypeError("Lower and upper bounds must be PyTorch Tensors.")
+        if lower.shape != upper.shape:
+            raise ValueError("Lower and upper bound tensors must have the same shape.")
 
-  def __add__(self, other):
-    if isinstance(other, IntervalTensor):
-      new_lower = self.lower + other.lower
-      new_upper = self.upper + other.upper
-      new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(new_lower, new_upper)
-    elif isinstance(other, (int, float, torch.Tensor)):
-      new_lower = self.lower + other
-      new_upper = self.upper + other
-      new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(new_lower, new_upper)
-    else:
-      return NotImplemented
+        # Store in float64 to reduce rounding error and ensure nextafter exists.
+        if lower.dtype != torch.float64:
+            lower = lower.to(dtype=torch.float64)
+        if upper.dtype != torch.float64:
+            upper = upper.to(dtype=torch.float64)
 
-  def __sub__(self, other):
-    if isinstance(other, IntervalTensor):
-      new_lower = self.lower - other.upper
-      new_upper = self.upper - other.lower
-      new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(torch.min(new_lower, new_upper), torch.max(new_lower, new_upper))
-    elif isinstance(other, (int, float, torch.Tensor)):
-      new_lower = self.lower - other
-      new_upper = self.upper - other
-      new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(torch.min(new_lower, new_upper), torch.max(new_lower, new_upper))
-    else:
-      return NotImplemented
+        if torch.any(lower > upper):
+            raise ValueError("Lower bounds must be <= upper bounds.")
 
-  def __mul__(self, other):
-    if isinstance(other, IntervalTensor):
-      # Implement interval multiplication logic
-      # This is more complex than addition/subtraction
-      # Consider all four products: lower*lower, lower*upper, upper*lower, upper*upper
-      # And take min/max for the new lower/upper bounds
-      ll = self.lower * other.lower
-      lu = self.lower * other.upper
-      ul = self.upper * other.lower
-      uu = self.upper * other.upper
-      new_lower = torch.min(torch.min(ll, lu), torch.min(ul, uu))
-      new_upper = torch.max(torch.max(ll, lu), torch.max(ul, uu))
-      # the above could potentially be optimized by stacking and rowwise min
-      new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(new_lower, new_upper)
-    elif isinstance(other, (int, float, torch.Tensor)):
-      other_tensor = other
-      if not isinstance(other, torch.Tensor):
-        other_tensor = torch.tensor(other, dtype=self.lower.dtype, device=self.lower.device)
-      ll = self.lower * other_tensor
-      uu = self.upper * other_tensor
-      new_lower = torch.minimum(ll, uu)
-      new_upper = torch.maximum(ll, uu)
-      new_lower, new_upper = self._inflate(new_lower, new_upper)
-      return IntervalTensor(new_lower, new_upper)
-    else:
-      return NotImplemented
+        self.lower = lower
+        self.upper = upper
 
-  def __truediv__(self, other):
-    if isinstance(other, IntervalTensor):
-      reciprocal_lower, reciprocal_upper = self._reciprocal_interval(other.lower, other.upper)
-      return self * IntervalTensor(reciprocal_lower, reciprocal_upper)
-    elif isinstance(other, (int, float, torch.Tensor)):
-      other_tensor = other
-      if not isinstance(other, torch.Tensor):
-        other_tensor = torch.tensor(other, dtype=self.lower.dtype, device=self.lower.device)
-      reciprocal_lower, reciprocal_upper = self._reciprocal_interval(other_tensor, other_tensor)
-      return self * IntervalTensor(reciprocal_lower, reciprocal_upper)
-    else:
-      return NotImplemented
+    # -------------------------
+    # Outward rounding helpers
+    # -------------------------
+    @staticmethod
+    def _down(x: torch.Tensor) -> torch.Tensor:
+        """One-ulp step toward -inf (proxy for round-down)."""
+        return torch.nextafter(x, torch.full_like(x, float("-inf")))
 
-  def __abs__(self):
-    ll = torch.min(torch.abs(self.lower), torch.abs(self.upper))
-    uu = torch.max(torch.abs(self.lower), torch.abs(self.upper))
-    ll, uu = self._inflate(ll, uu)
-    return IntervalTensor(ll, uu)
-  # ... other methods for arithmetic operations
+    @staticmethod
+    def _up(x: torch.Tensor) -> torch.Tensor:
+        """One-ulp step toward +inf (proxy for round-up)."""
+        return torch.nextafter(x, torch.full_like(x, float("inf")))
+
+    @classmethod
+    def _inflate(
+        cls, lower: torch.Tensor, upper: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Outward-round both bounds.
+
+        Kept for readability in simple ops (add/sub). Prefer `_down/_up` when you
+        need to outward-round *candidates* before a min/max reduction.
+        """
+        return cls._down(lower), cls._up(upper)
+
+    @staticmethod
+    def _as_tensor_like(x, like: torch.Tensor) -> torch.Tensor:
+        """Convert Python number / tensor to a tensor on the same device/dtype as `like`."""
+        if isinstance(x, torch.Tensor):
+            return x.to(dtype=like.dtype, device=like.device)
+        return torch.tensor(x, dtype=like.dtype, device=like.device)
+
+    @staticmethod
+    def _nan_to_infs(x: torch.Tensor, for_lower: bool) -> torch.Tensor:
+        """Replace NaNs with signed infinities to keep results conservative.
+
+        NaNs can appear from indeterminate forms like 0 * inf when the inputs
+        already contain infinities (e.g., via reciprocal intervals).
+        """
+        if not torch.isnan(x).any():
+            return x
+        inf = float("-inf") if for_lower else float("inf")
+        return torch.where(torch.isnan(x), torch.full_like(x, inf), x)
+
+    # -------------------------
+    # Core interval operations
+    # -------------------------
+    @classmethod
+    def _reciprocal_interval(
+        cls, lower: torch.Tensor, upper: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute an outward-rounded reciprocal interval for [lower, upper].
+
+        If the interval strictly spans 0 (lower < 0 < upper) the true reciprocal
+        is not a single interval (it's a union), so we conservatively return
+        [-inf, +inf]. If the interval touches 0 on one side, we return a one-sided
+        unbounded interval (more precise than [-inf, inf]).
+        """
+        # Shape/dtype/device are inherited from inputs.
+        neg_inf = torch.full_like(lower, float("-inf"))
+        pos_inf = torch.full_like(upper, float("inf"))
+
+        # Cases:
+        # 1) strictly spans zero: lower < 0 < upper  -> [-inf, +inf]
+        spans_zero = (lower < 0) & (upper > 0)
+        # 2) touches zero on left: lower == 0 < upper -> [1/upper, +inf]
+        touches_left = (lower == 0) & (upper > 0)
+        # 3) touches zero on right: lower < 0 == upper -> [-inf, 1/lower]
+        touches_right = (lower < 0) & (upper == 0)
+        # 4) exactly zero: lower == 0 == upper -> [-inf, +inf]
+        exactly_zero = (lower == 0) & (upper == 0)
+        # 5) no zero in interval (safe reciprocal)
+        safe = ~(spans_zero | touches_left | touches_right | exactly_zero)
+
+        # Default outputs
+        out_lower = torch.empty_like(lower)
+        out_upper = torch.empty_like(upper)
+
+        # Safe case: compute both endpoints and take min/max.
+        if torch.any(safe):
+            rl = torch.reciprocal(lower)
+            ru = torch.reciprocal(upper)
+            lo = torch.minimum(rl, ru)
+            hi = torch.maximum(rl, ru)
+            out_lower = torch.where(safe, cls._down(lo), out_lower)
+            out_upper = torch.where(safe, cls._up(hi), out_upper)
+
+        # Touching zero on the left: [0, u], u>0 -> [1/u, +inf]
+        if torch.any(touches_left):
+            lo = torch.reciprocal(upper)
+            out_lower = torch.where(touches_left, cls._down(lo), out_lower)
+            out_upper = torch.where(touches_left, pos_inf, out_upper)
+
+        # Touching zero on the right: [l, 0], l<0 -> [-inf, 1/l]
+        if torch.any(touches_right):
+            hi = torch.reciprocal(lower)
+            out_lower = torch.where(touches_right, neg_inf, out_lower)
+            out_upper = torch.where(touches_right, cls._up(hi), out_upper)
+
+        # Spanning or exactly zero -> [-inf, +inf]
+        bad = spans_zero | exactly_zero
+        if torch.any(bad):
+            out_lower = torch.where(bad, neg_inf, out_lower)
+            out_upper = torch.where(bad, pos_inf, out_upper)
+
+        return out_lower, out_upper
+
+    def __repr__(self) -> str:
+        return f"IntervalTensor(lower={self.lower}, upper={self.upper})"
+
+    # -------------------------
+    # Arithmetic dunder methods
+    # -------------------------
+    def __add__(self, other):
+        if isinstance(other, IntervalTensor):
+            lo = self._down(self.lower + other.lower)
+            hi = self._up(self.upper + other.upper)
+            return IntervalTensor(lo, hi)
+
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            lo = self._down(self.lower + t)
+            hi = self._up(self.upper + t)
+            return IntervalTensor(lo, hi)
+
+        return NotImplemented
+
+    def __radd__(self, other):
+        # commutative
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        if isinstance(other, IntervalTensor):
+            lo = self._down(self.lower - other.upper)
+            hi = self._up(self.upper - other.lower)
+            return IntervalTensor(lo, hi)
+
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            lo = self._down(self.lower - t)
+            hi = self._up(self.upper - t)
+            return IntervalTensor(lo, hi)
+
+        return NotImplemented
+
+    def __rsub__(self, other):
+        # other - self
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            lo = self._down(t - self.upper)
+            hi = self._up(t - self.lower)
+            return IntervalTensor(lo, hi)
+        return NotImplemented
+
+    def __mul__(self, other):
+        if isinstance(other, IntervalTensor):
+            # Important: outward-round each candidate BEFORE min/max reduction.
+            ll = self.lower * other.lower
+            lu = self.lower * other.upper
+            ul = self.upper * other.lower
+            uu = self.upper * other.upper
+
+            # Make indeterminate forms conservative.
+            ll_lo = self._nan_to_infs(self._down(ll), for_lower=True)
+            lu_lo = self._nan_to_infs(self._down(lu), for_lower=True)
+            ul_lo = self._nan_to_infs(self._down(ul), for_lower=True)
+            uu_lo = self._nan_to_infs(self._down(uu), for_lower=True)
+
+            ll_hi = self._nan_to_infs(self._up(ll), for_lower=False)
+            lu_hi = self._nan_to_infs(self._up(lu), for_lower=False)
+            ul_hi = self._nan_to_infs(self._up(ul), for_lower=False)
+            uu_hi = self._nan_to_infs(self._up(uu), for_lower=False)
+
+            cands_lo = torch.stack([ll_lo, lu_lo, ul_lo, uu_lo], dim=0)
+            cands_hi = torch.stack([ll_hi, lu_hi, ul_hi, uu_hi], dim=0)
+            lo = torch.min(cands_lo, dim=0).values
+            hi = torch.max(cands_hi, dim=0).values
+            return IntervalTensor(lo, hi)
+
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            p1 = self.lower * t
+            p2 = self.upper * t
+            p1_lo = self._nan_to_infs(self._down(p1), for_lower=True)
+            p2_lo = self._nan_to_infs(self._down(p2), for_lower=True)
+            p1_hi = self._nan_to_infs(self._up(p1), for_lower=False)
+            p2_hi = self._nan_to_infs(self._up(p2), for_lower=False)
+            lo = torch.minimum(p1_lo, p2_lo)
+            hi = torch.maximum(p1_hi, p2_hi)
+            return IntervalTensor(lo, hi)
+
+        return NotImplemented
+
+    def __rmul__(self, other):
+        # commutative
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        if isinstance(other, IntervalTensor):
+            rlo, rhi = self._reciprocal_interval(other.lower, other.upper)
+            return self * IntervalTensor(rlo, rhi)
+
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            rlo, rhi = self._reciprocal_interval(t, t)
+            return self * IntervalTensor(rlo, rhi)
+
+        return NotImplemented
+
+    def __rtruediv__(self, other):
+        # other / self
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            rlo, rhi = self._reciprocal_interval(self.lower, self.upper)
+            return IntervalTensor(t, t) * IntervalTensor(rlo, rhi)
+        return NotImplemented
+
+    def __abs__(self):
+        # |[l,u]| is always nonnegative. If the interval crosses 0, the true lower
+        # bound is exactly 0, so we keep it at 0 (instead of stepping below 0).
+        crosses_zero = (self.lower <= 0) & (self.upper >= 0)
+
+        abs_l = torch.abs(self.lower)
+        abs_u = torch.abs(self.upper)
+
+        lo_safe = torch.minimum(abs_l, abs_u)
+        lo = torch.where(
+            crosses_zero, torch.zeros_like(self.lower), self._down(lo_safe)
+        )
+        hi = self._up(torch.maximum(abs_l, abs_u))
+        return IntervalTensor(lo, hi)
+
+    # -------------------------
+    # Convenience properties
+    # -------------------------
+    @property
+    def width(self) -> torch.Tensor:
+        return self.upper - self.lower
+
+    @property
+    def midpoint(self) -> torch.Tensor:
+        return (self.lower + self.upper) / 2.0
 
 
-# also figure out how to add float + IntervalTensor (above we implement IntervalTensor + float (l. 51))
-
-# also make lower and upper two columns in one tensor and select the columns using slicing
+"""
+TODO :
+- do we need _inflate? If so, why?
+- ... other methods for arithmetic operations
+- also figure out how to add float + IntervalTensor (above we implement IntervalTensor + float (l. 51))
+- also make lower and upper two columns in one tensor and select the columns using slicing
+"""
