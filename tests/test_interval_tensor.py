@@ -203,3 +203,46 @@ def test_scalar_division_by_zero_expands_interval():
     assert torch.isinf(result.upper).all()
     assert (result.lower < 0).all()
     assert (result.upper > 0).all()
+def test_cost_functions():
+        '''
+        This function tests a variety of linear, nonlinear, and bilinear cost functions
+        The true global minima are known.
+        '''
+        X = IntervalTensor(torch.tensor([-1.0, 1.0]), torch.tensor([1.0, 2.0]))
+        Y = IntervalTensor(torch.tensor([-1.5, -2.0]), torch.tensor([0.5, 0.5]))
+        Z = IntervalTensor(torch.tensor([torch.pi,1.]),torch.tensor([3*torch.pi/2,2.]))
+        W = IntervalTensor(torch.tensor([0,1.]),torch.tensor([3*torch.pi/2,2.]))
+        T = IntervalTensor(torch.tensor([-torch.pi,1.]),torch.tensor([3*torch.pi,2.]))
+        def linear_cost(x,y,z,w,t):
+        #The true global minimum is at [-2.5, 2]
+            return x + y + z + w + t
+        def quadratic_cost_one(x,y,z,w,t):
+            # Global minimum should be at [pi**2, 4]
+            return x**2 + y**2 + z**2 + w**2 + t**2
+        def quadratic_cost_two(x,y,z,w,t):
+            # Global minimum should be at [0, 16]
+            return (x + y + z + w + t)**2
+        def inverse_cost_one(x,y,z,w,t):
+            # Global minimum should be at [ 1/ (1.5 + 6pi)**2, 1/(8.5)**2]
+            return (x + y + z + w + t)**-2
+        def inverse_cost_two(x,y,z,w,t):
+            # Global minimum should be at [-inf, -inf]
+            return x**-1 + y**-1 + z**-1 + w**-1 + t**-1
+        def trig_cost(x,y,z,w,t):
+            # Global minimum should be at [-inf, -.4399]
+            return (x.__sin__() + y.__cos__() + z.__sin__()/z.__cos__())/(w + t)**2
+        def bilinear_cost_one(x,y,z,w,t):
+            # Global Minimum should be at [-81pi**3/8, -32]
+            return x*y*z*w*t
+        def bilinear_cost_two(x,y,z,w,t):
+            # Global Minimum should be at [0,0]
+            return x**2*y**2*z**2*w**2*t**2
+        functions = [linear_cost,quadratic_cost_one,quadratic_cost_two,inverse_cost_one,inverse_cost_two,trig_cost,bilinear_cost_one,bilinear_cost_two]
+        bounds = [torch.tensor([-2.5,2],dtype = torch.float64),torch.tensor([torch.pi**2,4],dtype = torch.float64),torch.tensor([0,16],dtype = torch.float64),torch.tensor([1/(1.5+6*torch.pi)**2,1/(8.5)**2],dtype = torch.float64),torch.tensor([float("-inf"),float("-inf")],dtype = torch.float64),torch.tensor([float("-inf"),torch.tensor(-.4399)],dtype = torch.float64),torch.tensor([-81*torch.pi**3/8,-32],dtype = torch.float64),torch.tensor([0,0],dtype = torch.float64)]
+        for func,bound in zip(functions,bounds):
+            #print(bound)
+            res_cost = func(X,Y,Z,W,T)
+            #print(res_cost.lower[0] - bound[0])
+            okay = (res_cost.lower <= bound) & (bound <= res_cost.upper)
+            print(okay)
+            assert(torch.all(okay) | torch.allclose(res_cost.lower[0], bound[0]))

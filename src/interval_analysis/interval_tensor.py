@@ -1,6 +1,16 @@
 import torch
+import math
+# from torch import __sin__ as sin
+from typing import Any, Dict, Callable,Tuple
+_TORCH_DISPATCH: Dict[Callable[..., Any], Callable[..., Any]] = {}
+def implements(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator to register an IntervalTensor implementation for a torch function."""
 
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        _TORCH_DISPATCH[torch_func] = fn
+        return fn
 
+    return decorator
 class IntervalTensor:
     """Interval-valued tensor with outward-rounded arithmetic.
 
@@ -38,10 +48,64 @@ class IntervalTensor:
 
         self.lower = lower
         self.upper = upper
+    @classmethod
+    def __torch_function__(
+        cls,
+        func: Callable[..., Any],
+        types: Tuple[type, ...],
+        args: Tuple[Any, ...] = (),
+        kwargs: Dict[str, Any] = None,
+    ):
+        if kwargs is None:
+            kwargs = {}
 
+        # Refuse `out=` for now to avoid view/in-place aliasing surprises.
+        if "out" in kwargs and kwargs["out"] is not None:
+            return NotImplemented
+
+        impl = _TORCH_DISPATCH.get(func)
+        if impl is None:
+            return NotImplemented
+        return impl(*args, **kwargs)
+    @classmethod
+    def from_packed(cls, packed: torch.Tensor, *, dim: int = -1) -> "IntervalTensor":
+        """Create an IntervalTensor from a packed tensor.
+
+        Parameters
+        ----------
+        packed:
+            Tensor containing both bounds.
+        dim:
+            Which dimension indexes bounds (must have size 2). Default -1.
+
+        Returns
+        -------
+        IntervalTensor
+            New interval with the bounds dimension removed.
+        """
+        if not isinstance(packed, torch.Tensor):
+            raise TypeError("packed must be a torch.Tensor")
+        if packed.ndim == 0:
+            raise ValueError("packed must have at least 1 dimension")
+
+        dim = dim if dim >= 0 else packed.ndim + dim
+        if dim < 0 or dim >= packed.ndim:
+            raise ValueError("dim out of range")
+        if packed.shape[dim] != 2:
+            raise ValueError(f"packed.shape[{dim}] must be 2 (got {packed.shape[dim]})")
+
+        p = torch.movedim(packed, dim, -1)
+        lo = p[..., 0].contiguous()
+        hi = p[..., 1].contiguous()
+        return cls(lo, hi)
+
+    def packed(self, *, dim: int = -1) -> torch.Tensor:
+        """Return a packed tensor containing both bounds (copies data)."""
+        return torch.stack([self.lower, self.upper], dim=dim)
     # -------------------------
     # Outward rounding helpers
     # -------------------------
+    
     @staticmethod
     def _down(x: torch.Tensor) -> torch.Tensor:
         """One-ulp step toward -inf (proxy for round-down)."""
@@ -244,7 +308,16 @@ class IntervalTensor:
             t = self._as_tensor_like(other, self.lower)
             rlo, rhi = self._reciprocal_interval(t, t)
             return self * IntervalTensor(rlo, rhi)
+        return NotImplemented
+    def __floordiv__(self,other):
+        if isinstance(other, IntervalTensor):
+            rlo, rhi = self._reciprocal_interval(other.lower, other.upper)
+            return torch.floor(self * IntervalTensor(rlo, rhi))
 
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = self._as_tensor_like(other, self.lower)
+            rlo, rhi = self._reciprocal_interval(t, t)
+            return torch.floor(self * IntervalTensor(rlo, rhi))
         return NotImplemented
 
     def __rtruediv__(self, other):
@@ -254,12 +327,309 @@ class IntervalTensor:
             rlo, rhi = self._reciprocal_interval(self.lower, self.upper)
             return IntervalTensor(t, t) * IntervalTensor(rlo, rhi)
         return NotImplemented
+    
+    def __pow__(self,other):
+        '''
+        Returns the exponentiation of an interval [lower, upper]
+        
+        :param self: Description
+        :param other: the power we must take the interval to
+        Note that we cannot exponentiate intervals that touch 0 with negative powers. Hence, we return [upper],[inf]
+        '''
+        if isinstance(other,IntervalTensor):
+            return NotImplemented
+        crosses_zero = (self.lower < 0) & (self.upper > 0)
+        #touches_left = (self.lower < 0) & (self.upper == 0)
+        #touches_right = (self.lower == 0) & (self.upper > 0)
+        if other < 0:
+            rlo = abs(self.lower)
+            rhi = abs(self.upper)
+            tmp = rlo
+            rlo = torch.where(rlo < rhi,rhi,rlo)
+            rhi = torch.where(rlo == rhi, tmp,rhi)
+            rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
+            #print(rlo,rhi)
+            rlo = torch.where(crosses_zero,torch.full_like(rlo,float("-inf")),rlo)
+            #rlo = torch.where(touches_left,torch.full_like(rlo,float("-inf")),rlo)
+            #rlo = torch.where(touches_right,torch.full_like(rlo,float("-inf")),rlo)
+            return IntervalTensor(rlo,rhi)
+        elif other >= 0:
+            rlo = abs(self.lower)
+            rhi = abs(self.upper)
+            tmp = rlo
+            rlo = torch.where(rlo > rhi, rhi, rlo)
+            rhi = torch.where(rlo == rhi, tmp, rhi)
+            rlo = torch.where(crosses_zero,torch.zeros_like(rlo),rlo)
+            rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
+            return IntervalTensor(rlo,rhi)
+        return NotImplemented
+    @staticmethod
+    def _contains_shifted_period_points(lo: torch.Tensor, hi: torch.Tensor, *, shift: float, period: float) -> torch.Tensor:
+        """Return mask where [lo,hi] contains a point of the form shift + k*period."""
+        # For finite bounds, existence <=> ceil((lo - shift)/period) <= floor((hi - shift)/period)
+        p = torch.full_like(lo, period)
+        s = torch.full_like(lo, shift)
+        k_min = torch.ceil((lo - s) / p)
+        k_max = torch.floor((hi - s) / p)
+        return k_min <= k_max
 
+    def sin(self) -> "IntervalTensor":
+        lo = self.lower
+        hi = self.upper
+
+        # Non-finite => conservative full range.
+        nonfinite = (~torch.isfinite(lo)) | (~torch.isfinite(hi))
+
+        period = 2.0 * math.pi
+        full_cycle = (hi - lo) >= period
+
+        s_lo = torch.sin(lo)
+        s_hi = torch.sin(hi)
+        out_lo = self._down(torch.minimum(s_lo, s_hi))
+        out_hi = self._up(torch.maximum(s_lo, s_hi))
+
+        # If interval spans an entire cycle, range is [-1, 1].
+        if torch.any(full_cycle | nonfinite):
+            out_lo = torch.where(full_cycle | nonfinite, torch.full_like(out_lo, -1.0), out_lo)
+            out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
+
+        # Otherwise check for extrema crossings.
+        mask = ~(full_cycle | nonfinite)
+        if torch.any(mask):
+            # max at pi/2 + 2pi*k
+            has_max = self._contains_shifted_period_points(lo, hi, shift=math.pi / 2.0, period=period)
+            # min at 3pi/2 + 2pi*k
+            has_min = self._contains_shifted_period_points(lo, hi, shift=3.0 * math.pi / 2.0, period=period)
+
+            out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
+            out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
+
+        # Clamp to range to avoid nextafter overshooting.
+        out_lo = torch.clamp(out_lo, min=-1.0, max=1.0)
+        out_hi = torch.clamp(out_hi, min=-1.0, max=1.0)
+        return IntervalTensor(out_lo, out_hi)
+
+    def cos(self) -> "IntervalTensor":
+        lo = self.lower
+        hi = self.upper
+
+        nonfinite = (~torch.isfinite(lo)) | (~torch.isfinite(hi))
+
+        period = 2.0 * math.pi
+        full_cycle = (hi - lo) >= period
+
+        c_lo = torch.cos(lo)
+        c_hi = torch.cos(hi)
+        out_lo = self._down(torch.minimum(c_lo, c_hi))
+        out_hi = self._up(torch.maximum(c_lo, c_hi))
+
+        if torch.any(full_cycle | nonfinite):
+            out_lo = torch.where(full_cycle | nonfinite, torch.full_like(out_lo, -1.0), out_lo)
+            out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
+
+        mask = ~(full_cycle | nonfinite)
+        if torch.any(mask):
+            # max at 0 + 2pi*k
+            has_max = self._contains_shifted_period_points(lo, hi, shift=0.0, period=period)
+            # min at pi + 2pi*k
+            has_min = self._contains_shifted_period_points(lo, hi, shift=math.pi, period=period)
+
+            out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
+            out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
+
+        out_lo = torch.clamp(out_lo, min=-1.0, max=1.0)
+        out_hi = torch.clamp(out_hi, min=-1.0, max=1.0)
+        return IntervalTensor(out_lo, out_hi)
+    def floor(self) -> "IntervalTensor":
+        lo = torch.floor(self.lower)
+        hi = torch.floor(self.upper)
+        return IntervalTensor(lo,hi)
+    def exp(self) -> "IntervalTensor":
+        lo = self._down(torch.exp(self.lower))
+        hi = self._up(torch.exp(self.upper))
+        return IntervalTensor(lo, hi)
+
+    def tanh(self) -> "IntervalTensor":
+        lo = self._down(torch.tanh(self.lower))
+        hi = self._up(torch.tanh(self.upper))
+        return IntervalTensor(lo, hi)
+
+    def log(self) -> "IntervalTensor":
+        lo_in = self.lower
+        hi_in = self.upper
+
+        neg_inf = torch.full_like(lo_in, float("-inf"))
+        pos_inf = torch.full_like(hi_in, float("inf"))
+
+        # If upper <= 0, log has no real values -> represent as unbounded.
+        all_nonpos = hi_in <= 0
+
+        # If lower <= 0 < upper, range is (-inf, log(upper)].
+        crosses_zero = (lo_in <= 0) & (hi_in > 0)
+
+        safe = lo_in > 0
+
+        out_lo = torch.empty_like(lo_in)
+        out_hi = torch.empty_like(hi_in)
+
+        if torch.any(safe):
+            out_lo = torch.where(safe, self._down(torch.log(lo_in)), out_lo)
+            out_hi = torch.where(safe, self._up(torch.log(hi_in)), out_hi)
+
+        if torch.any(crosses_zero):
+            out_lo = torch.where(crosses_zero, neg_inf, out_lo)
+            out_hi = torch.where(crosses_zero, self._up(torch.log(hi_in)), out_hi)
+
+        if torch.any(all_nonpos):
+            out_lo = torch.where(all_nonpos, neg_inf, out_lo)
+            out_hi = torch.where(all_nonpos, pos_inf, out_hi)
+
+        return IntervalTensor(out_lo, out_hi)
+
+    def sqrt(self) -> "IntervalTensor":
+        lo_in = self.lower
+        hi_in = self.upper
+
+        neg_inf = torch.full_like(lo_in, float("-inf"))
+        pos_inf = torch.full_like(hi_in, float("inf"))
+
+        all_neg = hi_in < 0
+        crosses_zero = (lo_in < 0) & (hi_in >= 0)
+        safe = lo_in >= 0
+
+        out_lo = torch.empty_like(lo_in)
+        out_hi = torch.empty_like(hi_in)
+
+        if torch.any(safe):
+            out_lo = torch.where(safe, self._down(torch.sqrt(lo_in)), out_lo)
+            out_hi = torch.where(safe, self._up(torch.sqrt(hi_in)), out_hi)
+
+        if torch.any(crosses_zero):
+            # sqrt([l,u]) with l<0<u => [0, sqrt(u)]
+            out_lo = torch.where(crosses_zero, torch.zeros_like(out_lo), out_lo)
+            out_hi = torch.where(crosses_zero, self._up(torch.sqrt(hi_in)), out_hi)
+
+        if torch.any(all_neg):
+            out_lo = torch.where(all_neg, neg_inf, out_lo)
+            out_hi = torch.where(all_neg, pos_inf, out_hi)
+
+        return IntervalTensor(out_lo, out_hi)
+
+    @implements(torch.sin)
+    def _torch_sin(x: Any, *args, **kwargs):
+        return _require_interval(x).sin()
+    @implements(torch.floor)
+    def _torch_floor(x: Any, *args, **kwargs):
+        return _require_interval(x).floor()
+
+    @implements(torch.cos)
+    def _torch_cos(x: Any, *args, **kwargs):
+        return _require_interval(x).cos()
+
+
+    @implements(torch.exp)
+    def _torch_exp(x: Any, *args, **kwargs):
+        return _require_interval(x).exp()
+
+
+    @implements(torch.log)
+    def _torch_log(x: Any, *args, **kwargs):
+        return _require_interval(x).log()
+
+
+    @implements(torch.sqrt)
+    def _torch_sqrt(x: Any, *args, **kwargs):
+        return _require_interval(x).sqrt()
+
+
+    @implements(torch.tanh)
+    def _torch_tanh(x: Any, *args, **kwargs):
+        return _require_interval(x).tanh()
+
+
+    @implements(torch.add)
+    def _torch_add(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
+        a = _require_interval(input) if isinstance(input, IntervalTensor) else None
+        b = other
+        if alpha != 1:
+            b = other * alpha
+        if a is None:
+            # other must be IntervalTensor in this case
+            return _require_interval(other) + (input * alpha)
+        return a + b
+
+    @implements(torch.sub)
+    def _torch_sub(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
+        a = _require_interval(input) if isinstance(input, IntervalTensor) else None
+        b = other
+        if (alpha == float("-inf")) or (alpha == float("inf")):
+            raise ValueError
+        if alpha != 1:
+            b = other * alpha
+        if a is None:
+            return (input) - (_require_interval(other) * alpha)
+        return a - b
+
+
+    @implements(torch.mul)
+    def _torch_mul(input: Any, other: Any, **kwargs):
+        if (other == float("-inf")) or (other == float("inf")):
+            raise ValueError
+        if isinstance(input, IntervalTensor):
+            return input * other
+        return _require_interval(other) * input
+
+
+    @implements(torch.true_divide)
+    def _torch_true_divide(input: Any, other: Any, **kwargs):
+        if isinstance(input, IntervalTensor):
+            return input / other
+        return input / _require_interval(other)
+
+
+    @implements(torch.div)
+    def _torch_div(input: Any, other: Any, **kwargs):
+        # Treat torch.div as true division for float64 intervals.
+        if isinstance(input, IntervalTensor):
+            return input / other
+        return input / _require_interval(other)
+
+
+    @implements(torch.neg)
+    def _torch_neg(input: Any, **kwargs):
+        return _require_interval(input)* -1
+    @implements(torch.abs)
+    def _torch_abs(input: Any, **kwargs):
+        return abs(_require_interval(input))
+    _TORCH_DISPATCH: Dict[Callable[...,Any],Callable[...,Any]] = {torch.abs:_torch_abs,
+                                                                  torch.sin:_torch_sin,
+                                                                  torch.cos:_torch_cos,
+                                                                  torch.log:_torch_log,
+                                                                  torch.sqrt:_torch_sqrt,
+                                                                  torch.add:_torch_add,
+                                                                  torch.sub:_torch_sub,
+                                                                  torch.mul:_torch_mul,
+                                                                  torch.true_divide:_torch_true_divide,
+                                                                  torch.div:_torch_div,
+                                                                  torch.neg:_torch_neg,
+                                                                  torch.exp:_torch_exp,
+                                                                  torch.tanh:_torch_tanh,
+                                                                  torch.floor:_torch_floor}
+    @staticmethod
+    def __torch_function__(func,types,args=(),kwargs = None):
+        if kwargs is None:
+            kwargs = {}
+        if not any(issubclass(t, IntervalTensor) for t in types):
+            return NotImplemented
+        handler = IntervalTensor._TORCH_DISPATCH.get(func,None)
+        if handler is None:
+            return NotImplemented
+        return handler(*args,**kwargs)
     def __abs__(self):
         # |[l,u]| is always nonnegative. If the interval crosses 0, the true lower
         # bound is exactly 0, so we keep it at 0 (instead of stepping below 0).
         crosses_zero = (self.lower <= 0) & (self.upper >= 0)
-
+        #print(crosses_zero)
         abs_l = torch.abs(self.lower)
         abs_u = torch.abs(self.upper)
 
@@ -282,6 +652,12 @@ class IntervalTensor:
         return (self.lower + self.upper) / 2.0
 
 
+
+
+def _require_interval(x: Any) -> IntervalTensor:
+        if not isinstance(x, IntervalTensor):
+            raise TypeError("Expected IntervalTensor")
+        return x
 """
 TODO :
 - do we need _inflate? If so, why?
