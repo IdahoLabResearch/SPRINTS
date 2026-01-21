@@ -228,7 +228,6 @@ class IntervalTensor:
             return IntervalTensor(lo, hi)
 
         return NotImplemented
-
     def __radd__(self, other):
         # commutative
         return self.__add__(other)
@@ -658,6 +657,7 @@ def _require_interval(x: Any) -> IntervalTensor:
         if not isinstance(x, IntervalTensor):
             raise TypeError("Expected IntervalTensor")
         return x
+
 """
 TODO :
 - do we need _inflate? If so, why?
@@ -665,3 +665,4 @@ TODO :
 - also figure out how to add float + IntervalTensor (above we implement IntervalTensor + float (l. 51))
 - also make lower and upper two columns in one tensor and select the columns using slicing
 """
+    
