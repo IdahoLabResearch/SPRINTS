@@ -228,6 +228,8 @@ class IntervalTensor:
             return IntervalTensor(lo, hi)
 
         return NotImplemented
+    def __neg__(self):
+        return -1*self
     def __radd__(self, other):
         # commutative
         return self.__add__(other)
@@ -326,42 +328,218 @@ class IntervalTensor:
             rlo, rhi = self._reciprocal_interval(self.lower, self.upper)
             return IntervalTensor(t, t) * IntervalTensor(rlo, rhi)
         return NotImplemented
-    
-    def __pow__(self,other):
-        '''
-        Returns the exponentiation of an interval [lower, upper]
-        
-        :param self: Description
-        :param other: the power we must take the interval to
-        Note that we cannot exponentiate intervals that touch 0 with negative powers. Hence, we return [upper],[inf]
-        '''
-        if isinstance(other,IntervalTensor):
+    import torch
+
+    def __pow__(self, other):
+        """
+        Interval exponentiation [lower, upper] ** other for scalar exponent 'other'.
+
+        Supports:
+          - Integer exponents (positive/negative), with correct even/odd handling.
+          - Non-integer exponents only when interval is entirely nonnegative (lower >= 0).
+
+        Returns an IntervalTensor with tensor bounds.
+        """
+
+        if isinstance(other, IntervalTensor):
             return NotImplemented
-        crosses_zero = (self.lower < 0) & (self.upper > 0)
-        #touches_left = (self.lower < 0) & (self.upper == 0)
-        #touches_right = (self.lower == 0) & (self.upper > 0)
-        if other < 0:
-            rlo = abs(self.lower)
-            rhi = abs(self.upper)
-            tmp = rlo
-            rlo = torch.where(rlo < rhi,rhi,rlo)
-            rhi = torch.where(rlo == rhi, tmp,rhi)
-            rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
+
+        lo = self.lower
+        hi = self.upper
+
+        # Basic interval relations (all tensor-shaped)
+        crosses_zero = (lo < 0) & (hi > 0)
+        touches_left = (lo == 0) & (hi > 0)   # [0, +]
+        touches_right = (lo < 0) & (hi == 0)  # [-, 0]
+
+        # -------------------------
+        # Helper: integer power k>=0
+        # -------------------------
+        def int_pow_nonneg(k: int):
+            if k == 0:
+                one = torch.ones_like(lo)
+                return one, one
+
+            # Fast endpoint powers
+            lo_k = torch.pow(lo, k)
+            hi_k = torch.pow(hi, k)
+
+            if k % 2 == 1:
+                # odd integer: monotone increasing on R
+                return lo_k, hi_k
+
+            # even integer:
+            # - if interval entirely >=0: [lo^k, hi^k]
+            # - if interval entirely <=0: [hi^k, lo^k]  (because lo is "more negative")
+            # - if crosses 0: [0, max(lo^k, hi^k)]
+            all_nonneg = lo >= 0
+            all_nonpos = hi <= 0
+
+            rlo = torch.empty_like(lo)
+            rhi = torch.empty_like(hi)
+
+            # all >= 0
+            rlo = torch.where(all_nonneg, lo_k, rlo)
+            rhi = torch.where(all_nonneg, hi_k, rhi)
+
+            # all <= 0
+            rlo = torch.where(all_nonpos, hi_k, rlo)
+            rhi = torch.where(all_nonpos, lo_k, rhi)
+
+            # crosses 0
+            max_end = torch.maximum(torch.pow(lo.abs(), k), torch.pow(hi.abs(), k))
+            rlo = torch.where(crosses_zero, torch.zeros_like(lo), rlo)
+            rhi = torch.where(crosses_zero, max_end, rhi)
+
+            return rlo, rhi
+
+        # =========================
+        # Integer exponent case
+        # =========================
+        is_int = isinstance(other, int) or (isinstance(other, float) and float(other).is_integer())
+        if is_int:
+            k = int(other)
+
+            if k >= 0:
+                rlo, rhi = int_pow_nonneg(k)
+                return IntervalTensor(rlo, rhi)
+
+            # k < 0
+            kk = -k  # positive integer
+
+            # Handle zero-touch/cross explicitly (gives infinities)
+            is_odd = (kk % 2 == 1)
+
+            # crosses zero: union of negative/positive sides
+            if torch.any(crosses_zero):
+                if is_odd:
+                    # odd negative: spans (-inf, +inf)
+                    neg_inf = torch.full_like(lo, float("-inf"))
+                    pos_inf = torch.full_like(hi, float("inf"))
+                    rlo = torch.where(crosses_zero, neg_inf, torch.zeros_like(lo))
+                    rhi = torch.where(crosses_zero, pos_inf, torch.zeros_like(hi))
+                else:
+                    # even negative: positive, min at farthest endpoint, max = +inf near 0
+                    far = torch.maximum(lo.abs(), hi.abs())
+                    min_val = torch.pow(far, -kk)  # 1 / far^kk
+                    pos_inf = torch.full_like(hi, float("inf"))
+                    rlo = torch.where(crosses_zero, min_val, torch.zeros_like(lo))
+                    rhi = torch.where(crosses_zero, pos_inf, torch.zeros_like(hi))
+
+                # We still need to fill in the non-crossing entries below; do it by computing full result then overwrite.
+                # (This keeps everything vectorized and avoids branching per element.)
+
+            # touches_left: [0, +] -> [hi^k, +inf] (k negative => hi^k finite)
+            # touches_right: [-, 0] -> odd: [-inf, lo^k] ; even: [lo^k, +inf]
+            neg_inf = torch.full_like(lo, float("-inf"))
+            pos_inf = torch.full_like(hi, float("inf"))
+
+            # Default path for intervals not touching/crossing 0:
+            # compute x^k = 1 / (x^kk) where x^kk is safe (kk>=1)
+            
+            base_lo, base_hi = int_pow_nonneg(kk)  # this is [lo,hi]^kk with kk positive
+            inv_lo, inv_hi = 1/base_lo,1/base_hi
+
+            rlo = inv_lo
+            rhi = inv_hi
+
+            # overwrite entries that touch/cross zero
+            if is_odd:
+                rlo = torch.where(touches_left, torch.pow(hi, k), rlo)   # [0,hi] => [hi^k, +inf]
+                rhi = torch.where(touches_left, pos_inf, rhi)
+
+                rlo = torch.where(touches_right, neg_inf, rlo)          # [lo,0] => [-inf, lo^k]
+                rhi = torch.where(touches_right, torch.pow(lo, k), rhi)
+            else:
+                rlo = torch.where(touches_left, torch.pow(hi, k), rlo)   # [0,hi] => [hi^k, +inf]
+                rhi = torch.where(touches_left, pos_inf, rhi)
+
+                rlo = torch.where(touches_right, torch.pow(lo, k), rlo)  # [lo,0] => [lo^k, +inf] (positive)
+                rhi = torch.where(touches_right, pos_inf, rhi)
+
+            # crosses_zero handling (if any)
+            if torch.any(crosses_zero):
+                if is_odd:
+                    rlo = torch.where(crosses_zero, neg_inf, rlo)
+                    rhi = torch.where(crosses_zero, pos_inf, rhi)
+                else:
+                    far = torch.maximum(lo.abs(), hi.abs())
+                    min_val = torch.pow(far, -kk)
+                    rlo = torch.where(crosses_zero, min_val, rlo)
+                    rhi = torch.where(crosses_zero, pos_inf, rhi)
             #print(rlo,rhi)
-            rlo = torch.where(crosses_zero,torch.full_like(rlo,float("-inf")),rlo)
-            #rlo = torch.where(touches_left,torch.full_like(rlo,float("-inf")),rlo)
-            #rlo = torch.where(touches_right,torch.full_like(rlo,float("-inf")),rlo)
-            return IntervalTensor(rlo,rhi)
-        elif other >= 0:
-            rlo = abs(self.lower)
-            rhi = abs(self.upper)
             tmp = rlo
-            rlo = torch.where(rlo > rhi, rhi, rlo)
-            rhi = torch.where(rlo == rhi, tmp, rhi)
-            rlo = torch.where(crosses_zero,torch.zeros_like(rlo),rlo)
-            rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
-            return IntervalTensor(rlo,rhi)
-        return NotImplemented
+            rlo = torch.where(rlo > rhi,rhi,rlo)
+            rhi = torch.where(rlo == rhi, tmp,rhi)
+            #print(rlo,rhi)
+            return IntervalTensor(rlo, rhi)
+
+        # =========================
+        # Non-integer exponent case (real power)
+        # Only valid for nonnegative intervals in reals.
+        # =========================
+        # If interval goes negative, torch.pow will produce NaNs for real exponent.
+        #print(other)
+        if torch.any(lo < 0):
+            #print(other)
+            return NotImplemented
+        #print(other)
+        # For lo>=0: monotone in x for fixed real exponent p
+        if other >= 0:
+            return IntervalTensor(torch.pow(lo, other), torch.pow(hi, other))
+        #print(other)
+        # p < 0: need to avoid zero
+        # [0,hi] => [hi^p, +inf]
+        # (since x^p = 1/x^{-p})
+        rlo = torch.pow(hi, other)
+        rhi = torch.full_like(hi, float("inf"))
+        # If strictly positive, we can do tight inversion
+        strictly_pos = lo > 0
+        tight_lo = torch.pow(hi, other)
+        tight_hi = torch.pow(lo, other)
+        rlo = torch.where(strictly_pos, tight_lo, rlo)
+        rhi = torch.where(strictly_pos, tight_hi, rhi)
+        return IntervalTensor(rlo, rhi)
+
+    # def __pow__(self,other):
+    #     '''
+    #     Returns the exponentiation of an interval [lower, upper]
+    #     Rewrite __pow__ soon, this does not currently work
+    #     :param self: Description
+    #     :param other: the power we must take the interval to
+    #     Note that we cannot exponentiate intervals that touch 0 with negative powers. Hence, we return [upper],[inf]
+    #     '''
+    #     if isinstance(other,IntervalTensor):
+    #         return NotImplemented
+    #     crosses_zero = (self.lower < 0) & (self.upper > 0)
+    #     touches_right = (self.lower < 0) & (self.upper == 0)
+    #     touches_left = (self.lower == 0) & (self.upper > 0)
+    #     print(other < 0)
+    #     print(crosses_zero)
+    #     if touches_right & other < 0:
+    #         return IntervalTensor(float("-inf"),torch.pow(self.lower,other))
+    #     if touches_left & other < 0:
+    #         return IntervalTensor(torch.pow(self.upper),float("inf"))
+    #     if crosses_zero & other < 0:
+    #         return IntervalTensor(float("-inf"),float("inf"))
+    #     if other < 0:
+    #         rlo = abs(self.lower)
+    #         rhi = abs(self.upper)
+    #         tmp = rlo
+    #         rlo = torch.where(rlo < rhi,rhi,rlo)
+    #         rhi = torch.where(rlo == rhi, tmp,rhi)
+    #         rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
+    #         return IntervalTensor(rlo,rhi)
+    #     elif other >= 0:
+    #         rlo = abs(self.lower)
+    #         rhi = abs(self.upper)
+    #         tmp = rlo
+    #         rlo = torch.where(rlo > rhi, rhi, rlo)
+    #         rhi = torch.where(rlo == rhi, tmp, rhi)
+    #         rlo = torch.where(crosses_zero,torch.zeros_like(rlo),rlo)
+    #         rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
+    #         return IntervalTensor(rlo,rhi)
+    #     return NotImplemented
     @staticmethod
     def _contains_shifted_period_points(lo: torch.Tensor, hi: torch.Tensor, *, shift: float, period: float) -> torch.Tensor:
         """Return mask where [lo,hi] contains a point of the form shift + k*period."""
@@ -439,6 +617,166 @@ class IntervalTensor:
         out_lo = torch.clamp(out_lo, min=-1.0, max=1.0)
         out_hi = torch.clamp(out_hi, min=-1.0, max=1.0)
         return IntervalTensor(out_lo, out_hi)
+    def pow(self,other) -> "IntervalTensor":
+        if isinstance(other, IntervalTensor):
+            return NotImplemented
+
+        lo = self.lower
+        hi = self.upper
+
+        # Basic interval relations (all tensor-shaped)
+        crosses_zero = (lo < 0) & (hi > 0)
+        touches_left = (lo == 0) & (hi > 0)   # [0, +]
+        touches_right = (lo < 0) & (hi == 0)  # [-, 0]
+
+        # -------------------------
+        # Helper: integer power k>=0
+        # -------------------------
+        def int_pow_nonneg(k: int):
+            if k == 0:
+                one = torch.ones_like(lo)
+                return one, one
+
+            # Fast endpoint powers
+            lo_k = torch.pow(lo, k)
+            hi_k = torch.pow(hi, k)
+
+            if k % 2 == 1:
+                # odd integer: monotone increasing on R
+                return lo_k, hi_k
+
+            # even integer:
+            # - if interval entirely >=0: [lo^k, hi^k]
+            # - if interval entirely <=0: [hi^k, lo^k]  (because lo is "more negative")
+            # - if crosses 0: [0, max(lo^k, hi^k)]
+            all_nonneg = lo >= 0
+            all_nonpos = hi <= 0
+
+            rlo = torch.empty_like(lo)
+            rhi = torch.empty_like(hi)
+
+            # all >= 0
+            rlo = torch.where(all_nonneg, lo_k, rlo)
+            rhi = torch.where(all_nonneg, hi_k, rhi)
+
+            # all <= 0
+            rlo = torch.where(all_nonpos, hi_k, rlo)
+            rhi = torch.where(all_nonpos, lo_k, rhi)
+
+            # crosses 0
+            max_end = torch.maximum(torch.pow(lo.abs(), k), torch.pow(hi.abs(), k))
+            rlo = torch.where(crosses_zero, torch.zeros_like(lo), rlo)
+            rhi = torch.where(crosses_zero, max_end, rhi)
+
+            return rlo, rhi
+
+        # =========================
+        # Integer exponent case
+        # =========================
+        is_int = isinstance(other, int) or (isinstance(other, float) and float(other).is_integer())
+        if is_int:
+            k = int(other)
+
+            if k >= 0:
+                rlo, rhi = int_pow_nonneg(k)
+                return IntervalTensor(rlo, rhi)
+
+            # k < 0
+            kk = -k  # positive integer
+
+            # Handle zero-touch/cross explicitly (gives infinities)
+            is_odd = (kk % 2 == 1)
+
+            # crosses zero: union of negative/positive sides
+            if torch.any(crosses_zero):
+                if is_odd:
+                    # odd negative: spans (-inf, +inf)
+                    neg_inf = torch.full_like(lo, float("-inf"))
+                    pos_inf = torch.full_like(hi, float("inf"))
+                    rlo = torch.where(crosses_zero, neg_inf, torch.zeros_like(lo))
+                    rhi = torch.where(crosses_zero, pos_inf, torch.zeros_like(hi))
+                else:
+                    # even negative: positive, min at farthest endpoint, max = +inf near 0
+                    far = torch.maximum(lo.abs(), hi.abs())
+                    min_val = torch.pow(far, -kk)  # 1 / far^kk
+                    pos_inf = torch.full_like(hi, float("inf"))
+                    rlo = torch.where(crosses_zero, min_val, torch.zeros_like(lo))
+                    rhi = torch.where(crosses_zero, pos_inf, torch.zeros_like(hi))
+
+                # We still need to fill in the non-crossing entries below; do it by computing full result then overwrite.
+                # (This keeps everything vectorized and avoids branching per element.)
+
+            # touches_left: [0, +] -> [hi^k, +inf] (k negative => hi^k finite)
+            # touches_right: [-, 0] -> odd: [-inf, lo^k] ; even: [lo^k, +inf]
+            neg_inf = torch.full_like(lo, float("-inf"))
+            pos_inf = torch.full_like(hi, float("inf"))
+
+            # Default path for intervals not touching/crossing 0:
+            # compute x^k = 1 / (x^kk) where x^kk is safe (kk>=1)
+            
+            base_lo, base_hi = int_pow_nonneg(kk)  # this is [lo,hi]^kk with kk positive
+            inv_lo, inv_hi = 1/base_lo,1/base_hi
+
+            rlo = inv_lo
+            rhi = inv_hi
+
+            # overwrite entries that touch/cross zero
+            if is_odd:
+                rlo = torch.where(touches_left, torch.pow(hi, k), rlo)   # [0,hi] => [hi^k, +inf]
+                rhi = torch.where(touches_left, pos_inf, rhi)
+
+                rlo = torch.where(touches_right, neg_inf, rlo)          # [lo,0] => [-inf, lo^k]
+                rhi = torch.where(touches_right, torch.pow(lo, k), rhi)
+            else:
+                rlo = torch.where(touches_left, torch.pow(hi, k), rlo)   # [0,hi] => [hi^k, +inf]
+                rhi = torch.where(touches_left, pos_inf, rhi)
+
+                rlo = torch.where(touches_right, torch.pow(lo, k), rlo)  # [lo,0] => [lo^k, +inf] (positive)
+                rhi = torch.where(touches_right, pos_inf, rhi)
+
+            # crosses_zero handling (if any)
+            if torch.any(crosses_zero):
+                if is_odd:
+                    rlo = torch.where(crosses_zero, neg_inf, rlo)
+                    rhi = torch.where(crosses_zero, pos_inf, rhi)
+                else:
+                    far = torch.maximum(lo.abs(), hi.abs())
+                    min_val = torch.pow(far, -kk)
+                    rlo = torch.where(crosses_zero, min_val, rlo)
+                    rhi = torch.where(crosses_zero, pos_inf, rhi)
+            #print(rlo,rhi)
+            tmp = rlo
+            rlo = torch.where(rlo > rhi,rhi,rlo)
+            rhi = torch.where(rlo == rhi, tmp,rhi)
+            #print(rlo,rhi)
+            return IntervalTensor(rlo, rhi)
+
+        # =========================
+        # Non-integer exponent case (real power)
+        # Only valid for nonnegative intervals in reals.
+        # =========================
+        # If interval goes negative, torch.pow will produce NaNs for real exponent.
+        #print(other)
+        if torch.any(lo < 0):
+            #print(other)
+            return NotImplemented
+        #print(other)
+        # For lo>=0: monotone in x for fixed real exponent p
+        if other >= 0:
+            return IntervalTensor(torch.pow(lo, other), torch.pow(hi, other))
+        #print(other)
+        # p < 0: need to avoid zero
+        # [0,hi] => [hi^p, +inf]
+        # (since x^p = 1/x^{-p})
+        rlo = torch.pow(hi, other)
+        rhi = torch.full_like(hi, float("inf"))
+        # If strictly positive, we can do tight inversion
+        strictly_pos = lo > 0
+        tight_lo = torch.pow(hi, other)
+        tight_hi = torch.pow(lo, other)
+        rlo = torch.where(strictly_pos, tight_lo, rlo)
+        rhi = torch.where(strictly_pos, tight_hi, rhi)
+        return IntervalTensor(rlo, rhi)
     def floor(self) -> "IntervalTensor":
         lo = torch.floor(self.lower)
         hi = torch.floor(self.upper)
@@ -520,6 +858,9 @@ class IntervalTensor:
     @implements(torch.floor)
     def _torch_floor(x: Any, *args, **kwargs):
         return _require_interval(x).floor()
+    @implements(torch.pow)
+    def _torch_pow(x: Any, other, *args, **kwargs):
+        return _require_interval(x).pow(other)
 
     @implements(torch.cos)
     def _torch_cos(x: Any, *args, **kwargs):
@@ -613,7 +954,8 @@ class IntervalTensor:
                                                                   torch.neg:_torch_neg,
                                                                   torch.exp:_torch_exp,
                                                                   torch.tanh:_torch_tanh,
-                                                                  torch.floor:_torch_floor}
+                                                                  torch.floor:_torch_floor,
+                                                                  torch.pow:_torch_pow}
     @staticmethod
     def __torch_function__(func,types,args=(),kwargs = None):
         if kwargs is None:
@@ -649,7 +991,96 @@ class IntervalTensor:
     @property
     def midpoint(self) -> torch.Tensor:
         return (self.lower + self.upper) / 2.0
+    ### Optimization necessary things down here
+    ### I will later decide how this should actually be done
+    ### But for now this is what we get!
+    def split_box_midpoint(self):
+        """
+        Vectorized split of an n-dimensional box into 2^n subdomains
+        using midpoint rule.
 
+        Parameters
+        ----------
+        bounds : torch.Tensor
+            Shape (n, 2)
+
+        Returns
+        -------
+        subdomains : torch.Tensor
+            Shape (2^n, n, 2)
+        """
+        bounds = self.packed()
+        #print(bounds.size())
+        n = bounds.size(0)
+        device = bounds.device
+        dtype = bounds.dtype
+
+        lower = bounds[:, 0]
+        upper = bounds[:, 1]
+        mid = 0.5 * (lower + upper)
+
+        # All 2^n binary choices
+        choices = torch.arange(2**n, device=device)
+        mask = ((choices[:, None] >> torch.arange(n, device=device)) & 1).bool()
+        # mask shape: (2^n, n)
+
+        # Lower bounds
+        sub_lower = torch.where(mask, mid, lower)
+        # Upper bounds
+        sub_upper = torch.where(mask, upper, mid)
+        #print(sub_lower.shape,sub_upper.shape)
+        # Stack into (2^n, n, 2)
+        #subdomains = torch.stack((sub_lower, sub_upper), dim=-1)
+        # x,y = sub_lower.reshape(3,8),sub_upper.reshape(3,8)
+        # x1 = x.view(1,3,8)
+        # print(x1.unbind(dim = 1)[0])
+        # print(x.view(1,3,8))
+        #print(sub_lower.reshape(3,8),sub_upper.reshape(3,8))
+        #print(IntervalTensor(sub_lower,sub_upper))
+        return sub_lower,sub_upper
+    def split_box_point(self, point: torch.Tensor):
+        """
+        Vectorized split of an n-dimensional box into 2^n subdomains
+        using a user-provided split point.
+
+        Parameters
+        ----------
+        point : torch.Tensor
+            Shape (n,), split location for each dimension
+
+        Returns
+        -------
+        subdomains : torch.Tensor
+            Shape (2^n, n, 2)
+        """
+        bounds = self.packed()
+        n = bounds.size(0)
+        device = bounds.device
+        dtype = bounds.dtype
+
+        point = point.to(device=device, dtype=dtype)
+
+        lower = bounds[:, 0]
+        upper = bounds[:, 1]
+
+        # Optional safety check (uncomment if desired)
+        # assert torch.all(point >= lower) and torch.all(point <= upper)
+
+        # All 2^n binary choices
+        choices = torch.arange(2**n, device=device)
+        mask = ((choices[:, None] >> torch.arange(n, device=device)) & 1).bool()
+        # mask shape: (2^n, n)
+
+        # Lower bounds
+        sub_lower = torch.where(mask, point, lower)
+        # Upper bounds
+        sub_upper = torch.where(mask, upper, point)
+
+        # Stack into (2^n, n, 2)
+        #subdomains = torch.stack((sub_lower, sub_upper), dim=-1)
+
+        return sub_lower,sub_upper
+    
 
 
 
@@ -657,8 +1088,13 @@ def _require_interval(x: Any) -> IntervalTensor:
         if not isinstance(x, IntervalTensor):
             raise TypeError("Expected IntervalTensor")
         return x
-
+def interval_cost(x1,x2,x3):
+    return x1**-1*x2**2*x3
+def create_tensor_tuple(lower,upper):
+    n = lower.shape[1]
+    return tuple(IntervalTensor(lower[:,i],upper[:,i]) for i in range(n))
 """
+
 TODO :
 - do we need _inflate? If so, why?
 - ... other methods for arithmetic operations
