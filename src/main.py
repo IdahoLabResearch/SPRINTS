@@ -7,9 +7,11 @@ torch.set_default_dtype(torch.float64)
 import torch
 from functools import reduce
 from torch.optim.optimizer import Optimizer
-
+torch.use_deterministic_algorithms(True)
+torch.manual_seed(0)
 import math
-
+import sympy as sp
+import torch
 be_verbose=False
 
 class LBFGSB(Optimizer):
@@ -686,185 +688,308 @@ class LBFGSB(Optimizer):
 
 
 def list_to_intervals(X: list):
+
     return [IntervalTensor.from_packed(x) for x in X]
+
 def domain_diameter(lower,upper):
-    #print(1/len(upper),len(upper))
+
     mins = torch.min(lower,0)[0]
+
     maxes = torch.max(upper,0)[0]
+
     lengths = maxes-mins
-    print(maxes,mins,maxes - mins)
+
     return torch.prod(lengths)
+
 def convergence_criterion(lower,upper,epsilon):
+
     if domain_diameter(lower,upper) < epsilon:
+
         return True
+    
 def interval_cost(x):
+
     return (5*(x[0] + x[1] + x[2] + x[3]) - 5*(x[0]**2 + x[1]**2 + x[2]**2 + x[3]**2) - (x[4] + x[5] + x[6] + x[7] + x[8] + x[9] + x[10] + x[11] + x[12]))
+
 def create_tensor_tuple(lower,upper):
+
     n = lower.shape[1]
+
     return tuple(IntervalTensor(lower[:,i],upper[:,i]) for i in range(n))
+
 def optim(f,constraints,bounds):
-    #print(bounds.lower,bounds.upper)
+
     rho = 1
+
     b = bounds.packed()
-    t = torch.mean(b,axis = 1)
-    x = t.detach().clone()
+
+    init_midpoint = torch.mean(b,axis = 1)
+
+    x = init_midpoint.detach().clone()
+
     x.requires_grad_()
+
     lam = torch.ones((9,))
-    #print(x)
+
     x_l=torch.cat([bounds.lower,torch.zeros((9,))])
+
     x_u=torch.cat([bounds.upper,1e20*torch.ones((9,))])
-    #print(x_l,x_u)
+
     optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=5, batch_mode=True,cost_use_gradient=True)
+
     for ci in range(1):
+
         def closure():
+
             optimizer.zero_grad()
-            # loss= torch.sum(torch.max(torch.zeros((9,)),constraints(x))**2)
-            loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(0,constraints(x)**2))*rho/2 
+
+            loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(0,constraints(x)**2))*rho/2
+
             loss.backward()
+
             return loss
 
         optimizer.step(closure)
-    #print(x.detach().clone(),constraints(x.detach().clone()))
-    #print(f(x.detach().clone()) + torch.dot(lam,constraints(x.detach().clone())),f(x.detach().clone()))
-    #print(torch.dot(lam,constraints(x.detach().clone())))
+
     return x.detach().clone()
+
 def optim_feasible(f,constraints,bounds):
-    #print(bounds.lower,bounds.upper)
+
     rho = 1
+
     b = bounds.packed()
-    t = torch.mean(b,axis = 1)
-    x = t.detach().clone()
+
+    int_midpoint = torch.mean(b,axis = 1)
+
+    x = int_midpoint.detach().clone()
+
     x.requires_grad_()
+
     lam = torch.ones((9,))
-    #print(x)
+
     x_l=bounds.lower
+
     x_u=bounds.upper
-    #print(x_l,x_u)
+
     optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=5, batch_mode=True,cost_use_gradient=True)
+
     for ci in range(1):
+
         def closure():
+
             optimizer.zero_grad()
-            # loss= torch.sum(torch.max(torch.zeros((9,)),constraints(x))**2)
+
             loss = torch.sum(constraints(x)) + torch.sum(torch.max(torch.zeros((9,)),constraints(x)**2))*rho/2 
+
             loss.backward()
+
             return loss
 
         optimizer.step(closure)
-    #print(x.detach().clone(),constraints(x.detach().clone()))
-    #print(f(x.detach().clone()) + torch.dot(lam,constraints(x.detach().clone())),f(x.detach().clone()))
-    #print(torch.dot(lam,constraints(x.detach().clone())))
+
     return x.detach().clone()
+
 def constraints(x):
+
     c1 = 2*x[0] + 2*x[1] + x[9] + x[10] - 10
+
     c2 = 2*x[0] + 2*x[2] + x[9] + x[10] - 10
+
     c3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
+
     c4 = -8*x[0] + x[9]
+
     c5 = -8*x[1] + x[10]
+
     c6 = -8*x[2] + x[11]
+
     c7 = -2*x[3] - x[4] + x[9]
+
     c8 = -2*x[5] - x[6] + x[10]
+
     c9 = -2*x[7] - x[8] + x[11]
+
     return [c1,c2,c3,c4,c5,c6,c7,c8,c9]
+
 def g(x):
+
     g1 = 2*x[0] + 2*x[1] + x[9]  + x[10] - 10
+
     g2 = 2*x[0] + 2*x[2] + x[9]  + x[10] - 10
+
     g3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
 
     g4 = -8*x[0] + x[9]
+
     g5 = -8*x[1] + x[10]
+
     g6 = -8*x[2] + x[11]
 
     g7 = -2*x[3] - x[4] + x[9]
+
     g8 = -2*x[5] - x[6] + x[10]
+
     g9 = -2*x[7] - x[8] + x[11]
+
     return torch.stack([g1, g2, g3, g4, g5, g6, g7, g8, g9])
+
 def g_x(x):
+
     g1 = 2*x[0] + 2*x[1] + x[9]  + x[10] - 10
+
     g2 = 2*x[0] + 2*x[2] + x[9]  + x[10] - 10
+
     g3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
 
     g4 = -8*x[0] + x[9]
+
     g5 = -8*x[1] + x[10]
+
     g6 = -8*x[2] + x[11]
 
     g7 = -2*x[3] - x[4] + x[9]
-    g8 = -2*x[5] - x[6] + x[10]
-    g9 = -2*x[7] - x[8] + x[11]
-    def bound_constraints(x):
-        """
-        Returns individual inequality constraints g(x) <= 0
-        One constraint per bound.
 
-        Shape: (26,)
-        """
+    g8 = -2*x[5] - x[6] + x[10]
+
+    g9 = -2*x[7] - x[8] + x[11]
+
+    def bound_constraints(x):
+
         constraints = []
 
-        # x[0:9] in [0, 1]
         constraints.append(0.0 <= x[0:9])     # x >= 0  →  0 - x <= 0
+
         constraints.append(x[0:9] - 1.0)     # x <= 1  →  x - 1 <= 0
 
         # x[9:12] in [0, 100]
         constraints.append(0.0 - x[9:12])    # x >= 0
+
         constraints.append(x[9:12] - 100.0)  # x <= 100
 
         # x[12] in [0, 1]
         constraints.append(0.0 - x[12:13])   # keep shape consistent
+
         constraints.append(x[12:13] - 1.0)
 
         return constraints
+    
     constraints = bound_constraints(x)
+
     return [g1,g2,g3,g4,g5,g6,g7,g8,g9] + constraints
+
 def bounds_vars(x,variable_bounds):
+
     return variable_bounds.lower - x, x - variable_bounds.upper
+
 def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float) -> torch.tensor:
-    #print(L.packed())
+
     L = create_tensor_tuple(lower,upper)
     
     costs = interval_cost(L)
+
     rule_outs = costs.packed()
+
     mask = rule_outs[:,0] <= GUB
     
     return lower[mask],upper[mask]
 
+def feasibility_via_points(var_bounds,g,npoints = 1000000,):
+
+    domain = var_bounds.packed()
+
+    points = torch.rand(size = (npoints,domain.shape[0]))
+
+    points = domain[:,0] + points*(domain[:,1] - domain[:,0])
+
+    cst = interval_cost(points.T)
+
+    fsb = g(points.T)
+
+    msk = torch.all(fsb < torch.zeros((fsb.size())),dim = 0)
+
+    pts_eval = points[msk]
+
+    if(len(pts_eval) == 0):
+
+        return -1
+
+    _,ind = cst[msk].min(dim=0)
+
+    return pts_eval[ind]
+
+def solve_convex_program(constraints,bounds):
+
+    rho = 1
+
+    b = bounds.packed()
+
+    int_midpoint = torch.mean(b,axis = 1)
+
+    x = int_midpoint.detach().clone()
+
+    x.requires_grad_()
+
+    lam = torch.ones((9,))
+
+    x_l=bounds.lower
+
+    x_u=bounds.upper
+
+    optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=50, batch_mode=True,cost_use_gradient=True)
+
+    for ci in range(100):
+
+        def closure():
+
+            optimizer.zero_grad()
+
+            loss = .5*(torch.relu(constraints(x)) @ torch.relu(constraints(x)))
+
+
+            loss.backward()
+
+            return loss
+
+        optimizer.step(closure)
+
+    return x.detach().clone()
+
 def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constraints: Callable) -> torch.tensor:
+
     L = create_tensor_tuple(lower,upper)
-    #print(L)
-    consts = constraints(L)
+
+    constrs = constraints(L)
+
     mask = torch.ones(size = (len(lower),),dtype = bool)
-    for c in consts:
+
+    for c in constrs:
+
         rule_outs = c.lower
+
         mask = torch.where(rule_outs <= 0, mask,False)
-    #print(lower,upper,mask)
-        #print(torch.count_nonzero(mask))
+
     return lower[mask],upper[mask]
-import sympy as sp
-import torch
+
+
 
 def sympy_grad_lambdas(expr, sym_vars,):
-    """
-    expr: sympy expression, e.g. x1*x2
-    sym_vars: list/tuple of sympy Symbols, e.g. (x1, x2)
 
-    Returns:
-      grad_exprs: list of sympy expressions for the gradient
-      grad_fns:   list of python callables, each accepting torch tensors
-    """
-    # symbolic gradient
     grad_exprs = [sp.diff(expr, v) for v in sym_vars]
 
-    # lambdify each component for torch tensors
-    # Note: passing 'torch' enables torch ops (mul, add, sin, exp, etc.)
     grad_fns = [sp.lambdify(sym_vars, g, modules="torch") for g in grad_exprs]
 
     return grad_exprs, grad_fns
 
-# --- Example: f(x1, x2) = x1 * x2 ---
+def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes):
 
-def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x):
     L = create_tensor_tuple(lower,upper)
-    grad_exprs,grad_fns = sympy_grad_lambdas(expr,vars)
+
+    _,grad_fns = sympy_grad_lambdas(expr,vars)
+
     mask = torch.ones((len(lower)),dtype = bool)
+
     for i,fn in enumerate(grad_fns):
+
         grad = fn(*L)
 
         if isinstance(grad,int):
@@ -872,163 +997,218 @@ def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x):
             continue
 
         lb = grad.lower
+
         ub = grad.upper
-        if(torch.any(x == lower) or torch.any(x == upper)):
+
+        if(torch.any(x == mins) or torch.any(x == maxes)):
+
             continue
-        if(torch.all(constraints(L).lower) < torch.zeros(len(constraints(L).lower))):
-            mask = torch.where(lb > 0, torch.tensor(False),mask)
-            mask = torch.where(ub < 0, torch.tensor(False),mask)
+
+        consts = constraints(L)
+
+        for c in consts:
+
+            if(torch.all(c.lower < torch.zeros(len(c.lower)))):
+
+                mask = torch.where(lb > 0, torch.tensor(False),mask)
+
+                mask = torch.where(ub < 0, torch.tensor(False),mask)
 
     return lower[mask],upper[mask]
-import torch
-from typing import Callable
-
 
 def bounded_vars(lower,upper,x):
+
     return lower + (upper - lower)*torch.sigmoid(x)
-def return_min_and_max(f: Callable,g:Callable,bounds: IntervalTensor,n_var,n_consts,init_guess):
-    #init_guess = torch.mean(bounds.packed(),axis = 1)
-    #
-    lam = torch.zeros(size = (n_consts,),dtype = torch.float64)
-    x = init_guess.clone().detach().requires_grad_()
-    #
-    tol = 1e-5
-    eps = 100
-    nits = 1
-    it = 0
-    #print(len(constraints(*init_guess)))
-    while it < nits:
-       
-        L = f(x) + lam @ g(x)
-        grad_x = torch.autograd.grad(L, x, create_graph=True)[0]
-        H = torch.autograd.functional.hessian(lambda x_: f(x_) + lam @ g(x_), x)
-        J = torch.autograd.functional.jacobian(g, x)
-        #print(H,J)
-        KKT = torch.zeros(n_var + n_consts, n_var + n_consts)
-        KKT[:n_var, :n_var] = H
-        KKT[:n_var, n_var:] = J.T
-        KKT[n_var:, :n_var] = J
-        rhs = torch.cat([-grad_x.detach(),-g(x).detach()])
-        delta,*_ = torch.linalg.lstsq(KKT, rhs)
-        eps = torch.linalg.norm(-g(x).detach())
-        dx = delta[:n_var]
-        dlam = delta[n_var:]
-        alpha = 1
-        new_x = x + alpha*dx
-        #print(g(new_x))
-        # while not torch.all(g(new_x) <= 0.):
-        #     alpha *= .8
-        #     print(g(new_x))
-        #     new_x = x + alpha*dx
-        for i in range(5):
-            #print( dx*alpha )
-            if torch.all(g(new_x) <= 0.):
-                break
-            else:
-                alpha *= .8
-                
-                new_x = x + alpha*dx
-        #break
-        x = new_x
 
-        lam = lam + dlam
-        it += 1
-        #print(g(x))
-        #print(x + dx)
-        #print(lam + dlam)
-        #if eps < tol:
-
-            #print("Converged!", x, lam)
-    return x
-
-#test_abs()
 def main(X:IntervalTensor) -> "float":
-    GUB = torch.tensor([float("inf")])
-    i = 0
-    A,B = X.split_box_midpoint()
-    A,B = rule_out_domains_constraints(A,B,constraints)
-    converged = False
-    while converged != True:
 
+    x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
+
+    x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
+
+    f = (
+            5 * (x1 + x2 + x3 + x4)
+            - 5 * (x1**2 + x2**2 + x3**2 + x4**2)
+            - (x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12+x13)
+        )
+
+    GUB = torch.tensor([float("inf")])
+
+    i = 0
+
+    A,B = X.split_box_midpoint()
+
+    mins,maxes = X.lower,X.upper
+    # tl = .9*torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])
+    # tu = torch.tensor([1,1,1,1,1,1,1,1,1,3.5,3.5,3.5,1])
+    # test_interval_cost(tl,tu)
+    # test_constraint_rule_out(tl,tu)
+    # test_domain_derivative_rule_out(f,x,tl,tu,constraints,torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1]),torch.tensor([0,0,0,0,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,5,5,5,1]))
+    #A = A.reshape(1,13)
+
+    #B = B.reshape(1,13)
+
+    converged = False
+
+    while converged != True:
+        #break
         tensors = create_tensor_tuple(A,B)
 
         costvec = interval_cost(tensors)
 
         lower = costvec.lower
+
+        #if(i != 0):
+            
         cost_a = interval_cost(A.T)
+
         cost_b = interval_cost(B.T)
+
         row_msk_a = torch.all(g(A.T) < torch.zeros((g(A.T).size())),dim = 0)
+
         row_msk_b = torch.all(g(B.T) < torch.zeros((g(B.T).size())),dim = 0)
+
         mask_a = cost_a[row_msk_a]
+
         mask_b = cost_b[row_msk_b]
-        if(torch.any(mask_b) < GUB):
+
+        # Only update GUB when we have feasible points and the min cost improves it.
+        has_b = mask_b.numel() > 0
+        has_a = mask_a.numel() > 0
+        print(has_b and (torch.min(mask_b) < GUB), has_a and (torch.min(mask_a) < GUB))
+
+        if has_b and (torch.min(mask_b) < GUB):
             GUB = torch.min(mask_b)
-            #print(GUB)
-        if(torch.any(mask_a) < GUB):
+
+        if has_a and (torch.min(mask_a) < GUB):
             GUB = torch.min(mask_a)
-            #print(GUB)
+
         mask = torch.isfinite(lower)
-        
-        minval,lind = lower[mask].min(dim = 0)
+
+        _,lind = lower[mask].min(dim = 0)
+
         index = torch.where(mask)[0][lind]
 
         var_bounds = IntervalTensor(A[index],B[index])
 
         mask = torch.ones((len(lower)),dtype = bool)
-        mask[index] = False
+        
+        mask[index] = False #This should certainly be changed later
 
         lower = lower[mask]
+
         A,B = A[mask],B[mask]
 
-        local_min = optim_feasible(interval_cost,g,var_bounds)
-        #local_2 = return_min_and_max(interval_cost,g_x,var_bounds,13,35,local_min)
-        if torch.any(torch.tensor(g(local_min)) > torch.zeros(len(g(local_min)))):
+        #if i != 0:
+            #feasible_points = feasibility_via_points(var_bounds,g)
+        #break
+        #local_min = optim_feasible(interval_cost,g,var_bounds)
+        #print()
+        #else:
+
+        #local_min = feasibility_via_points(var_bounds,g)
+
+        local_min = solve_convex_program(g,var_bounds)
+
+        if(isinstance(local_min,int)):
 
             print("not feasible")
+
             continue
+
+        if torch.any(torch.tensor(g(local_min)) > torch.zeros(len(g(local_min)))):
+
+            print("not feasible by optimizer")
+
+            continue
+
         if interval_cost(local_min) < GUB:
+
             GUB = interval_cost(local_min)
-        #print(GUB,g_x(local_min),local_min,var_bounds)
         print(GUB)
         mask = lower <= GUB
 
         A,B = A[mask],B[mask]
 
-        #new_A,new_B = var_bounds.split_box_midpoint()
-        new_A, new_B = var_bounds.split_box_point(local_min)
-        newcosts = interval_cost(create_tensor_tuple(new_A,new_B))
-        mask = newcosts.lower <= GUB
-        new_A,new_B = new_A[mask],new_B[mask]
+        new_A, new_B = var_bounds.split_box_midpoint()
+
+        #newcosts = interval_cost(create_tensor_tuple(new_A,new_B))
+
+        #mask = newcosts.lower <= GUB
+
+        #new_A,new_B = new_A[mask],new_B[mask]
 
         dL,dH = rule_out_domains_cost(new_A,new_B,GUB)
+
         dL2,dH2 = rule_out_domains_constraints(dL,dH,constraints)
-        
-        x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols(
-    'x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True
-)
 
-        x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
+        dlf,dhf = rule_out_domains_derivatives(f,(x),dL2,dH2,constraints,local_min,mins,maxes)
 
-        f_temp = (
-            5 * (x1 + x2 + x3 + x4)
-            - 5 * (x1**2 + x2**2 + x3**2 + x4**2)
-            - (x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12+x13)
-        )
-        f = f_temp
-        dlf,dhf = rule_out_domains_derivatives(f,(x),dL2,dH2,constraints,local_min)
         A = torch.vstack((A,dlf))
+
         B = torch.vstack((B,dhf))
-        #A,B = rule_out_domains_derivatives(f,(x),A,B)
+
+        if i == 255:
+            print("=== ITERATION 255 SNAPSHOT ===")
+            print("GUB:", GUB)
+            print("A,B shapes:", A.shape, B.shape)
+            print("domain_diameter:", domain_diameter(A, B))
+            print("lower min/max:", lower.min().item(), lower.max().item())
+            print("num remaining domains:", A.shape[0])
+            print("==============================")
+            return A, B
         print(f"iteration {i} complete", domain_diameter(A,B))
+
         i+= 1
+
         converged = convergence_criterion(A,B,1e-5)
+
         if converged:
+
             return A,B
+        
+        minis = torch.min(A,0)[0]
+
+        maxis = torch.max(B,0)[0]
+
+        lengths = maxis-minis
+
+        if(lengths[0] < 1):
+
+            print("This iteration")
+
+def test_interval_cost(lower,upper,):
+    lower = lower.reshape(1,13)
+    upper = upper.reshape(1,13)
+    L = create_tensor_tuple(lower,upper)
+    costvec = interval_cost(L)
+    print(costvec)
+    assert costvec.lower < 0
+def test_constraint_rule_out(lower,upper):
+    lower = lower.reshape(1,13)
+    upper = upper.reshape(1,13)
+    x,y = rule_out_domains_constraints(lower,upper,constraints)
+    print(x,y)
+    assert len(x) > 0
+    assert len(y) > 0
+def test_domain_derivative_rule_out(expr,vars,lower,upper,constraints,x,mins,maxes):
+    lower = lower.reshape(1,13)
+    upper = upper.reshape(1,13)
+    x1,y = rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes)
+    print(x1,y)
+    assert len(x1) > 0
+    assert len(y) > 0
+
 if __name__ == "__main__":
+
     s = 13
-    X = IntervalTensor(torch.tensor([0,0,0,0,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,5,5,5,1]))
+
+    X = IntervalTensor(torch.tensor([0,0,0,0,0,0,0,0,0,2.3,2.3,2.3,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,3.5,3.5,3.5,1]))
+
     print(interval_cost(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
+
     print(constraints(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
+
     #print(X)
     A,B = main(X = X)
     #point = torch.tensor([.3,.5,.6])
@@ -1046,3 +1226,66 @@ if __name__ == "__main__":
     # Reinsert the remaining regions into the list of all possible incumbent domains
     # Evaluate stopping criterion
     # - Can use the diameter of the box or the distance between the local minima found! 
+
+
+
+
+
+
+
+
+
+    # def return_min_and_max(f: Callable,g:Callable,bounds: IntervalTensor,n_var,n_consts,init_guess):
+#     #init_guess = torch.mean(bounds.packed(),axis = 1)
+#     #
+#     lam = torch.zeros(size = (n_consts,),dtype = torch.float64)
+#     x = init_guess.clone().detach().requires_grad_()
+#     #
+#     tol = 1e-5
+#     eps = 100
+#     nits = 1
+#     it = 0
+#     #print(len(constraints(*init_guess)))
+#     while it < nits:
+       
+#         L = f(x) + lam @ g(x)
+#         grad_x = torch.autograd.grad(L, x, create_graph=True)[0]
+#         H = torch.autograd.functional.hessian(lambda x_: f(x_) + lam @ g(x_), x)
+#         J = torch.autograd.functional.jacobian(g, x)
+#         #print(H,J)
+#         KKT = torch.zeros(n_var + n_consts, n_var + n_consts)
+#         KKT[:n_var, :n_var] = H
+#         KKT[:n_var, n_var:] = J.T
+#         KKT[n_var:, :n_var] = J
+#         rhs = torch.cat([-grad_x.detach(),-g(x).detach()])
+#         delta,*_ = torch.linalg.lstsq(KKT, rhs)
+#         eps = torch.linalg.norm(-g(x).detach())
+#         dx = delta[:n_var]
+#         dlam = delta[n_var:]
+#         alpha = 1
+#         new_x = x + alpha*dx
+#         #print(g(new_x))
+#         # while not torch.all(g(new_x) <= 0.):
+#         #     alpha *= .8
+#         #     print(g(new_x))
+#         #     new_x = x + alpha*dx
+#         for i in range(5):
+#             #print( dx*alpha )
+#             if torch.all(g(new_x) <= 0.):
+#                 break
+#             else:
+#                 alpha *= .8
+                
+#                 new_x = x + alpha*dx
+#         #break
+#         x = new_x
+
+#         lam = lam + dlam
+#         it += 1
+#         #print(g(x))
+#         #print(x + dx)
+#         #print(lam + dlam)
+#         #if eps < tol:
+
+#             #print("Converged!", x, lam)
+#     return x
