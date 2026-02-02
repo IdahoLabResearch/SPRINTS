@@ -822,9 +822,9 @@ def optim(f,constraints,bounds):
 
     x_u=torch.cat([bounds.upper,1e20*torch.ones((13,))])
 
-    optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=5, batch_mode=True,cost_use_gradient=True)
+    optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=100, batch_mode=True,cost_use_gradient=True)
 
-    for ci in range(1):
+    for ci in range(20):
 
         def closure():
 
@@ -1079,24 +1079,20 @@ def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes)
         #print(i)
         grad = fn(*L)
 
-        if isinstance(grad,int):
-
-            continue
-
         lb = grad.lower
 
         ub = grad.upper
 
         if(torch.any(x == mins) or torch.any(x == maxes)):
 
-            continue
+            break
 
         consts = constraints(L)
 
         for c in consts:
             #print(torch.count_nonzero(mask),lb,ub)
             #print((torch.all(c.lower < torch.zeros(len(c.lower)))))
-            if(torch.all(c.lower < torch.zeros(len(c.lower)))):
+            if(torch.all(c.upper < 0)):
 
                 mask = torch.where(lb > 0, torch.tensor(False),mask)
 
@@ -1171,31 +1167,6 @@ def main(X:IntervalTensor) -> "float":
 
         lower = costvec.lower
 
-        #if(i != 0):
-            
-        cost_a = interval_cost_2(A.T)
-
-        cost_b = interval_cost_2(B.T)
-
-        row_msk_a = torch.all(ev_x(A.T) < torch.zeros((ev_x(A.T).size())),dim = 0)
-
-        row_msk_b = torch.all(ev_x(B.T) < torch.zeros((ev_x(B.T).size())),dim = 0)
-
-        mask_a = cost_a[row_msk_a]
-        #print(len(torch.all(ev_x(A.T) < torch.zeros((ev_x(A.T).size())),dim = 0)))
-        mask_b = cost_b[row_msk_b]
-
-        # Only update GUB when we have feasible points and the min cost improves it.
-        has_b = mask_b.numel() > 0
-        has_a = mask_a.numel() > 0
-        #print(has_b and (torch.min(mask_b) < GUB), has_a and (torch.min(mask_a) < GUB))
-
-        if has_b and (torch.min(mask_b) < GUB):
-            GUB = torch.min(mask_b)
-
-        if has_a and (torch.min(mask_a) < GUB):
-            GUB = torch.min(mask_a)
-
         mask = torch.isfinite(lower)
 
         _,lind = lower[mask].min(dim = 0)
@@ -1203,18 +1174,7 @@ def main(X:IntervalTensor) -> "float":
         index = torch.where(mask)[0][lind]
 
         var_bounds = IntervalTensor(A[index],B[index])
-        vertices = box_vertices(A[index],B[index])
-        #print(interval_cost(vertices.T), 1)
-        #print(g(vertices.T))
-        cost_v = interval_cost_2(vertices.T)
-
-        row_msk_v = torch.all(ev_x(vertices.T) < torch.zeros((ev_x(vertices.T).size())),dim = 0)
-        #print(torch.count_nonzero(row_msk_v))
-        mask_v = cost_v[row_msk_v]
-        has_v = mask_v.numel() > 0
-        if has_v and (torch.min(mask_v) < GUB):
-            GUB = torch.min(mask_v)
-        #break
+        
         mask = torch.ones((len(lower)),dtype = bool)
         
         mask[index] = False #This should certainly be changed later
@@ -1234,27 +1194,28 @@ def main(X:IntervalTensor) -> "float":
         #local_min = solve_convex_program(ev_x,var_bounds)
         #local_min = feasibility_via_points(var_bounds,ev_x,10000000)
         local_min = optim(interval_cost_2,ev_x,var_bounds)
+
         if(isinstance(local_min,int)):
 
             print("not feasible")
 
-            #continue
-
-        elif torch.any(torch.tensor(ev_x(local_min)) > torch.zeros(len(ev_x(local_min)))):
+        elif torch.any(torch.tensor(ev_x(local_min)) > 0):
 
             print("not feasible by optimizer")
 
-            #continue
-
         else:
             if interval_cost_2(local_min) < GUB:
-
+                print(interval_cost_2(local_min))
                 GUB = interval_cost_2(local_min)
             print(GUB)
         mask = lower <= GUB
+        #GUB = interval_cost_2(local_min)
         print("GUB", GUB)
+        print(costvec.lower[index])
+        print(interval_cost_2(local_min) < 780.620, "SANITY CHECK")
         A,B = A[mask],B[mask]
-
+        #print(var_bounds.lower,local_min)
+        print(torch.all(var_bounds.lower < local_min),torch.all(local_min < var_bounds.upper))
         new_A, new_B = var_bounds.split_box_midpoint()
 
         #newcosts = interval_cost(create_tensor_tuple(new_A,new_B))
@@ -1273,16 +1234,7 @@ def main(X:IntervalTensor) -> "float":
         A = torch.vstack((A,dlf))
 
         B = torch.vstack((B,dhf))
-        print(len(A),len(B))
-        # if i == 255:
-        #     print("=== ITERATION 255 SNAPSHOT ===")
-        #     print("GUB:", GUB)
-        #     print("A,B shapes:", A.shape, B.shape)
-        #     print("domain_diameter:", domain_diameter(A, B))
-        #     print("lower min/max:", lower.min().item(), lower.max().item())
-        #     print("num remaining domains:", A.shape[0])
-        #     print("==============================")
-        #     return A, B
+
         print(f"iteration {i} complete", domain_diameter(A,B))
 
         i+= 1
@@ -1336,9 +1288,9 @@ if __name__ == "__main__":
     #print(constraints(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
 
     X = IntervalTensor(torch.tensor([100.,4700,3000.,125,10,365,300,75,5,50,50,50,2.5]),torch.tensor([120,4900.,3500,150,100,370,380,100,50,200,200,70,4]))
-    pt = torch.tensor([100.001,4715.25,3000.02,125.002,10.0028,370,300.005,75.0046,5.00138,50.0046,50.0046,50.0074,2.50005])
-    print(interval_cost_2(pt))
-    print(g2_v(pt))
+    # pt = torch.tensor([100.001,4715.25,3000.02,125.002,10.0028,370,300.005,75.0046,5.00138,50.0046,50.0046,50.0074,2.50005])
+    # print(interval_cost_2(pt))
+    # print(g2_v(pt))
     #print(X)
     A,B = main(X = X)
     #point = torch.tensor([.3,.5,.6])
