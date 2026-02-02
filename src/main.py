@@ -679,13 +679,100 @@ class LBFGSB(Optimizer):
 
 
 
+def cost(x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13):
+    MF1 = (2*x1 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)/(2*x1 + x3 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)
+    MF2 = ( 50*x5/3 + 10*x9/7 + x11 + x13 + 20000) / (50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)
+    MF3 = (10*x9/7 + x13 + 20000)/(10*x9/7 + x11 + x13 + 20000)
+    cost1 = MF1**-1.5935*185214*x1**.3322*x3**.2362*x4**.1079*5**.1616*10**-5.1 + (.2085*(.2*x2/10**3) + 2.509*(.2*x2/10**3)**.736 + .9744*(.2*x2/10**3)**-.229)*50**.93
+    cost2 = MF2**-1.5935*185214*x5**.3322*x7**.2362*x8**.1079*5**.1616*10**-5.1 + ((.2085*(.2*x6/10**3) + 2.509*(.2*x6/10**3)**.736 + .9744*(.2*x6/10**3)**-.229)*50**.93)
+    cost3 = MF3**-1.5935*185214*x9**.3322*x11**.2362*(x12**.1079)*10**-5.1 + ((.0705*(x10/10**2) - .1807*((x10/10**2)**-1.33) + 166.87*((x10/10**2)**.498))*10**-.07)
+    costin = (15822*(x13*10**3)**.786)*(10**-5.1)
+    costlau = 85*(3*(x3 + x7 + x11)/1000)**.460
+    return cost1 + cost2 + cost3 + costin + costlau
 
-
-
-
-
-
-
+def interval_cost_2(x):
+    return cost(
+        x[0], x[1], x[2], x[3], x[4],
+        x[5], x[6], x[7], x[8], x[9],
+        x[10], x[11], x[12]
+    )
+def evaluate_constraints(x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13):
+    def constraint1(x1,x3):
+        return 24*x1 - x3 
+    def constraint2(x1,x3):
+        return x3 - 32*x1
+    def constraint3(x2,x3):
+        return 240 - 200*x2/x3 
+    def constraint4(x2,x3):
+        return 200*x2/x3 - 320 
+    def constraint5(x1,x2,x3,x5,x7,x9,x11,x13):
+        return .2 - x2/(2*x1 + x3 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)
+    def constraint6(x1,x2,x3,x5,x7,x9,x11,x13):
+       return  x2/(2*x1 + x3 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000) - 5
+    def constraint7(x5,x7):
+        return 50*x5/3 - x7
+    def constraint8(x6,x7):
+        return 240 - 250*x6/x7
+    def constraint9(x6,x7):
+        return 250*x6/x7 - 310
+    def constraint10(x9,x11):
+        return 10*x9 - x11
+    def constraint11(x9,x11):
+        return x11 - 90*x9/7
+    def constraint12(x10,x11):
+        return 300 - 300*x10/x11
+    def constraint13(x10,x11):
+        return 300*x10/x11 - 375
+    #print(constraint1(x1,x3))
+    eval_list = torch.stack([constraint1(x1,x3),constraint2(x1,x3),constraint3(x2,x3),constraint4(x2,x3),constraint5(x1,x2,x3,x5,x7,x9,x11,x13),constraint6(x1,x2,x3,x5,x7,x9,x11,x13),constraint7(x5,x7),constraint8(x6,x7),constraint9(x6,x7),constraint10(x9,x11),constraint11(x9,x11),constraint12(x10,x11),constraint13(x10,x11)])
+    return eval_list
+def g2(x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13):
+    def constraint1(x1,x3):
+        return 24*x1 - x3 
+    def constraint2(x1,x3):
+        return x3 - 32*x1 
+    def constraint3(x2,x3):
+        return 240 - 200*x2/x3 
+    def constraint4(x2,x3):
+        return 200*x2/x3 - 320 
+    def constraint5(x1,x2,x3,x5,x7,x9,x11,x13):
+        return .2 - (x2/(2*x1 + x3 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000))
+    def constraint6(x1,x2,x3,x5,x7,x9,x11,x13):
+       return  (x2/(2*x1 + x3 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)) - 5 
+    def constraint7(x5,x7):
+        return 50*x5/3 - x7 
+    def constraint8(x6,x7):
+        return 240 - 250*x6/x7 
+    def constraint9(x6,x7):
+        return 250*x6/x7 - 310 
+    def constraint10(x9,x11):
+        return 10*x9 - x11 
+    def constraint11(x9,x11):
+        return x11 - 90*x9/7 
+    def constraint12(x10,x11):
+        return 300 - 300*x10/x11 
+    def constraint13(x10,x11):
+        return 300*x10/x11 - 375
+    eval_list = [constraint1(x1,x3),constraint2(x1,x3),constraint3(x2,x3),constraint4(x2,x3),constraint5(x1,x2,x3,x5,x7,x9,x11,x13),constraint6(x1,x2,x3,x5,x7,x9,x11,x13),constraint7(x5,x7),constraint8(x6,x7),constraint9(x6,x7),constraint10(x9,x11),constraint11(x9,x11),constraint12(x10,x11),constraint13(x10,x11)]
+    return eval_list
+def constvec(x):
+    return evaluate_constraints(
+        x[0], x[1], x[2], x[3], x[4],
+        x[5], x[6], x[7], x[8], x[9],
+        x[10], x[11], x[12]
+    )
+def g2_v(x):
+    return g2(
+        x[0], x[1], x[2], x[3], x[4],
+        x[5], x[6], x[7], x[8], x[9],
+        x[10], x[11], x[12]
+    )
+def ev_x(x):
+    return evaluate_constraints(
+        x[0], x[1], x[2], x[3], x[4],
+        x[5], x[6], x[7], x[8], x[9],
+        x[10], x[11], x[12]
+    )
 
 def list_to_intervals(X: list):
 
@@ -729,11 +816,11 @@ def optim(f,constraints,bounds):
 
     x.requires_grad_()
 
-    lam = torch.ones((9,))
+    lam = torch.ones((13,))
 
-    x_l=torch.cat([bounds.lower,torch.zeros((9,))])
+    x_l=torch.cat([bounds.lower,torch.zeros((13,))])
 
-    x_u=torch.cat([bounds.upper,1e20*torch.ones((9,))])
+    x_u=torch.cat([bounds.upper,1e20*torch.ones((13,))])
 
     optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=5, batch_mode=True,cost_use_gradient=True)
 
@@ -743,7 +830,7 @@ def optim(f,constraints,bounds):
 
             optimizer.zero_grad()
 
-            loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(0,constraints(x)**2))*rho/2
+            loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(torch.zeros(len(constraints(x))),constraints(x)**2))*rho/2
 
             loss.backward()
 
@@ -881,7 +968,7 @@ def bounds_vars(x,variable_bounds):
 
     return variable_bounds.lower - x, x - variable_bounds.upper
 
-def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float) -> torch.tensor:
+def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float,interval_cost) -> torch.tensor:
 
     L = create_tensor_tuple(lower,upper)
     
@@ -893,7 +980,7 @@ def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float) -> t
     
     return lower[mask],upper[mask]
 
-def feasibility_via_points(var_bounds,g,npoints = 1000000,):
+def feasibility_via_points(var_bounds,g,npoints = 3000000,):
 
     domain = var_bounds.packed()
 
@@ -935,9 +1022,9 @@ def solve_convex_program(constraints,bounds):
 
     x_u=bounds.upper
 
-    optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=4, max_iter=50, batch_mode=True,cost_use_gradient=True)
+    optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=400, max_iter=500, batch_mode=True,cost_use_gradient=True)
 
-    for ci in range(100):
+    for ci in range(1000):
 
         def closure():
 
@@ -959,15 +1046,15 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
     L = create_tensor_tuple(lower,upper)
 
     constrs = constraints(L)
-
+    #print(-8*L[0] + L[10])
     mask = torch.ones(size = (len(lower),),dtype = bool)
-
+    #print(constrs[3].lower > 0)
     for c in constrs:
 
         rule_outs = c.lower
-
+        #print(torch.all(rule_outs > 0))
         mask = torch.where(rule_outs <= 0, mask,False)
-
+        #print(torch.count_nonzero(mask))
     return lower[mask],upper[mask]
 
 
@@ -983,13 +1070,13 @@ def sympy_grad_lambdas(expr, sym_vars,):
 def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes):
 
     L = create_tensor_tuple(lower,upper)
-
+    #print((L[0]))
     _,grad_fns = sympy_grad_lambdas(expr,vars)
 
     mask = torch.ones((len(lower)),dtype = bool)
 
     for i,fn in enumerate(grad_fns):
-
+        #print(i)
         grad = fn(*L)
 
         if isinstance(grad,int):
@@ -1007,7 +1094,8 @@ def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes)
         consts = constraints(L)
 
         for c in consts:
-
+            #print(torch.count_nonzero(mask),lb,ub)
+            #print((torch.all(c.lower < torch.zeros(len(c.lower)))))
             if(torch.all(c.lower < torch.zeros(len(c.lower)))):
 
                 mask = torch.where(lb > 0, torch.tensor(False),mask)
@@ -1019,17 +1107,41 @@ def rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes)
 def bounded_vars(lower,upper,x):
 
     return lower + (upper - lower)*torch.sigmoid(x)
+def box_vertices(lower: torch.Tensor, upper: torch.Tensor):
+
+    assert lower.ndim == 1 and upper.ndim == 1 and lower.shape == upper.shape
+
+    n = lower.shape[0]
+
+    device = lower.device
+
+    # number of vertices
+    m = 1 << n  # 2**n
+
+    idx = torch.arange(m, device=device, dtype=torch.long).unsqueeze(1)  # (m,1)
+
+    bits = ((idx >> torch.arange(n, device=device, dtype=torch.long)) & 1).to(torch.float32)
+
+    vertices = lower + bits * (upper - lower)  # broadcasting shape (m,n)
+
+    return vertices
 
 def main(X:IntervalTensor) -> "float":
 
     x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
 
     x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
+    MF1 = (2*x1 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)/(2*x1 + x3 + 50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)
+    MF2 = ( 50*x5/3 + 10*x9/7 + x11 + x13 + 20000) / (50*x5/3 + x7 + 10*x9/7 + x11 + x13 + 20000)
+    MF3 = (10*x9/7 + x13 + 20000)/(10*x9/7 + x11 + x13 + 20000)
+    cost1 = MF1**-1.5935*185214*x1**.3322*x3**.2362*x4**.1079*5**.1616*10**-5.1 + (.2085*(.2*x2/10**3) + 2.509*(.2*x2/10**3)**.736 + .9744*(.2*x2/10**3)**-.229)*50**.93
+    cost2 = MF2**-1.5935*185214*x5**.3322*x7**.2362*x8**.1079*5**.1616*10**-5.1 + ((.2085*(.2*x6/10**3) + 2.509*(.2*x6/10**3)**.736 + .9744*(.2*x6/10**3)**-.229)*50**.93)
+    cost3 = MF3**-1.5935*185214*x9**.3322*x11**.2362*x12**.1079*10**-5.1 + ((.0705*(x10/10**2) - .1807*((x10/10**2)**-1.33) + 166.87*((x10/10**2)**.498))*10**-.07)
+    costin = (15822*(x13*10**3)**.786)*(10**-5.1)
+    costlau = 85*(3*(x3 + x7 + x11)/1000)**.460
 
     f = (
-            5 * (x1 + x2 + x3 + x4)
-            - 5 * (x1**2 + x2**2 + x3**2 + x4**2)
-            - (x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12+x13)
+            cost1 + cost2 + cost3 + costin + costlau
         )
 
     GUB = torch.tensor([float("inf")])
@@ -1037,7 +1149,6 @@ def main(X:IntervalTensor) -> "float":
     i = 0
 
     A,B = X.split_box_midpoint()
-
     mins,maxes = X.lower,X.upper
     # tl = .9*torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])
     # tu = torch.tensor([1,1,1,1,1,1,1,1,1,3.5,3.5,3.5,1])
@@ -1054,28 +1165,30 @@ def main(X:IntervalTensor) -> "float":
         #break
         tensors = create_tensor_tuple(A,B)
 
-        costvec = interval_cost(tensors)
+        #costvec = interval_cost(tensors)
+
+        costvec = interval_cost_2(tensors)
 
         lower = costvec.lower
 
         #if(i != 0):
             
-        cost_a = interval_cost(A.T)
+        cost_a = interval_cost_2(A.T)
 
-        cost_b = interval_cost(B.T)
+        cost_b = interval_cost_2(B.T)
 
-        row_msk_a = torch.all(g(A.T) < torch.zeros((g(A.T).size())),dim = 0)
+        row_msk_a = torch.all(ev_x(A.T) < torch.zeros((ev_x(A.T).size())),dim = 0)
 
-        row_msk_b = torch.all(g(B.T) < torch.zeros((g(B.T).size())),dim = 0)
+        row_msk_b = torch.all(ev_x(B.T) < torch.zeros((ev_x(B.T).size())),dim = 0)
 
         mask_a = cost_a[row_msk_a]
-
+        #print(len(torch.all(ev_x(A.T) < torch.zeros((ev_x(A.T).size())),dim = 0)))
         mask_b = cost_b[row_msk_b]
 
         # Only update GUB when we have feasible points and the min cost improves it.
         has_b = mask_b.numel() > 0
         has_a = mask_a.numel() > 0
-        print(has_b and (torch.min(mask_b) < GUB), has_a and (torch.min(mask_a) < GUB))
+        #print(has_b and (torch.min(mask_b) < GUB), has_a and (torch.min(mask_a) < GUB))
 
         if has_b and (torch.min(mask_b) < GUB):
             GUB = torch.min(mask_b)
@@ -1090,7 +1203,18 @@ def main(X:IntervalTensor) -> "float":
         index = torch.where(mask)[0][lind]
 
         var_bounds = IntervalTensor(A[index],B[index])
+        vertices = box_vertices(A[index],B[index])
+        #print(interval_cost(vertices.T), 1)
+        #print(g(vertices.T))
+        cost_v = interval_cost_2(vertices.T)
 
+        row_msk_v = torch.all(ev_x(vertices.T) < torch.zeros((ev_x(vertices.T).size())),dim = 0)
+        #print(torch.count_nonzero(row_msk_v))
+        mask_v = cost_v[row_msk_v]
+        has_v = mask_v.numel() > 0
+        if has_v and (torch.min(mask_v) < GUB):
+            GUB = torch.min(mask_v)
+        #break
         mask = torch.ones((len(lower)),dtype = bool)
         
         mask[index] = False #This should certainly be changed later
@@ -1107,27 +1231,28 @@ def main(X:IntervalTensor) -> "float":
         #else:
 
         #local_min = feasibility_via_points(var_bounds,g)
-
-        local_min = solve_convex_program(g,var_bounds)
-
+        #local_min = solve_convex_program(ev_x,var_bounds)
+        #local_min = feasibility_via_points(var_bounds,ev_x,10000000)
+        local_min = optim(interval_cost_2,ev_x,var_bounds)
         if(isinstance(local_min,int)):
 
             print("not feasible")
 
-            continue
+            #continue
 
-        if torch.any(torch.tensor(g(local_min)) > torch.zeros(len(g(local_min)))):
+        elif torch.any(torch.tensor(ev_x(local_min)) > torch.zeros(len(ev_x(local_min)))):
 
             print("not feasible by optimizer")
 
-            continue
+            #continue
 
-        if interval_cost(local_min) < GUB:
+        else:
+            if interval_cost_2(local_min) < GUB:
 
-            GUB = interval_cost(local_min)
-        print(GUB)
+                GUB = interval_cost_2(local_min)
+            print(GUB)
         mask = lower <= GUB
-
+        print("GUB", GUB)
         A,B = A[mask],B[mask]
 
         new_A, new_B = var_bounds.split_box_midpoint()
@@ -1138,64 +1263,65 @@ def main(X:IntervalTensor) -> "float":
 
         #new_A,new_B = new_A[mask],new_B[mask]
 
-        dL,dH = rule_out_domains_cost(new_A,new_B,GUB)
-
-        dL2,dH2 = rule_out_domains_constraints(dL,dH,constraints)
-
-        dlf,dhf = rule_out_domains_derivatives(f,(x),dL2,dH2,constraints,local_min,mins,maxes)
-
+        dL,dH = rule_out_domains_cost(new_A,new_B,GUB,interval_cost_2)
+        print(len(dL))
+        dL2,dH2 = rule_out_domains_constraints(dL,dH,g2_v)
+        print(len(dL2))
+        dlf,dhf = rule_out_domains_derivatives(f,(x),dL2,dH2,g2_v,local_min,mins,maxes)
+        print(len(dlf))
+        #print(len(dlf))
         A = torch.vstack((A,dlf))
 
         B = torch.vstack((B,dhf))
-
-        if i == 255:
-            print("=== ITERATION 255 SNAPSHOT ===")
-            print("GUB:", GUB)
-            print("A,B shapes:", A.shape, B.shape)
-            print("domain_diameter:", domain_diameter(A, B))
-            print("lower min/max:", lower.min().item(), lower.max().item())
-            print("num remaining domains:", A.shape[0])
-            print("==============================")
-            return A, B
+        print(len(A),len(B))
+        # if i == 255:
+        #     print("=== ITERATION 255 SNAPSHOT ===")
+        #     print("GUB:", GUB)
+        #     print("A,B shapes:", A.shape, B.shape)
+        #     print("domain_diameter:", domain_diameter(A, B))
+        #     print("lower min/max:", lower.min().item(), lower.max().item())
+        #     print("num remaining domains:", A.shape[0])
+        #     print("==============================")
+        #     return A, B
         print(f"iteration {i} complete", domain_diameter(A,B))
 
         i+= 1
 
-        converged = convergence_criterion(A,B,1e-5)
+        converged = convergence_criterion(A,B,-1e-5)
 
         if converged:
 
             return A,B
         
-        minis = torch.min(A,0)[0]
+        # minis = torch.min(A,0)[0]
 
-        maxis = torch.max(B,0)[0]
+        # maxis = torch.max(B,0)[0]
 
-        lengths = maxis-minis
+        # lengths = maxis-minis
 
-        if(lengths[0] < 1):
+        # if(lengths[0] < 1):
 
-            print("This iteration")
+        #     print("This iteration")
 
 def test_interval_cost(lower,upper,):
     lower = lower.reshape(1,13)
     upper = upper.reshape(1,13)
     L = create_tensor_tuple(lower,upper)
     costvec = interval_cost(L)
-    print(costvec)
+    #print(costvec)
     assert costvec.lower < 0
 def test_constraint_rule_out(lower,upper):
     lower = lower.reshape(1,13)
     upper = upper.reshape(1,13)
     x,y = rule_out_domains_constraints(lower,upper,constraints)
-    print(x,y)
+    #print(x,y)
     assert len(x) > 0
     assert len(y) > 0
 def test_domain_derivative_rule_out(expr,vars,lower,upper,constraints,x,mins,maxes):
     lower = lower.reshape(1,13)
     upper = upper.reshape(1,13)
     x1,y = rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes)
-    print(x1,y)
+    #print(x1,y)
     assert len(x1) > 0
     assert len(y) > 0
 
@@ -1203,12 +1329,16 @@ if __name__ == "__main__":
 
     s = 13
 
-    X = IntervalTensor(torch.tensor([0,0,0,0,0,0,0,0,0,2.3,2.3,2.3,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,3.5,3.5,3.5,1]))
+    #X = IntervalTensor(torch.tensor([0,0,0,0,0,0,0,0,0,2,2,2,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,5,5,5,1]))
 
-    print(interval_cost(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
+    #print(interval_cost(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
 
-    print(constraints(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
+    #print(constraints(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
 
+    X = IntervalTensor(torch.tensor([100.,4700,3000.,125,10,365,300,75,5,50,50,50,2.5]),torch.tensor([120,4900.,3500,150,100,370,380,100,50,200,200,70,4]))
+    pt = torch.tensor([100.001,4715.25,3000.02,125.002,10.0028,370,300.005,75.0046,5.00138,50.0046,50.0046,50.0074,2.50005])
+    print(interval_cost_2(pt))
+    print(g2_v(pt))
     #print(X)
     A,B = main(X = X)
     #point = torch.tensor([.3,.5,.6])
