@@ -665,7 +665,231 @@ class LBFGSB(Optimizer):
 
 
 
+import numpy as np
+from scipy.optimize import linprog
 
+def tighten_bounds_by_feasibility(lb, ub, tol=1e-9, verbose=True):
+    """
+    Tighten per-variable bounds by solving LPs:
+      x_i_min = min x_i  s.t. Ax<=b, lb<=x<=ub
+      x_i_max = max x_i  s.t. Ax<=b, lb<=x<=ub
+    Then returns tightened bounds. This is safe: does not remove any feasible points.
+
+    Returns:
+      lb_new, ub_new, mins, maxs, spans, feasible
+    """
+    n = 13
+    lb = np.asarray(lb, dtype=float).reshape(-1)
+    ub = np.asarray(ub, dtype=float).reshape(-1)
+    if lb.size != n or ub.size != n:
+        raise ValueError("lb and ub must be length 13")
+    if np.any(lb > ub):
+        return lb, ub, None, None, None, False
+
+    # bounds list for linprog
+    bounds = []
+    for i in range(n):
+        lo = None if np.isneginf(lb[i]) else float(lb[i])
+        hi = None if np.isposinf(ub[i]) else float(ub[i])
+        bounds.append((lo, hi))
+
+    # fixed constraints Ax <= b (your g1..g9)
+    A = np.zeros((9, n), dtype=float)
+    b = np.zeros(9, dtype=float)
+
+    A[0, 0] = 2; A[0, 1] = 2; A[0, 9] = 1; A[0, 10] = 1; b[0] = 10.0
+    A[1, 0] = 2; A[1, 2] = 2; A[1, 9] = 1; A[1, 10] = 1; b[1] = 10.0
+    A[2, 1] = 2; A[2, 2] = 2; A[2, 10] = 1; A[2, 11] = 1; b[2] = 10.0
+    A[3, 0] = -8; A[3, 9] = 1; b[3] = 0.0
+    A[4, 1] = -8; A[4, 10] = 1; b[4] = 0.0
+    A[5, 2] = -8; A[5, 11] = 1; b[5] = 0.0
+    A[6, 3] = -2; A[6, 4] = -1; A[6, 9] = 1; b[6] = 0.0
+    A[7, 5] = -2; A[7, 6] = -1; A[7, 10] = 1; b[7] = 0.0
+    A[8, 7] = -2; A[8, 8] = -1; A[8, 11] = 1; b[8] = 0.0
+
+    # quick feasibility check first (objective 0)
+    r0 = linprog(np.zeros(n), A_ub=A, b_ub=b, bounds=bounds, method="highs")
+    if not r0.success:
+        if verbose:
+            print("Domain infeasible:", r0.message)
+        return lb, ub, None, None, None, False
+
+    mins = np.full(n, np.nan)
+    maxs = np.full(n, np.nan)
+
+    for i in range(n):
+        e = np.zeros(n); e[i] = 1.0
+
+        rmin = linprog(e, A_ub=A, b_ub=b, bounds=bounds, method="highs")
+        if not rmin.success:
+            raise ValueError(f"min bound LP failed for x[{i}]: {rmin.message}")
+        mins[i] = rmin.x[i]
+
+        rmax = linprog(-e, A_ub=A, b_ub=b, bounds=bounds, method="highs")
+        if not rmax.success:
+            raise ValueError(f"max bound LP failed for x[{i}]: {rmax.message}")
+        maxs[i] = rmax.x[i]
+
+    # tighten
+    lb_new = np.maximum(lb, mins)
+    ub_new = np.minimum(ub, maxs)
+
+    # numerical cleanup
+    lb_new[np.abs(lb_new) < tol] = 0.0
+    ub_new[np.abs(ub_new) < tol] = 0.0
+
+    spans = ub_new - lb_new
+
+    if verbose:
+        fixed = np.where(spans <= tol)[0].tolist()
+        #print("Fixed-by-feasibility vars (span <= tol):", fixed)
+        # Uncomment if you want detailed ranges:
+        # for i in range(n):
+        #     #print(i, lb_new[i], ub_new[i], spans[i])
+
+    return lb_new, ub_new, mins, maxs, spans, True
+
+import numpy as np
+from scipy.optimize import linprog
+
+def solve_and_find_degenerate_vars(lb, ub, c, tol=1e-8, verbose=True):
+    """
+    All-in-one for your fixed constraint set (g1..g9) with n=13 variables.
+
+    Solves:
+        min c^T x
+        s.t. A x <= b   (from g1..g9)
+             lb <= x <= ub
+
+    Then finds variable-wise ranges over the optimal face:
+        {x : A x <= b, lb<=x<=ub, c^T x = z*}
+
+    Inputs:
+      lb, ub: numpy arrays length 13, or scalars, or None (unbounded). (NumPy only as requested.)
+      c:      numpy array length 13 (objective).
+      tol:    tolerance for declaring a variable "free" (max-min > tol).
+      verbose: #print status.
+
+    Returns dict with:
+      - x_star: optimal point (13,)
+      - z_star: optimal objective value (float)
+      - mins: per-variable minimum over optimal set (13,)
+      - maxs: per-variable maximum over optimal set (13,)
+      - spans: maxs - mins (13,)
+      - free_vars: list of indices i where spans[i] > tol
+      - res: original linprog result
+    """
+    n = 13
+
+    # ---------- expand lb/ub ----------
+    def _to_array(x, name):
+        if x is None:
+            return None
+        arr = np.asarray(x, dtype=float)
+        if arr.shape == ():  # scalar
+            return np.full(n, float(arr))
+        if arr.shape[0] != n:
+            raise ValueError(f"{name} must be scalar, length {n}, or None")
+        return arr
+
+    lb_arr = _to_array(lb, "lb")
+    ub_arr = _to_array(ub, "ub")
+    if lb_arr is None:
+        lb_arr = np.full(n, -np.inf)
+    if ub_arr is None:
+        ub_arr = np.full(n, np.inf)
+
+    if np.any(lb_arr > ub_arr):
+        bad = np.where(lb_arr > ub_arr)[0].tolist()
+        raise ValueError(f"Infeasible box bounds: lb > ub for indices {bad}")
+
+    bounds = []
+    for i in range(n):
+        lo = None if np.isneginf(lb_arr[i]) else float(lb_arr[i])
+        hi = None if np.isposinf(ub_arr[i]) else float(ub_arr[i])
+        bounds.append((lo, hi))
+
+    # ---------- build your A,b once ----------
+    A = np.zeros((9, n), dtype=float)
+    b = np.zeros(9, dtype=float)
+
+    # g1: 2*x0 + 2*x1 + x9 + x10 <= 10
+    A[0, 0] = 2; A[0, 1] = 2; A[0, 9] = 1; A[0, 10] = 1; b[0] = 10.0
+    # g2: 2*x0 + 2*x2 + x9 + x10 <= 10
+    A[1, 0] = 2; A[1, 2] = 2; A[1, 9] = 1; A[1, 10] = 1; b[1] = 10.0
+    # g3: 2*x1 + 2*x2 + x10 + x11 <= 10
+    A[2, 1] = 2; A[2, 2] = 2; A[2, 10] = 1; A[2, 11] = 1; b[2] = 10.0
+    # g4: -8*x0 + x9 <= 0
+    A[3, 0] = -8; A[3, 9] = 1; b[3] = 0.0
+    # g5: -8*x1 + x10 <= 0
+    A[4, 1] = -8; A[4, 10] = 1; b[4] = 0.0
+    # g6: -8*x2 + x11 <= 0
+    A[5, 2] = -8; A[5, 11] = 1; b[5] = 0.0
+    # g7: -2*x3 - x4 + x9 <= 0
+    A[6, 3] = -2; A[6, 4] = -1; A[6, 9] = 1; b[6] = 0.0
+    # g8: -2*x5 - x6 + x10 <= 0
+    A[7, 5] = -2; A[7, 6] = -1; A[7, 10] = 1; b[7] = 0.0
+    # g9: -2*x7 - x8 + x11 <= 0
+    A[8, 7] = -2; A[8, 8] = -1; A[8, 11] = 1; b[8] = 0.0
+
+    # ---------- solve original LP ----------
+    c = np.asarray(c, dtype=float).ravel()
+    if c.shape[0] != n:
+        raise ValueError(f"c must be length {n}")
+
+    res = linprog(c, A_ub=A, b_ub=b, bounds=bounds, method="highs")
+    if verbose:
+        print("LP status:", res.status, "-", res.message)
+
+    if not res.success:
+        raise ValueError(f"LP solve failed: {res.message}")
+
+    x_star = res.x
+    z_star = float(c @ x_star)
+
+    # If objective is (near) zero vector, "optimal face" is basically the whole feasible region.
+    if np.linalg.norm(c, ord=np.inf) < 1e-15 and verbose:
+        print("Note: c is (near) zero; every feasible point is optimal, so many variables may look 'degenerate'.")
+
+    # ---------- find variable ranges over the optimal face c^T x = z* ----------
+    A_eq = c.reshape(1, -1)
+    b_eq = np.array([z_star], dtype=float)
+
+    mins = np.full(n, np.nan)
+    maxs = np.full(n, np.nan)
+
+    for i in range(n):
+        e = np.zeros(n); e[i] = 1.0
+
+        rmin = linprog(e, A_ub=A, b_ub=b, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+        if not rmin.success:
+            raise ValueError(f"Failed computing min for x[{i}]: {rmin.message}")
+        mins[i] = rmin.x[i]
+
+        rmax = linprog(-e, A_ub=A, b_ub=b, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+        if not rmax.success:
+            raise ValueError(f"Failed computing max for x[{i}]: {rmax.message}")
+        maxs[i] = rmax.x[i]
+
+    spans = maxs - mins
+    free_vars = np.where(spans > tol)[0].tolist()
+
+    if verbose:
+        print("Optimal objective z* =", z_star)
+        print("Free (non-unique) variables at optimum:", free_vars)
+        if free_vars:
+            for i in free_vars:
+                print(f"  x[{i}] in [{mins[i]:.6g}, {maxs[i]:.6g}]  (span {spans[i]:.6g})")
+
+    return {
+        "x_star": x_star.copy(),
+        "z_star": z_star,
+        "mins": mins,
+        "maxs": maxs,
+        "spans": spans,
+        "free_vars": free_vars,
+        "res": res,
+    }
 
 
 
@@ -721,11 +945,12 @@ def list_to_intervals(X: list):
     return [IntervalTensor.from_packed(x) for x in X]
 
 def domain_diameter(lower,upper,eps):
-
+    
     lengths = upper - lower
+    #print(lengths)
     if(torch.all(lengths < eps)):
         return True
-    #print(lengths)
+    ##print(lengths)
     return False
 import numpy as np
 from scipy.optimize import linprog
@@ -900,16 +1125,18 @@ def create_tensor_tuple(lower,upper):
 
     return tuple(IntervalTensor(lower[:,i],upper[:,i]) for i in range(n))
 
-def optim(f,constraints,bounds):
+def optim(f,constraints,bounds,init_guess = None):
 
     rho = 1
 
     b = bounds.packed()
-   #print(b.shape)
+   ##print(b.shape)
+    
     init_midpoint = torch.mean(b,axis = 1)
-
-    x = init_midpoint.detach().clone()
-
+    if init_guess is None:
+        x = init_midpoint.detach().clone()
+    else:
+        x = torch.tensor(init_guess)
     x.requires_grad_()
 
     lam = torch.ones((9,)).requires_grad_()
@@ -926,26 +1153,26 @@ def optim(f,constraints,bounds):
 
             optimizer.zero_grad()
 
-            loss = f(x) + (torch.dot(lam,constraints(x))) #+ torch.sum(torch.max(torch.zeros(len(constraints(x))),constraints(x)**2))*rho/2
+            loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(torch.zeros(len(constraints(x))),torch.dot(lam,constraints(x))**2))*rho/2
 
             loss.backward()
 
             return loss
-        #rho *= 1.01
+        rho *= 1.05
         optimizer.step(closure)
-
+    print(f(x) + (torch.dot(lam,constraints(x))), lam)
     return x.detach().clone()
 
 
 def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float,interval_cost) -> torch.tensor:
 
-    #L = create_tensor_tuple(lower,upper)
+    L = create_tensor_tuple(lower,upper)
     
-    costs = interval_cost(lower,upper)
-    #print(costs)
-    #rule_outs = costs.packed()
+    costs = interval_cost(L)
+    ##print(costs)
+    rule_outs = costs.packed()
 
-    mask = costs <= GUB
+    mask = costs.lower <= GUB
     
     return lower[mask],upper[mask]
 
@@ -960,9 +1187,9 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
     mask = torch.ones(size = (len(lower),),dtype = bool)
 
     for c in constrs:
-        #print(c.lower,c.upper)
+        ##print(c.lower,c.upper)
         rule_outs = c.lower
-        #print(len(c.lower))
+        ##print(len(c.lower))
         #break
         mask &= (rule_outs <= 0)
 
@@ -1112,56 +1339,176 @@ def box_vertices(lower: torch.Tensor, upper: torch.Tensor):
 import numpy as np
 from scipy.optimize import linprog
 
-def optimal_variable_ranges(A_ub, b_ub, bounds, c, tol=1e-8):
+def find_feasible_point(lb, ub, tol=1e-9, verbose=True):
     """
+    Find a feasible x for the fixed 9-constraint / 13-variable system (see user's g1..g9).
+    Accepts lb, ub as numpy arrays (length 13) or scalars (applied to all variables).
     Returns:
-      x_star: one optimal solution found by linprog
-      z_star: optimal objective value
-      mins, maxs: arrays of per-variable min/max over the optimal face
-      free_vars: indices where max-min > tol  (variables not uniquely determined at optimum)
-      result: the original linprog result object
+        x : numpy.ndarray shape (13,)  -- feasible point (within tol)
+    Raises:
+        ValueError if no feasible point found (includes slack diagnostics).
     """
-    A_ub = np.asarray(A_ub, dtype=float) if A_ub is not None else None
-    b_ub = np.asarray(b_ub, dtype=float) if b_ub is not None else None
-    c = np.asarray(c, dtype=float)
+    n = 13
 
-    # 1) Solve the original LP
-    res = linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs")
-    if not res.success:
-        raise ValueError(f"LP solve failed: {res.message}")
+    # --- validate/expand lb, ub to arrays of length n ---
+    def _to_array(x, name):
+        if x is None:
+            return None
+        arr = np.asarray(x, dtype=float)
+        if arr.shape == ():
+            return np.full(n, float(arr))
+        if arr.shape[0] != n:
+            raise ValueError(f"{name} must be scalar or length {n}")
+        return arr
 
-    x_star = res.x
-    z_star = float(c @ x_star)
+    lb_arr = _to_array(lb, 'lb')
+    ub_arr = _to_array(ub, 'ub')
 
-    n = c.size
-    mins = np.full(n, np.nan)
-    maxs = np.full(n, np.nan)
+    if lb_arr is None:
+        lb_arr = np.full(n, -np.inf)
+    if ub_arr is None:
+        ub_arr = np.full(n, np.inf)
 
-    # 2) Add objective equality constraint to stay on optimal face
-    # c^T x == z_star
-    A_eq = c.reshape(1, -1)
-    b_eq = np.array([z_star], dtype=float)
+    if np.any(lb_arr > ub_arr):
+        bad = np.where(lb_arr > ub_arr)[0].tolist()
+        raise ValueError(f"Infeasible box bounds: lb > ub for variable indices {bad}")
 
-    # 3) For each variable, minimize and maximize it over the optimal set
+    # Build bounds for linprog: replace +/-inf with None
+    bounds = []
     for i in range(n):
-        e = np.zeros(n); e[i] = 1.0
+        low = None if np.isneginf(lb_arr[i]) else float(lb_arr[i])
+        high = None if np.isposinf(ub_arr[i]) else float(ub_arr[i])
+        bounds.append((low, high))
 
-        # min x_i
-        rmin = linprog(e, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
-                       bounds=bounds, method="highs")
-        if rmin.success:
-            mins[i] = rmin.x[i]
+    # --- Build A_ub, b_ub from your constraint list (g1..g9) ---
+    # Constraints are of the form: sum coeff_i * x_i <= rhs
 
-        # max x_i  <=>  min -x_i
-        rmax = linprog(-e, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
-                       bounds=bounds, method="highs")
-        if rmax.success:
-            maxs[i] = rmax.x[i]
+    A = np.zeros((9, n), dtype=float)
+    b = np.zeros(9, dtype=float)
 
-    spans = maxs - mins
-    free_vars = np.where(spans > tol)[0].tolist()
+    # g1: 2*x0 + 2*x1 + x9 + x10 <= 10
+    A[0, 0] = 2
+    A[0, 1] = 2
+    A[0, 9] = 1
+    A[0, 10] = 1
+    b[0] = 10.0
 
-    return x_star, z_star, mins, maxs, free_vars, res
+    # g2: 2*x0 + 2*x2 + x9 + x10 <= 10
+    A[1, 0] = 2
+    A[1, 2] = 2
+    A[1, 9] = 1
+    A[1, 10] = 1
+    b[1] = 10.0
+
+    # g3: 2*x1 + 2*x2 + x10 + x11 <= 10
+    A[2, 1] = 2
+    A[2, 2] = 2
+    A[2, 10] = 1
+    A[2, 11] = 1
+    b[2] = 10.0
+
+    # g4: -8*x0 + x9 <= 0
+    A[3, 0] = -8
+    A[3, 9] = 1
+    b[3] = 0.0
+
+    # g5: -8*x1 + x10 <= 0
+    A[4, 1] = -8
+    A[4, 10] = 1
+    b[4] = 0.0
+
+    # g6: -8*x2 + x11 <= 0
+    A[5, 2] = -8
+    A[5, 11] = 1
+    b[5] = 0.0
+
+    # g7: -2*x3 - x4 + x9 <= 0
+    A[6, 3] = -2
+    A[6, 4] = -1
+    A[6, 9] = 1
+    b[6] = 0.0
+
+    # g8: -2*x5 - x6 + x10 <= 0
+    A[7, 5] = -2
+    A[7, 6] = -1
+    A[7, 10] = 1
+    b[7] = 0.0
+
+    # g9: -2*x7 - x8 + x11 <= 0
+    A[8, 7] = -2
+    A[8, 8] = -1
+    A[8, 11] = 1
+    b[8] = 0.0
+
+    # --- 1) Try pure feasibility with zero objective ---
+    c = np.zeros(n, dtype=float)
+    res = linprog(c, A_ub=A, b_ub=b, bounds=bounds, method='highs')
+
+    if verbose:
+        print("Pure feasibility linprog status:", res.status, "-", res.message)
+
+    if res.success:
+        x = res.x
+        max_violation = float(np.max(np.maximum(A.dot(x) - b, 0.0))) if A.size else 0.0
+        if verbose:
+            print("max constraint violation (pure attempt):", max_violation)
+        if max_violation <= tol:
+            return x.copy()
+        # else continue to slack test
+
+    # --- 2) Slack-augmented LP: minimize sum(s) subject to A x - s <= b, s >= 0 ---
+    m = A.shape[0]
+    # New variable vector is [x (n), s (m)]
+    c2 = np.hstack([np.zeros(n, dtype=float), np.ones(m, dtype=float)])  # minimize sum(s)
+    # A_aug @ [x;s] <= b  where A_aug = [A  -I_m]
+    A_aug = np.hstack([A, -np.eye(m, dtype=float)]) if m > 0 else np.zeros((0, n + m))
+    b_aug = b.copy() if m > 0 else np.array([])
+
+    # bounds for augmented variables: original x bounds + s bounds (s >= 0)
+    bounds_aug = bounds + [(0.0, None) for _ in range(m)]
+
+    res2 = linprog(c2, A_ub=A_aug, b_ub=b_aug, bounds=bounds_aug, method='highs')
+
+    if verbose:
+        print("Slack-minimizing linprog status:", res2.status, "-", res2.message)
+
+    if not res2.success:
+        raise ValueError(f"Solver failed for both pure feasibility and slack LP. Message: {res.message}; {res2.message}")
+
+    x2 = res2.x[:n]
+    s2 = res2.x[n:]
+    max_s = float(np.max(s2)) if s2.size else 0.0
+    sum_s = float(np.sum(s2)) if s2.size else 0.0
+    max_violation_direct = float(np.max(np.maximum(A.dot(x2) - b, 0.0))) if A.size else 0.0
+
+    if verbose:
+        print(f"Slack results -> sum(s)={sum_s:.6g}, max(s)={max_s:.6g}, max_violation_direct={max_violation_direct:.6g}")
+
+    if max_s <= tol and max_violation_direct <= tol:
+        return x2.copy()
+
+    # Not feasible within tolerance
+    raise ValueError(
+        f"No feasible x found within tol={tol}. "
+        f"Slack LP returned sum(s)={sum_s:.6g}, max(s)={max_s:.6g}; direct max violation={max_violation_direct:.6g}."
+    )
+
+
+# --------------------
+# Example usage:
+# --------------------
+if __name__ == "__main__":
+    # Example: simple box bounds (all variables between 0 and 10)
+    lb = np.zeros(13)
+    ub = np.full(13, 10.0)
+
+    try:
+        x_feas = find_feasible_point(lb, ub, tol=1e-8, verbose=True)
+        #print("Feasible x:", x_feas)
+    except ValueError as e:
+        print("Feasibility failed:", e)
+
+
 
 def main(X:IntervalTensor) -> "float":
 
@@ -1186,36 +1533,40 @@ def main(X:IntervalTensor) -> "float":
     GUB = torch.tensor([0.])
 
     i = 0
-
+    _,_,A,B,_,_ = tighten_bounds_by_feasibility(X.lower,X.upper)
+    X = IntervalTensor(torch.tensor(A),torch.tensor(B))
+    #print(interval_cost(create_tensor_tuple(X.lower.reshape(1,13),X.upper.reshape(1,13))))
+    ##print(tighten_bounds_by_feasibility(X.lower,X.upper))
+    #print(A,B)
     A,B = X.split_box_midpoint()
     mins,maxes = X.lower,X.upper
     #A,B = X.lower,X.upper
     converged = False
-    A,B = rule_out_domains_cost(A,B,GUB,structural_objective_lb)
+    
+    A,B = rule_out_domains_cost(A,B,GUB,interval_cost)
     A,B = rule_out_domains_constraints(A,B,constraints)
     A,B = rule_out_domains_derivatives(f,(x),A,B,constraints,mins,maxes)
 
-    #print(len(A))
     while converged != True:
+        #break
+        tensors = create_tensor_tuple(A,B)
 
-        #tensors = create_tensor_tuple(A,B)
+        costvec = interval_cost(tensors)
 
-        costvec = structural_objective_lb(A,B)
-
-        lower = costvec
+        lower = costvec.lower
 
         mask = torch.isfinite(lower)
 
         _,lind = lower[mask].min(dim = 0)
 
         index = torch.where(mask)[0][lind]
-
+        #_,_,minies,maxies,_,_ = tighten_bounds_by_feasibility(A[index],B[index])
         var_bounds = IntervalTensor(A[index],B[index])
-        
+        ##print(var_bounds)
         mask = torch.ones((len(lower)),dtype = bool)
-        
+        #break
         mask[index] = False #This should certainly be changed later
-
+        #break
         lower = lower[mask]
 
         A,B = A[mask],B[mask]
@@ -1224,14 +1575,15 @@ def main(X:IntervalTensor) -> "float":
             #feasible_points = feasibility_via_points(var_bounds,g)
         #break
         #local_min = optim_feasible(interval_cost,g,var_bounds)
-        #print()
+        ##print()
         #else:
 
         #local_min = feasibility_via_points(var_bounds,g)
         #local_min = solve_convex_program(ev_x,var_bounds)
         #local_min = feasibility_via_points(var_bounds,ev_x,10000000)
         local_min = optim(interval_cost,g,var_bounds)
-
+        print(g(local_min),local_min)
+        ##print(local_min,interval_cost(local_min))
         if(isinstance(local_min,int)):
 
             print("not feasible")
@@ -1243,19 +1595,21 @@ def main(X:IntervalTensor) -> "float":
                 lb = np.asarray(var_bounds.lower)
                 ub = np.asarray(var_bounds.upper)
                 x_feas = find_feasible_point(lb, ub, tol=1e-8, verbose=True)
-                print("Feasible x:", x_feas)
-                if(interval_cost(x_feas) < GUB):
-                    GUB = interval_cost(x_feas)
+                #print("Feasible x:", x_feas)
+                res = optim(interval_cost,g,var_bounds,init_guess = x_feas)
+                #print(torch.any(torch.tensor(g(res)) > 0))
+                if(interval_cost(res) < GUB):
+                    GUB = interval_cost(res)
             except ValueError as e:
                 print("Feasibility failed:", e)
         else:
             if interval_cost(local_min) < GUB:
-                #print(interval_cost(local_min))
+                ##print(interval_cost(local_min))
                 GUB = interval_cost(local_min)
         mask = lower <= GUB
         #if(torch.isclose(GUB))
         #GUB = interval_cost_2(local_min)
-        print("GUB", GUB, "LB", costvec[index])
+        #print("GUB", GUB, "LB", costvec.lower[index])
         A,B = A[mask],B[mask]
         new_A, new_B = var_bounds.split_box_midpoint()
 
@@ -1265,18 +1619,18 @@ def main(X:IntervalTensor) -> "float":
 
         #new_A,new_B = new_A[mask],new_B[mask]
 
-        dL,dH = rule_out_domains_cost(new_A,new_B,GUB,structural_objective_lb)
-        print(len(dL))
+        dL,dH = rule_out_domains_cost(new_A,new_B,GUB,interval_cost)
+        #print(len(dL))
         dL2,dH2 = rule_out_domains_constraints(dL,dH,constraints)
-        print(len(dL2))
+        #print(len(dL2))
         dlf,dhf = rule_out_domains_derivatives(f,(x),dL2,dH2,constraints,mins,maxes)
-        print(len(dlf))
         #print(len(dlf))
+        ##print(len(dlf))
         A = torch.vstack((A,dlf))
 
         B = torch.vstack((B,dhf))
 
-        print(f"iteration {i} complete", domain_diameter(A,B,1),len(A))
+        #print(f"iteration {i} complete", domain_diameter(A,B,1),len(A))
 
         i+= 1
 
@@ -1285,44 +1639,31 @@ def main(X:IntervalTensor) -> "float":
         if converged:
 
             return A,B
-# def test_mins_maxes():
-#      interval1 = IntervalTensor((torch.zeros(13,2)),torch.ones(13,2))
-#      interval2 = IntervalTensor(torch.tensor([[0,.5],[0,.5],[.2,0]]),torch.tensor([[.5,1],[.5,1],[1,.5]]))
-
-#      mins1 = torch.zeros((13,2))
-#      maxs1 = torch.ones((13,2))
-#      mins2 = torch.tensor([.2,0])
-#      maxs2 = torch.tensor([1.,.5])
-#      print(interval1.lower == mins1)
-#      print(interval1.upper == maxs1)
-#      print(interval2.lower == mins2)
-#      print(interval2.upper == maxs2)
-#      print(torch.any(interval2.upper == maxs2,dim = 0))
 if __name__ == "__main__":
 
     s = 13
 
-    X = IntervalTensor(torch.tensor([0,0,0,0,0,0,0,0,0,2,2,2,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,5,5,5,1]))
+    X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,100,100,100,1]))
 
-    #print(interval_cost(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
+    ##print(interval_cost(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
 
-    #print(constraints(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
+    ##print(constraints(torch.tensor([1,1,1,1,1,1,1,1,1,3,3,3,1])))
 
     #X = IntervalTensor(torch.tensor([100.,4700,3000.,125,10,365,300,75,5,50,50,50,2.5]),torch.tensor([120,4900.,3500,150,100,370,380,100,50,200,200,70,4]))
     #tp = IntervalTensor(torch.tensor([100.,4715.25,3000.,125,10,369.99,300,75,5,50,50,50,2.5]),torch.tensor([100.001,4715.28,3000.02,125.002,10.0028,370,300.005,75.0046,5.00138,50.0046,50.0046,50.0074,2.50005]))
-    #print(rule_out_domains_constraints((tp.lower).reshape(1,13),(tp.upper).reshape(1,13),g2_v))
-    #print(g2_v
+    ##print(rule_out_domains_constraints((tp.lower).reshape(1,13),(tp.upper).reshape(1,13),g2_v))
+    ##print(g2_v
     # pt = torch.tensor([100.001,4715.25,3000.02,125.002,10.0028,370,300.005,75.0046,5.00138,50.0046,50.0046,50.0074,2.50005])
-    # print(interval_cost_2(pt))
-    # print(g2_v(pt))
-    #print(X)
+    # #print(interval_cost_2(pt))
+    # #print(g2_v(pt))
+    ##print(X)
     # test_mins_maxes()
     #A,B = main(X = X)
     #point = torch.tensor([.3,.5,.6])
-    main(X = X)    # print(interval_cost(x1,x2))
-    # print(constraints(1.,2.))
+    main(X = X)    # #print(interval_cost(x1,x2))
+    # #print(constraints(1.,2.))
     # return_min_and_max(interval_cost,constraints,bounds)
-    # print(interval_cost(0,0))
+    # #print(interval_cost(0,0))
     # Split the Box domain at the midpoint (so we need to think of a way to structure this properly)
     # Evaluate the cost function at each of the 2^n new domains
     # Select the domain with the current lowest (NON-Negative INF) bound as the incumbent interval
@@ -1352,14 +1693,14 @@ if __name__ == "__main__":
 #     eps = 100
 #     nits = 1
 #     it = 0
-#     #print(len(constraints(*init_guess)))
+#     ##print(len(constraints(*init_guess)))
 #     while it < nits:
        
 #         L = f(x) + lam @ g(x)
 #         grad_x = torch.autograd.grad(L, x, create_graph=True)[0]
 #         H = torch.autograd.functional.hessian(lambda x_: f(x_) + lam @ g(x_), x)
 #         J = torch.autograd.functional.jacobian(g, x)
-#         #print(H,J)
+#         ##print(H,J)
 #         KKT = torch.zeros(n_var + n_consts, n_var + n_consts)
 #         KKT[:n_var, :n_var] = H
 #         KKT[:n_var, n_var:] = J.T
@@ -1371,13 +1712,13 @@ if __name__ == "__main__":
 #         dlam = delta[n_var:]
 #         alpha = 1
 #         new_x = x + alpha*dx
-#         #print(g(new_x))
+#         ##print(g(new_x))
 #         # while not torch.all(g(new_x) <= 0.):
 #         #     alpha *= .8
-#         #     print(g(new_x))
+#         #     #print(g(new_x))
 #         #     new_x = x + alpha*dx
 #         for i in range(5):
-#             #print( dx*alpha )
+#             ##print( dx*alpha )
 #             if torch.all(g(new_x) <= 0.):
 #                 break
 #             else:
@@ -1389,12 +1730,12 @@ if __name__ == "__main__":
 
 #         lam = lam + dlam
 #         it += 1
-#         #print(g(x))
-#         #print(x + dx)
-#         #print(lam + dlam)
+#         ##print(g(x))
+#         ##print(x + dx)
+#         ##print(lam + dlam)
 #         #if eps < tol:
 
-#             #print("Converged!", x, lam)
+#             ##print("Converged!", x, lam)
 #     return x
 # def optim_feasible(f,constraints,bounds):
 
@@ -1554,20 +1895,20 @@ def g_x(x):
 #     upper = upper.reshape(1,13)
 #     L = create_tensor_tuple(lower,upper)
 #     costvec = interval_cost(L)
-#     #print(costvec)
+#     ##print(costvec)
 #     assert costvec.lower < 0
 # # def test_constraint_rule_out(lower,upper):
 # #     lower = lower.reshape(1,13)
 # #     upper = upper.reshape(1,13)
 # #     x,y = rule_out_domains_constraints(lower,upper,constraints)
-# #     #print(x,y)
+# #     ##print(x,y)
 # #     assert len(x) > 0
 # #     assert len(y) > 0
 # def test_domain_derivative_rule_out(expr,vars,lower,upper,constraints,x,mins,maxes):
 #     lower = lower.reshape(1,13)
 #     upper = upper.reshape(1,13)
 #     x1,y = rule_out_domains_derivatives(expr,vars,lower,upper,constraints,x,mins,maxes)
-#     #print(x1,y)
+#     ##print(x1,y)
 #     assert len(x1) > 0
 #     assert len(y) > 0
 
@@ -1619,7 +1960,7 @@ def evaluate_constraints(x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13):
         return 300 - 300*x10/x11
     def constraint13(x10,x11):
         return 300*x10/x11 - 375
-    #print(constraint1(x1,x3))
+    ##print(constraint1(x1,x3))
     eval_list = torch.stack([constraint1(x1,x3),constraint2(x1,x3),constraint3(x2,x3),constraint4(x2,x3),constraint5(x1,x2,x3,x5,x7,x9,x11,x13),constraint6(x1,x2,x3,x5,x7,x9,x11,x13),constraint7(x5,x7),constraint8(x6,x7),constraint9(x6,x7),constraint10(x9,x11),constraint11(x9,x11),constraint12(x10,x11),constraint13(x10,x11)])
     return eval_list
 def g2(x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13):
