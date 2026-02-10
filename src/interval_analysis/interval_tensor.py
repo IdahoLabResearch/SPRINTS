@@ -1028,16 +1028,32 @@ class IntervalTensor:
         sub_lower = torch.where(mask, mid, lower)
         # Upper bounds
         sub_upper = torch.where(mask, upper, mid)
-        #print(sub_lower.shape,sub_upper.shape)
-        # Stack into (2^n, n, 2)
-        #subdomains = torch.stack((sub_lower, sub_upper), dim=-1)
-        # x,y = sub_lower.reshape(3,8),sub_upper.reshape(3,8)
-        # x1 = x.view(1,3,8)
-        # print(x1.unbind(dim = 1)[0])
-        # print(x.view(1,3,8))
-        #print(sub_lower.reshape(3,8),sub_upper.reshape(3,8))
-        #print(IntervalTensor(sub_lower,sub_upper))
+
         return sub_lower,sub_upper
+    def split_box_onedim(self):
+        bounds = self.packed()          # shape (n, 2)
+        lower = bounds[:, 0]
+        upper = bounds[:, 1]
+
+        # Compute widths and find largest coordinate
+        widths = upper - lower
+        split_dim = torch.argmax(widths)
+
+        # Midpoint
+        mid = 0.5 * (lower[split_dim] + upper[split_dim])
+
+        # Allocate outputs
+        sub_lower = lower.repeat(2, 1)
+        sub_upper = upper.repeat(2, 1)
+
+        # First child: [lower, mid]
+        sub_upper[0, split_dim] = mid
+
+        # Second child: [mid, upper]
+        sub_lower[1, split_dim] = mid
+
+        return sub_lower, sub_upper
+
     def split_box_point(self, point: torch.Tensor):
         """
         Vectorized split of an n-dimensional box into 2^n subdomains
