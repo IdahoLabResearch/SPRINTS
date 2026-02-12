@@ -164,7 +164,7 @@ def main(X:IntervalTensor) -> "float":
         )
 
 
-    GUB = torch.tensor([-15.])
+    GUB = torch.tensor([-0.])
     lowest_gub = 1e20
     i = 0
     eps = 1e-6
@@ -263,11 +263,154 @@ def main(X:IntervalTensor) -> "float":
         if converged:
             print("hi")
             return A,B
+from mccormick import *
+def main_mc(X):
+    A1 = torch.tensor([
+    # x0  x1  x2  x3  x4  x5  x6  x7  x8  x9  x10 x11
+    [ 2,  2,  0,  0,  0,  0,  0,  0,  0,  1,  1,  0,0],  # g1
+    [ 2,  0,  2,  0,  0,  0,  0,  0,  0,  1,  1,  0,0],  # g2
+    [ 0,  2,  2,  0,  0,  0,  0,  0,  0,  0,  1,  1,0],  # g3
+    [-8,  0,  0,  0,  0,  0,  0,  0,  0,  1,  0,  0,0],  # g4
+    [ 0, -8,  0,  0,  0,  0,  0,  0,  0,  0,  1,  0,0],  # g5
+    [ 0,  0, -8,  0,  0,  0,  0,  0,  0,  0,  0,  1,0],  # g6
+    [ 0,  0,  0, -2, -1,  0,  0,  0,  0,  1,  0,  0,0],  # g7
+    [ 0,  0,  0,  0,  0, -2, -1,  0,  0,  0,  1,  0,0],  # g8
+    [ 0,  0,  0,  0,  0,  0,  0, -2, -1,  0,  0,  1,0],  # g9
+])
+
+    b = torch.tensor([
+        10,  # g1
+        10,  # g2
+        10,  # g3
+        0,  # g4
+        0,  # g5
+        0,  # g6
+        0,  # g7
+        0,  # g8
+        0,  # g9
+    ])
+    x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
+
+    x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
+    
+    f = (
+            (5*(x1*x2*x3*x4) + 5*(x1**2*x2**2*x3**2*x4**2) - sp.log(x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
+        )
+
+
+    GUB = torch.tensor([0])
+    lowest_gub = 1e20
+    i = 0
+    eps = 1e-6
+    # _,_,A,B,_,_ = tighten_bounds_by_feasibility(A1,b,X.lower,X.upper,)
+
+    # X = IntervalTensor(torch.tensor(A),torch.tensor(B))
+
+    A,B = X.split_box_midpoint()
+    print(A)
+    mins,maxes = X.lower,X.upper
+
+    converged = False
+    
+    A,B = rule_out_domains_cost(A,B,GUB,interval_cost)
+    A,B = rule_out_domains_constraints(A,B,constraints)
+    A,B = rule_out_domains_derivatives(f,(x),A,B,constraints,mins,maxes)
+    print(A)
+    while converged != True:
+        x0 = (A + B)/2
+        X2 = create_mc_tuple(A,B,x0)
+        #print(torch.log(X2[0] + X2[1] + X2[2] + X2[3]))
+        f1 = (5*(X2[0]*X2[1]*X2[2]*X2[3])
+         + 5*(X2[0]**2*X2[1]**2*X2[2]**2*X2[3]**2)
+         - torch.log(X2[4] * X2[5] * X2[6] *X2[7] * X2[8] * X2[9] * X2[10] * X2[11] * X2[12]))
+        #costvec = structural_objective_lb(A,B)
+
+        LB,_ = f1.bound_over_box(x0_vec=x0, x_lo=A, x_hi=B)
+        #print(LB)
+        #break
+        lower = LB
+        mask = torch.isfinite(lower)
+
+        _,lind = lower[mask].min(dim = 0)
+
+        index = torch.where(mask)[0][lind]
+        print(torch.abs(GUB - lower[index]))
+        var_bounds = IntervalTensor(A[index],B[index])
+
+        mask = torch.ones((len(lower)),dtype = bool)
+
+        mask[index] = False
+
+        lower = lower[mask]
+
+        A,B = A[mask],B[mask]
+
+        #local_min = optim(interval_cost,g,var_bounds)
+
+        local_min = feasibility_via_points(var_bounds,g,npoints = 400000)
+        
+
+        if(isinstance(local_min,int)):
+
+            print("not feasible")
+            continue
+        
+        elif torch.any(torch.tensor(g(local_min)) > 0):
+
+            print("not feasible by optimizer")
+            try:
+                lb = np.asarray(var_bounds.lower)
+                ub = np.asarray(var_bounds.upper)
+                x_feas = find_feasible_point(A,b,lb, ub, tol=1e-8, verbose=True)
+                #print("Feasible x:", x_feas)
+                res = optim(interval_cost,g,var_bounds,init_guess = x_feas)
+                #print(torch.any(torch.tensor(g(res)) > 0))
+                if(interval_cost(res) < GUB):
+                    GUB = interval_cost(res)
+            except ValueError as e:
+                print("Feasibility failed:", e)
+        else:
+            if interval_cost(local_min) < GUB:
+                ##print(interval_cost(local_min))
+                GUB = interval_cost(local_min)
+        mask = lower <= GUB
+        #print(g(local_min),local_min)
+        # if torch.abs(lowest_gub - interval_cost(local_min)) < eps:
+        #     converged = True
+        #     return local_min
+        if GUB < lowest_gub:
+            lowest_gub = GUB
+        
+        A,B = A[mask],B[mask]
+
+        new_A, new_B = var_bounds.split_box_onedim()
+
+        dL,dH = rule_out_domains_cost(new_A,new_B,GUB,interval_cost)
+
+        dL2,dH2 = rule_out_domains_constraints(dL,dH,constraints)
+
+        dlf,dhf = rule_out_domains_derivatives(f,(x),dL2,dH2,constraints,mins,maxes)
+
+        A = torch.vstack((A,dlf))
+
+        B = torch.vstack((B,dhf))
+
+        i+= 1
+
+        converged = domain_diameter(A,B,.001)
+        #print(GUB, f"iteration {i} complete", len(A))
+        if converged:
+            print("hi")
+            print(A,B)
+            print(A.shape,B.shape)
+            print(interval_cost(A.T),interval_cost(B.T))
+            return A,B
 if __name__ == "__main__":
 
     X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,100,100,100,1]))
 
-    main(X = X)
+    #main(X = X)
+    main_mc(X = X)
 
 
 

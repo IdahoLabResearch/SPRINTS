@@ -6,6 +6,7 @@ torch.manual_seed(0)
 from typing import Callable
 from functools import reduce
 import math
+from interval_analysis import *
 be_verbose=False
 class LBFGSB(Optimizer):
     """Implements L-BFGS-B algorithm.
@@ -998,7 +999,7 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
 
 def interval_cost(x):
 
-    return (5*(x[0] + x[1] + x[2] + x[3]) - 5*(x[0]**2 + x[1]**2 + x[2]**2 + x[3]**2) - (x[4] + x[5] + x[6] + x[7] + x[8] + x[9] + x[10] + x[11] + x[12]))
+    return (5*(x[0]*x[1]*x[2]*x[3]) + 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - torch.log(x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
 
 
 # def find_feasible_point(lb, ub, tol=1e-9, verbose=True):
