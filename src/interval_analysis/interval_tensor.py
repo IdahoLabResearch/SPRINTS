@@ -1,8 +1,12 @@
 import torch
+
 import math
-# from torch import __sin__ as sin
+
+
 from typing import Any, Dict, Callable,Tuple
+
 _TORCH_DISPATCH: Dict[Callable[..., Any], Callable[..., Any]] = {}
+
 def implements(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator to register an IntervalTensor implementation for a torch function."""
 
@@ -11,6 +15,7 @@ def implements(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]],
         return fn
 
     return decorator
+
 class IntervalTensor:
     """Interval-valued tensor with outward-rounded arithmetic.
 
@@ -67,6 +72,7 @@ class IntervalTensor:
         if impl is None:
             return NotImplemented
         return impl(*args, **kwargs)
+    
     @classmethod
     def from_packed(cls, packed: torch.Tensor, *, dim: int = -1) -> "IntervalTensor":
         """Create an IntervalTensor from a packed tensor.
@@ -501,45 +507,6 @@ class IntervalTensor:
         rhi = torch.where(strictly_pos, tight_hi, rhi)
         return IntervalTensor(rlo, rhi)
 
-    # def __pow__(self,other):
-    #     '''
-    #     Returns the exponentiation of an interval [lower, upper]
-    #     Rewrite __pow__ soon, this does not currently work
-    #     :param self: Description
-    #     :param other: the power we must take the interval to
-    #     Note that we cannot exponentiate intervals that touch 0 with negative powers. Hence, we return [upper],[inf]
-    #     '''
-    #     if isinstance(other,IntervalTensor):
-    #         return NotImplemented
-    #     crosses_zero = (self.lower < 0) & (self.upper > 0)
-    #     touches_right = (self.lower < 0) & (self.upper == 0)
-    #     touches_left = (self.lower == 0) & (self.upper > 0)
-    #     print(other < 0)
-    #     print(crosses_zero)
-    #     if touches_right & other < 0:
-    #         return IntervalTensor(float("-inf"),torch.pow(self.lower,other))
-    #     if touches_left & other < 0:
-    #         return IntervalTensor(torch.pow(self.upper),float("inf"))
-    #     if crosses_zero & other < 0:
-    #         return IntervalTensor(float("-inf"),float("inf"))
-    #     if other < 0:
-    #         rlo = abs(self.lower)
-    #         rhi = abs(self.upper)
-    #         tmp = rlo
-    #         rlo = torch.where(rlo < rhi,rhi,rlo)
-    #         rhi = torch.where(rlo == rhi, tmp,rhi)
-    #         rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
-    #         return IntervalTensor(rlo,rhi)
-    #     elif other >= 0:
-    #         rlo = abs(self.lower)
-    #         rhi = abs(self.upper)
-    #         tmp = rlo
-    #         rlo = torch.where(rlo > rhi, rhi, rlo)
-    #         rhi = torch.where(rlo == rhi, tmp, rhi)
-    #         rlo = torch.where(crosses_zero,torch.zeros_like(rlo),rlo)
-    #         rlo,rhi = torch.pow(rlo,other),torch.pow(rhi,other)
-    #         return IntervalTensor(rlo,rhi)
-    #     return NotImplemented
     @staticmethod
     def _contains_shifted_period_points(lo: torch.Tensor, hi: torch.Tensor, *, shift: float, period: float) -> torch.Tensor:
         """Return mask where [lo,hi] contains a point of the form shift + k*period."""
@@ -918,7 +885,11 @@ class IntervalTensor:
         if isinstance(input, IntervalTensor):
             return input * other
         return _require_interval(other) * input
-
+    @implements(torch.reciprocal)
+    def _torch_reciprocal(input: Any, **kwargs):
+        if isinstance(input, IntervalTensor):
+            return 1 / input
+        return torch.true_divide(input,1)
 
     @implements(torch.true_divide)
     def _torch_true_divide(input: Any, other: Any, **kwargs):
@@ -955,7 +926,8 @@ class IntervalTensor:
                                                                   torch.exp:_torch_exp,
                                                                   torch.tanh:_torch_tanh,
                                                                   torch.floor:_torch_floor,
-                                                                  torch.pow:_torch_pow}
+                                                                  torch.pow:_torch_pow,
+                                                                  torch.reciprocal:_torch_reciprocal}
     @staticmethod
     def __torch_function__(func,types,args=(),kwargs = None):
         if kwargs is None:
@@ -1030,6 +1002,51 @@ class IntervalTensor:
         sub_upper = torch.where(mask, upper, mid)
 
         return sub_lower,sub_upper
+    def union_interval(self):
+
+
+        L_union = self.lower.amin(dim=0)  # per-column min over N rows
+        U_union = self.upper.amax(dim=0)  # per-column max over N rows
+        return IntervalTensor(L_union,U_union)
+    def split_box_multidim(self, n: int):
+        bounds = self.packed()          # shape (d, 2)
+        lower = bounds[:, 0]
+        upper = bounds[:, 1]
+
+        d = lower.shape[0]
+        if n < 1:
+            # no split -> one child identical to original
+            return lower.unsqueeze(0), upper.unsqueeze(0)
+        if n > d:
+            n = d
+
+        widths = upper - lower
+        split_dims = torch.topk(widths, k=n).indices  # (n,)
+        mids = 0.5 * (lower[split_dims] + upper[split_dims])  # (n,)
+
+        num_children = 1 << n  # 2^n
+
+        # Base bounds for all children
+        sub_lower = lower.repeat(num_children, 1)
+        sub_upper = upper.repeat(num_children, 1)
+
+        # Vectorized bit-patterns: bits[child, i] in {0,1} for i-th split dim
+        device = lower.device
+        child_ids = torch.arange(num_children, device=device)  # (2^n,)
+        bits = ((child_ids[:, None] >> torch.arange(n, device=device)[None, :]) & 1).to(torch.bool)  # (2^n, n)
+
+        # Broadcast mids to (2^n, n)
+        mids_bc = mids.unsqueeze(0).expand(num_children, n)
+
+        # Update only the selected dims, vectorized
+        # bit==0 => upper = mid (lower half)
+        # bit==1 => lower = mid (upper half)
+        cols = split_dims  # (n,)
+        sub_upper[:, cols] = torch.where(bits, sub_upper[:, cols], mids_bc)
+        sub_lower[:, cols] = torch.where(bits, mids_bc, sub_lower[:, cols])
+
+        return sub_lower, sub_upper
+
     def split_box_onedim(self):
         bounds = self.packed()          # shape (n, 2)
         lower = bounds[:, 0]
@@ -1053,6 +1070,48 @@ class IntervalTensor:
         sub_lower[1, split_dim] = mid
 
         return sub_lower, sub_upper
+    def split_all_onedim(self):
+        """
+        Split each axis-aligned box [lower_i, upper_i] into two boxes along its
+        largest-width dimension.
+
+        Args:
+            lower: (N, D) tensor of lower bounds
+            upper: (N, D) tensor of upper bounds
+
+        Returns:
+            new_lower: (2N, D)
+            new_upper: (2N, D)
+        """
+        if self.lower.ndim != 2 or self.upper.ndim != 2:
+            raise ValueError(f"lower and upper must be 2D; got {self.lower.shape=} {self.upper.shape=}")
+        if self.lower.shape != self.upper.shape:
+            raise ValueError(f"lower and upper must have same shape; got {self.lower.shape=} {self.upper.shape=}")
+        if self.lower.shape[1] != 13:
+            raise ValueError(f"Expected D=13; got D={self.lower.shape[1]}")
+
+        N, D = self.lower.shape
+
+        widths = self.upper - self.lower                        # (N, D)
+        split_dim = torch.argmax(widths, dim=1)       # (N,)
+
+        # Midpoints per box along chosen dim
+        idx = torch.arange(N, device=self.lower.device)
+        mid = 0.5 * (self.lower[idx, split_dim] + self.upper[idx, split_dim])  # (N,)
+
+        # Repeat each box twice (child0, child1)
+        new_lower = self.lower.repeat_interleave(2, dim=0).clone()  # (2N, D)
+        new_upper = self.upper.repeat_interleave(2, dim=0).clone()  # (2N, D)
+
+        # Child 0: [lower, mid] -> set upper at split_dim to mid
+        child0 = 2 * idx
+        new_upper[child0, split_dim] = mid
+
+        # Child 1: [mid, upper] -> set lower at split_dim to mid
+        child1 = 2 * idx + 1
+        new_lower[child1, split_dim] = mid
+
+        return new_lower, new_upper
 
     def split_box_point(self, point: torch.Tensor):
         """
@@ -1104,17 +1163,6 @@ def _require_interval(x: Any) -> IntervalTensor:
         if not isinstance(x, IntervalTensor):
             raise TypeError("Expected IntervalTensor")
         return x
-def interval_cost(x1,x2,x3):
-    return x1**-1*x2**2*x3
-def create_tensor_tuple(lower,upper):
-    n = lower.shape[1]
-    return tuple(IntervalTensor(lower[:,i],upper[:,i]) for i in range(n))
-"""
 
-TODO :
-- do we need _inflate? If so, why?
-- ... other methods for arithmetic operations
-- also figure out how to add float + IntervalTensor (above we implement IntervalTensor + float (l. 51))
-- also make lower and upper two columns in one tensor and select the columns using slicing
-"""
+
     

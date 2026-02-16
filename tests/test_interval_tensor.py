@@ -2,9 +2,9 @@ import math
 from decimal import Decimal, getcontext
 
 import torch
-
-from interval_tensor import IntervalTensor
-
+from interval_analysis.interval_tensor import IntervalTensor
+from mccormick.mccormick import create_mc_tuple
+from mccormick.mccormick import McCormickTensor
 
 # High precision so Decimal arithmetic on exact float values is reliable.
 getcontext().prec = 120
@@ -603,3 +603,338 @@ def test_packed():
     Y = X.packed()
     res = torch.tensor([[-1.,1.],[1.,2.]])
     assert(torch.allclose(Y,res))
+import math
+import importlib
+import pytest
+import torch
+
+# -------------------------
+# Try to import the real IntervalTensor.
+# If unavailable, define a minimal fallback with the ops we need.
+# -------------------------
+
+IntervalTensor = None
+
+def _try_import_intervaltensor():
+    global IntervalTensor
+    try:
+        mod = importlib.import_module("interval_analysis")
+        if hasattr(mod, "IntervalTensor"):
+            IntervalTensor = getattr(mod, "IntervalTensor")
+            return
+    except Exception:
+        pass
+
+_try_import_intervaltensor()
+
+if IntervalTensor is None:
+    class IntervalTensor:
+        """
+        Minimal interval arithmetic fallback for tests.
+
+        Supports:
+          - lower, upper tensors
+          - +, -, * with IntervalTensor and scalars/tensors
+          - torch functions: exp, log, sin, cos, reciprocal via torch.<fn>(IntervalTensor)
+        """
+        def __init__(self, lower: torch.Tensor, upper: torch.Tensor):
+            self.lower = lower
+            self.upper = upper
+
+        def __repr__(self):
+            return f"IntervalTensor(lower={self.lower}, upper={self.upper})"
+
+        def _coerce(self, other):
+            if isinstance(other, IntervalTensor):
+                return other.lower, other.upper
+            t = other if isinstance(other, torch.Tensor) else torch.tensor(other, device=self.lower.device, dtype=self.lower.dtype)
+            return t, t
+
+        def __add__(self, other):
+            lo2, hi2 = self._coerce(other)
+            return IntervalTensor(self.lower + lo2, self.upper + hi2)
+
+        def __radd__(self, other):
+            return self.__add__(other)
+
+        def __sub__(self, other):
+            lo2, hi2 = self._coerce(other)
+            return IntervalTensor(self.lower - hi2, self.upper - lo2)
+
+        def __rsub__(self, other):
+            lo2, hi2 = self._coerce(other)
+            # other - [lo,hi] = [other-hi, other-lo]
+            return IntervalTensor(lo2 - self.upper, hi2 - self.lower)
+
+        def __mul__(self, other):
+            lo2, hi2 = self._coerce(other)
+            a = self.lower * lo2
+            b = self.lower * hi2
+            c = self.upper * lo2
+            d = self.upper * hi2
+            lo = torch.minimum(torch.minimum(a, b), torch.minimum(c, d))
+            hi = torch.maximum(torch.maximum(a, b), torch.maximum(c, d))
+            return IntervalTensor(lo, hi)
+
+        def __rmul__(self, other):
+            return self.__mul__(other)
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if kwargs is None:
+                kwargs = {}
+            if func is torch.exp:
+                x = args[0]
+                return IntervalTensor(torch.exp(x.lower), torch.exp(x.upper))
+            if func is torch.log:
+                x = args[0]
+                # conservative: log invalid => -inf/inf
+                lo = torch.where(x.lower > 0, torch.log(x.lower), torch.full_like(x.lower, -torch.inf))
+                hi = torch.where(x.upper > 0, torch.log(x.upper), torch.full_like(x.upper, torch.inf))
+                return IntervalTensor(lo, hi)
+            if func is torch.sin:
+                # Conservative fallback: sin range could be [-1,1] unless interval is tiny.
+                x = args[0]
+                width = x.upper - x.lower
+                full = width >= (2 * math.pi)
+                lo = torch.where(full, torch.full_like(x.lower, -1.0), torch.minimum(torch.sin(x.lower), torch.sin(x.upper)))
+                hi = torch.where(full, torch.full_like(x.upper, 1.0), torch.maximum(torch.sin(x.lower), torch.sin(x.upper)))
+                # NOTE: this is not fully tight; fine for testing McCormick plumbing.
+                return IntervalTensor(lo, hi)
+            if func is torch.cos:
+                x = args[0]
+                width = x.upper - x.lower
+                full = width >= (2 * math.pi)
+                lo = torch.where(full, torch.full_like(x.lower, -1.0), torch.minimum(torch.cos(x.lower), torch.cos(x.upper)))
+                hi = torch.where(full, torch.full_like(x.upper, 1.0), torch.maximum(torch.cos(x.lower), torch.cos(x.upper)))
+                return IntervalTensor(lo, hi)
+            if func is torch.reciprocal:
+                x = args[0]
+                spans0 = (x.lower <= 0) & (x.upper >= 0)
+                lo = torch.where(spans0, torch.full_like(x.lower, -torch.inf), 1.0 / x.upper)
+                hi = torch.where(spans0, torch.full_like(x.upper, torch.inf), 1.0 / x.lower)
+                # if both negative, swap ordering:
+                lo2 = torch.minimum(lo, hi)
+                hi2 = torch.maximum(lo, hi)
+                return IntervalTensor(lo2, hi2)
+
+            return NotImplemented
+
+
+# -------------------------
+# Import your McCormickTensor / create_mc_tuple
+# Adjust this import path to match your project.
+# -------------------------
+# Example: from your_module import McCormickTensor, create_mc_tuple
+
+# For a common pattern: if the code is in "mccormick.py"
+#from mccormick import McCormickTensor, create_mc_tuple
+
+
+# -------------------------
+# Helpers
+# -------------------------
+
+def _rand_box(batch: int, n: int, *, lo=-2.0, hi=2.0, device="cpu", dtype=torch.float64):
+    a = (hi - lo) * torch.rand(batch, n, device=device, dtype=dtype) + lo
+    b = (hi - lo) * torch.rand(batch, n, device=device, dtype=dtype) + lo
+    lower = torch.minimum(a, b)
+    upper = torch.maximum(a, b)
+    return lower, upper
+
+def _rand_x0_in_box(lower, upper):
+    t = torch.rand_like(lower)
+    return lower + t * (upper - lower)
+
+def _eval_affine(a, b, x):
+    # a: (...,n), b:(...), x:(...,n)
+    return (a * x).sum(dim=-1) + b
+
+def _assert_sandwich_at_x0(mc: McCormickTensor, f_x0: torch.Tensor, atol=1e-10, rtol=1e-7):
+    assert torch.all(mc.cv <= mc.cc + atol)
+    assert torch.all(mc.cv <= f_x0 + atol + rtol * f_x0.abs())
+    assert torch.all(f_x0 <= mc.cc + atol + rtol * f_x0.abs())
+
+def _assert_global_cuts_conservative(mc: McCormickTensor, x0_vec: torch.Tensor, x_lo: torch.Tensor, x_hi: torch.Tensor, atol=1e-10):
+    LB, UB = mc.bound_over_box(x0_vec=x0_vec, x_lo=x_lo, x_hi=x_hi)
+    # Underestimator min over box should be <= true min (interval lower)
+    assert torch.all(LB <= mc.iv.lower + atol)
+    # Overestimator max over box should be >= true max (interval upper)
+    assert torch.all(UB >= mc.iv.upper - atol)
+
+def _maybe_cpu_cuda_param():
+    devs = ["cpu"]
+    if torch.cuda.is_available():
+        devs.append("cuda")
+    return devs
+
+
+# -------------------------
+# Tests
+# -------------------------
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_constant_constructor(device):
+    like = torch.zeros((), device=device, dtype=torch.float64)
+    mc = McCormickTensor.constant(3.5, n=4, like=like)
+    assert mc.x.shape == torch.Size([])
+    assert mc.gcv.shape == torch.Size([4])
+    assert torch.allclose(mc.lower, torch.tensor(3.5, device=device, dtype=torch.float64))
+    assert torch.allclose(mc.upper, torch.tensor(3.5, device=device, dtype=torch.float64))
+    assert torch.allclose(mc.cv, mc.cc)
+    assert torch.allclose(mc.gcv, torch.zeros(4, device=device, dtype=torch.float64))
+    assert torch.allclose(mc.gcc, torch.zeros(4, device=device, dtype=torch.float64))
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_variable_constructor_shapes(device):
+    batch, n = 5, 3
+    lower, upper = _rand_box(batch, n, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    xs = create_mc_tuple(lower, upper, x0)
+    assert len(xs) == n
+    for i, xi in enumerate(xs):
+        assert xi.x.shape == (batch,)
+        assert xi.gcv.shape == (batch, n)
+        # basis vector at index i
+        e = torch.zeros(batch, n, device=device, dtype=xi.x.dtype)
+        e[:, i] = 1.0
+        assert torch.allclose(xi.gcv, e)
+        assert torch.allclose(xi.gcc, e)
+        # bounds match
+        assert torch.allclose(xi.lower, lower[:, i])
+        assert torch.allclose(xi.upper, upper[:, i])
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_add_sub_mul_basic_sandwich(device):
+    torch.set_default_dtype(torch.float64)
+    batch, n = 8, 3
+    lower, upper = _rand_box(batch, n, lo=-1.5, hi=2.0, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    x1, x2, x3 = create_mc_tuple(lower, upper, x0)
+
+    expr = (x1 + 2.0) * (x2 - 0.5) - x3
+    f_x0 = (x0[:, 0] + 2.0) * (x0[:, 1] - 0.5) - x0[:, 2]
+
+    _assert_sandwich_at_x0(expr, f_x0)
+    _assert_global_cuts_conservative(expr, x0_vec=x0, x_lo=lower, x_hi=upper)
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_torch_dispatch_exp_log(device):
+    torch.set_default_dtype(torch.float64)
+    batch, n = 10, 2
+
+    # Ensure positive for log input
+    lower, upper = _rand_box(batch, n, lo=0.2, hi=2.0, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    x1, x2 = create_mc_tuple(lower, upper, x0)
+
+    expr = torch.exp(x1) + torch.log(x2)
+    f_x0 = torch.exp(x0[:, 0]) + torch.log(x0[:, 1])
+
+    _assert_sandwich_at_x0(expr, f_x0)
+    _assert_global_cuts_conservative(expr, x0_vec=x0, x_lo=lower, x_hi=upper)
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_torch_dispatch_div_reciprocal_non_spanning_zero(device):
+    torch.set_default_dtype(torch.float64)
+    batch, n = 7, 2
+
+    # Denominator strictly positive
+    lower, upper = _rand_box(batch, n, lo=0.5, hi=3.0, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    x1, x2 = create_mc_tuple(lower, upper, x0)
+
+    expr = x1 / x2
+    f_x0 = x0[:, 0] / x0[:, 1]
+
+    _assert_sandwich_at_x0(expr, f_x0)
+    _assert_global_cuts_conservative(expr, x0_vec=x0, x_lo=lower, x_hi=upper)
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_reciprocal_spans_zero_fallback_has_zero_grads(device):
+    torch.set_default_dtype(torch.float64)
+    batch, n = 4, 1
+
+    # Force spanning 0 for the only variable
+    lower = torch.tensor([[-1.0], [-0.1], [-2.0], [-0.5]], device=device, dtype=torch.float64)
+    upper = torch.tensor([[ 1.0], [ 0.2], [ 3.0], [ 0.7]], device=device, dtype=torch.float64)
+    x0 = torch.tensor([[0.5], [0.1], [1.0], [0.2]], device=device, dtype=torch.float64)
+
+    (x1,) = create_mc_tuple(lower, upper, x0)
+    r = torch.reciprocal(x1)
+
+    # fallback says: gradients zero
+    assert torch.allclose(r.gcv, torch.zeros_like(r.gcv))
+    assert torch.allclose(r.gcc, torch.zeros_like(r.gcc))
+    # cv/cc come from interval bounds (possibly inf)
+    assert torch.all(r.cv == r.iv.lower)
+    assert torch.all(r.cc == r.iv.upper)
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_pow_integer(device):
+    torch.set_default_dtype(torch.float64)
+    batch, n = 6, 2
+    lower, upper = _rand_box(batch, n, lo=-1.2, hi=1.3, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    x1, x2 = create_mc_tuple(lower, upper, x0)
+    
+    expr = x1**3 + x2**2
+    print(expr)
+    f_x0 = x0[:, 0] ** 3 + x0[:, 1] ** 2
+
+    _assert_sandwich_at_x0(expr, f_x0)
+    _assert_global_cuts_conservative(expr, x0_vec=x0, x_lo=lower, x_hi=upper)
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_sin_cos_safe_default(device):
+    torch.set_default_dtype(torch.float64)
+    batch, n = 5, 2
+    lower, upper = _rand_box(batch, n, lo=-3.0, hi=3.0, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    x1, x2 = create_mc_tuple(lower, upper, x0)
+    expr = torch.sin(x1) + torch.cos(x2)
+    f_x0 = torch.sin(x0[:, 0]) + torch.cos(x0[:, 1])
+
+    # Your sin/cos implementation uses interval bounds and zero gradients for safety.
+    _assert_sandwich_at_x0(expr, f_x0)
+    # Since gradients are zeroed by design, cut-based bounds are just constants;
+    # still should be conservative vs interval bounds.
+    _assert_global_cuts_conservative(expr, x0_vec=x0, x_lo=lower, x_hi=upper)
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_bilinear_cuts_valid_on_corners(device):
+    """
+    Stronger check for multiplication:
+    The affine cuts extracted at x0 must satisfy:
+      under(x) <= x*y <= over(x)
+    at all box corners (for the 2D case).
+    """
+    torch.set_default_dtype(torch.float64)
+    batch = 6
+    n = 2
+    lower, upper = _rand_box(batch, n, lo=-2.0, hi=2.0, device=device)
+    x0 = _rand_x0_in_box(lower, upper)
+
+    x1, x2 = create_mc_tuple(lower, upper, x0)
+    prod = x1 * x2
+
+    (a_cv, b_cv), (a_cc, b_cc) = prod.cut_coeffs(x0)
+
+    # Evaluate at 4 corners
+    corners = [
+        torch.stack([lower[:, 0], lower[:, 1]], dim=-1),
+        torch.stack([lower[:, 0], upper[:, 1]], dim=-1),
+        torch.stack([upper[:, 0], lower[:, 1]], dim=-1),
+        torch.stack([upper[:, 0], upper[:, 1]], dim=-1),
+    ]
+    for X in corners:
+        under = _eval_affine(a_cv, b_cv, X)
+        over = _eval_affine(a_cc, b_cc, X)
+        true = X[:, 0] * X[:, 1]
+        assert torch.all(under <= true + 1e-10)
+        assert torch.all(true <= over + 1e-10)
