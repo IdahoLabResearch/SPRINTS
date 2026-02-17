@@ -374,10 +374,6 @@ class IntervalTensor:
                 # odd integer: monotone increasing on R
                 return lo_k, hi_k
 
-            # even integer:
-            # - if interval entirely >=0: [lo^k, hi^k]
-            # - if interval entirely <=0: [hi^k, lo^k]  (because lo is "more negative")
-            # - if crosses 0: [0, max(lo^k, hi^k)]
             all_nonneg = lo >= 0
             all_nonpos = hi <= 0
 

@@ -6,6 +6,7 @@ torch.manual_seed(0)
 from typing import Callable
 from functools import reduce
 import math
+import sympy as sp
 from interval_analysis import *
 from mccormick import *
 be_verbose=False
@@ -609,25 +610,80 @@ class LBFGSB(Optimizer):
 
 
 
-
-def list_to_intervals(X: list):
-
-    return [IntervalTensor.from_packed(x) for x in X]
-
-def domain_diameter(lower,upper,eps):
+def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, maxes,var_to_constraints):
+    '''
+    Docstring for rule_out_domains_derivatives
     
-    lengths = upper - lower
-    #print(lengths)
-    if(torch.all(lengths < eps)):
-        return True
-    ##print(lengths)
-    return False
+    :param expr: Symbolic expression
+    :param vars: Variables involved in the symbolic expression
+    :param lower: current variable lower bounds
+    :param upper: current variable upper bounds
+    :param constraints: the same constraints used in the program.
+    :param mins: box constraints general lower bound
+    :param maxes: box constraints general upper bound
+    :param var_to_constraints: a map (dict) that describes which variables are involved in which constraints.
+    '''
+
+    num_boxes = lower.shape[0]
+
+    device = lower.device
+
+    # Build interval tuple for all boxes
+    L = create_tensor_tuple(lower, upper)
+
+    # Evaluate constraints once: list length 9 of IntervalTensor-like
+    consts = constraints(L)
+
+    
+
+    # Gradient interval functions
+    _, grad_fns = sympy_grad_lambdas(expr, vars)
+
+    prune = torch.zeros(num_boxes, dtype=torch.bool, device=device)
+
+    for i, fn in enumerate(grad_fns):
+
+        grad = fn(*L)
+
+        if isinstance(grad, int):
+
+            continue
+
+        lb = grad.lower
+
+        ub = grad.upper
+
+        # derivative excludes 0
+        deriv_nonzero = (lb > 0) | (ub < 0)
+
+        # variable i interior w.r.t global bounds on that coordinate
+        interior_i = (lower[:, i] > mins[i]) & (upper[:, i] < maxes[i])
+
+        # slackness only for constraints involving variable i
+        rel = var_to_constraints.get(i, [])
+
+        if len(rel) == 0:
+
+            # no inequality constraints involve x_i -> if it's interior, KKT doesn't need multipliers from g
+
+            slack_i = torch.ones(num_boxes, dtype=torch.bool, device=device)
+
+        else:
+
+            slack_i = torch.ones(num_boxes, dtype=torch.bool, device=device)
+
+            for k in rel:
+
+                slack_i &= (consts[k].upper < 0)
+
+        prune |= (slack_i & interior_i & deriv_nonzero)
+
+    keep = ~prune
+
+    return lower[keep], upper[keep]
 
 
 
-
-
-import sympy as sp
 def sympy_grad_lambdas(expr, sym_vars,):
 
     grad_exprs = [sp.diff(expr, v) for v in sym_vars]
@@ -654,10 +710,9 @@ def optim(f,constraints,bounds,init_guess = None):
 
     x_u=torch.cat([bounds.upper,1e20*torch.ones((9,))])
 
-    optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=200, batch_mode=True,cost_use_gradient=True)
-    # Switch back to 200 later
-    # 200 & 100 also good
-    for ci in range(100):
+    optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=250, batch_mode=True,cost_use_gradient=True)
+
+    for ci in range(150):
 
         def closure():
 
@@ -668,9 +723,11 @@ def optim(f,constraints,bounds,init_guess = None):
             loss.backward()
 
             return loss
+        
         rho *= 1.05
+
         optimizer.step(closure)
-    print(f(x) + (torch.dot(lam,constraints(x))), lam)
+
     return x.detach().clone()
 
 def feasibility_via_points(var_bounds,g,interval_cost,npoints = 3000000,):
@@ -696,6 +753,7 @@ def feasibility_via_points(var_bounds,g,interval_cost,npoints = 3000000,):
     _,ind = cst[msk].min(dim=0)
 
     return pts_eval[ind]
+
 def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float,interval_cost) -> torch.tensor:
 
     L = create_tensor_tuple(lower,upper)
@@ -728,3 +786,86 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
         mask &= (rule_outs <= 0)
 
     return lower[mask],upper[mask]
+
+def convergence_diameter(A,B,epsilon):
+
+    lengths = B - A
+
+    if torch.all(lengths < epsilon):
+
+        return True
+    
+    return False
+
+def convergence_eps(GUB,M,epsilon):
+
+    if torch.abs(GUB-M)/torch.abs(GUB) < epsilon:
+
+        return True
+    
+    return False
+def constraints(x):
+
+        c1 = 2*x[0] + 2*x[1] + x[9] + x[10] - 10
+
+        c2 = 2*x[0] + 2*x[2] + x[9] + x[10] - 10
+
+        c3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
+
+        c4 = -8*x[0] + x[9]
+
+        c5 = -8*x[1] + x[10]
+
+        c6 = -8*x[2] + x[11]
+
+        c7 = -2*x[3] - x[4] + x[9]
+
+        c8 = -2*x[5] - x[6] + x[10]
+
+        c9 = -2*x[7] - x[8] + x[11]
+
+        return [c1,c2,c3,c4,c5,c6,c7,c8,c9]
+x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
+
+x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
+X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,7,7,7,1]))
+f = (
+            (5*(x1*x2*x3*x4) + 5*(x1**2*x2**2*x3**2*x4**2) - sp.log(x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
+        )
+simple_func = (
+            (5*(x1+x2+x3+x4) - 5*(x1**2 + x2**2 + x3**2 + x4**2) - (x5 + x13 + x6 + x7 + x8 + x9 + x10 + x11 + x12))
+        )
+quadri_func = (
+            (5*(x1*x2*x3*x4) - 5*(x1**2*x2**2*x3**2*x4**2) - (x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
+        )
+def simple_cost(x):
+    return (5*(x[0]+x[1]+x[2]+x[3]) - 5*(x[0]**2+x[1]**2+x[2]**2+x[3]**2) - (x[4] + x[5] + x[6] + x[7] + x[8] + x[9] + x[10] + x[11] + x[12]))
+def quadri_cost(x):
+    return (5*(x[0]*x[1]*x[2]*x[3]) - 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - (x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
+def concave_cost(x):
+    return (5*(x[0]*x[1]*x[2]*x[3]) + 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - torch.log(x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
+var_to_constraints = {
+                0: [0, 1, 3],        # x0 in c1,c2,c4
+                1: [0, 2, 4],        # x1 in c1,c3,c5
+                2: [1, 2, 5],        # x2 in c2,c3,c6
+                3: [6],              # x3 in c7
+                4: [6],              # x4 in c7
+                5: [7],              # x5 in c8
+                6: [7],              # x6 in c8
+                7: [8],              # x7 in c9
+                8: [8],              # x8 in c9
+                9: [0, 1, 3, 6],     # x9 in c1,c2,c4,c7
+                10:[0, 1, 2, 4, 7],  # x10 in c1,c2,c3,c5,c8
+                11:[2, 5, 8],        # x11 in c3,c6,c9
+                12: [],              # x12 in no constraints
+                },
+params = dict(X = X, 
+              symbols = x,
+              function = simple_func,
+              cost = simple_cost,
+              constraints = constraints,
+              constraint_map = var_to_constraints,
+                optimizer_rule = "points",
+                convergence_criterion = "GUB",
+                epsilon = 1e-5,
+                max_constraint_violation = 1e-5)
