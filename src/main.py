@@ -21,7 +21,7 @@ COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2", "LIQUID"]
 X_TARGET = {"CR": 0.2}
 
-T = 5000.0
+T = 1300.0
 P = 1.0
 N_TOTAL = 1.0
 
@@ -55,6 +55,7 @@ def build_problem_setup():
     constraints, constraint_exprs, constraint_map = build_constraint_bundle(
         problem, sp_symbols, CONSTRAINT_EPS
     )
+    print(constraint_exprs)
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),

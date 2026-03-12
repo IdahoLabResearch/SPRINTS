@@ -652,7 +652,8 @@ def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, ma
     device = lower.device
 
     L = create_tensor_tuple(lower, upper)
-    consts = constraints(L) if constraints is not None else None
+
+    consts = constraints(L)
 
     if consts is None:
         slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
@@ -784,7 +785,7 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
 
     constrs = constraints(L)
 
-    mask = torch.all((constrs.lower <= 0) & (constrs.upper >= 0), dim=0)
+    mask = torch.all((constrs.lower <= 0), dim=0)
     return lower[mask],upper[mask]
 
 def convergence_diameter(A,B,epsilon):
@@ -1081,14 +1082,22 @@ def get_convergence_checker(convergence_criterion: str, epsilon: float):
 
 
 def build_constraint_bundle(problem, symbols, constraint_eps: float):
-    """Compile deferred equalities into two-sided inequality constraints.
+    """Compile deferred constraints into optimizer-ready inequality expressions.
 
-    Each equality ``c(x)=0`` is converted into the pair
-    ``c(x)-eps <= 0`` and ``-c(x)-eps <= 0`` so the optimizer can enforce
-    ``|c(x)| <= eps`` with the same reduced variable ordering as the objective.
+    Equalities ``c(x)=0`` are converted into the pair ``c(x)-eps <= 0`` and
+    ``-c(x)-eps <= 0`` so the optimizer enforces ``|c(x)| <= eps``. One-sided
+    deferred inequalities are kept one-sided.
     """
     constraint_exprs = []
-    for constraint in problem.deferred_constraints:
+    senses = getattr(
+        problem,
+        "deferred_constraint_senses",
+        ["eq"] * len(problem.deferred_constraints),
+    )
+    for constraint, sense in zip(problem.deferred_constraints, senses):
+        if sense == "le":
+            constraint_exprs.append(sp.simplify(constraint))
+            continue
         constraint_exprs.append(sp.simplify(constraint - constraint_eps))
         constraint_exprs.append(sp.simplify(-constraint - constraint_eps))
 
@@ -1106,12 +1115,26 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
         values = constraint_fn(*x)
         if len(values) == 0:
             return None
-        first = values[0]
-        if isinstance(first, IntervalTensor):
-            lower = torch.stack([value.lower for value in values], dim=0)
-            upper = torch.stack([value.upper for value in values], dim=0)
+
+        if isinstance(x[0], IntervalTensor):
+            like = x[0].lower
+            normalized = []
+            for value in values:
+                if isinstance(value, IntervalTensor):
+                    normalized.append(value)
+                else:
+                    t = torch.full_like(like, float(value))
+                    normalized.append(IntervalTensor(t, t))
+            lower = torch.stack([value.lower for value in normalized], dim=0)
+            upper = torch.stack([value.upper for value in normalized], dim=0)
             return IntervalTensor(lower, upper)
-        return torch.stack(values)
+
+        like = x[0] if isinstance(x[0], torch.Tensor) else torch.as_tensor(x[0])
+        normalized = [
+            value if isinstance(value, torch.Tensor) else torch.full_like(like, float(value))
+            for value in values
+        ]
+        return torch.stack(normalized)
 
     constraint_map = {}
     for i, symbol in enumerate(symbols):

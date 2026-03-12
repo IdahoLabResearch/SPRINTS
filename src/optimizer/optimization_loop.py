@@ -51,6 +51,7 @@ def optimize(
     mins, maxes = X.lower, X.upper
 
     A, B = split_boxes_multidim(X.lower, X.upper, 5, split_points=split_points)
+
     A, B = rule_out_domains_derivatives(
         sp_function, sp_symbols, A, B, constraints, mins, maxes, constraint_map
     )
@@ -59,7 +60,7 @@ def optimize(
 
     converged = False
     iteration = 0
-    top_k_boxes = 2000
+    top_k_boxes = 1000
     current_place = ((A[0] + B[0]) / 2) if len(A) > 0 else (X.lower + X.upper) / 2
 
     while not converged:
@@ -129,6 +130,6 @@ def optimize(
         converged = check_convergence(gub, m, A, B)
         iteration += 1
 
-        print(iteration, len(A), n, gub, m)
+        print(iteration, len(A), n, gub, m, local_min)
 
     return current_place, interval_cost(current_place)

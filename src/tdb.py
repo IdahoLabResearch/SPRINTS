@@ -244,6 +244,7 @@ class CalphadGibbsProblem:
         self._build_phase_expressions()
         self.deferred_constraints: List[sp.Expr] = []
         self.deferred_constraint_names: List[str] = []
+        self.deferred_constraint_senses: List[str] = []
         self._deferred_constraint_targets: List[str] = []
 
     # ------------------------------------------------------------
@@ -642,8 +643,21 @@ class CalphadGibbsProblem:
 
         self.deferred_constraints = deferred_exprs
         self.deferred_constraint_names = deferred_names
+        self.deferred_constraint_senses = ["eq"] * len(deferred_exprs)
         # Backward compatibility with existing debug prints/call sites (names).
         self._deferred_constraint_targets = deferred_names
+        # For eliminated phase amounts, preserve only the induced nonnegativity
+        # constraint in reduced coordinates. For example, eliminating
+        # n_BCC = 1 - n_FCC - n_LIQUID adds n_FCC + n_LIQUID - 1 <= 0.
+        for s in eliminated:
+            if not str(s).startswith("n_"):
+                continue
+            rhs = sp.simplify(sub_map[s])
+            self.deferred_constraints.append(sp.simplify(-rhs))
+            self.deferred_constraint_names.append(
+                f"eliminated_phase_amount:0<={_sanitize_name(str(s))}"
+            )
+            self.deferred_constraint_senses.append("le")
         return sub_map, symbols, eliminated, eq_names
 
     def _ordered_symbols_from_free(
