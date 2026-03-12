@@ -964,7 +964,7 @@ def test_optim_loop_simple():
     }
     X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,7,7,7,1]))
     _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",convergence_criterion='GUB',epsilon = 1e-4)
-    assert(torch.allclose(lower, torch.tensor([-15]),rtol = 1e-3))
+    assert(torch.allclose(lower, torch.tensor([-15.],dtype = torch.float64),rtol = 1e-3))
 def test_optim_loop_quadratic():
     def constraints(x):
 

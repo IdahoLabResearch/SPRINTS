@@ -1,47 +1,28 @@
-import torch
+import warnings
+warnings.simplefilter("ignore")
+
 import math
+import torch
 from typing import Any, Dict, Callable, Tuple, Union
-from interval_analysis import *
-#import numpy
-# ---- assumes your IntervalTensor is already defined in scope ----
-# from your_interval_module import IntervalTensor
-# -------------------------
-# torch function implementations
-# -------------------------
-
-
 
 _TORCH_DISPATCH_MC: Dict[Callable[..., Any], Callable[..., Any]] = {}
 
+
 class McCormickTensor:
-    """
-    McCormick relaxation object that *piggybacks* on your IntervalTensor for bounds.
-
-    Fields
-    ------
-    iv  : IntervalTensor (bounds for this node), computed using your interval arithmetic.
-    x   : value at expansion point x0 (same shape as iv.lower)
-    cv  : convex underestimator value at x0
-    cc  : concave overestimator value at x0
-    gcv : subgradient of cv wrt original decision vector, shape (..., n)
-    gcc : subgradient of cc wrt original decision vector, shape (..., n)
-
-    Notes
-    -----
-    - No interval arithmetic is implemented here; we call IntervalTensor ops for bounds.
-    - This is scalar-per-component, but supports batching (e.g., many boxes at once).
-    """
+    """Pure McCormick relaxation tensor with explicit interval bounds."""
 
     def __init__(
         self,
-        iv: "IntervalTensor",
+        lower: torch.Tensor,
+        upper: torch.Tensor,
         x: torch.Tensor,
         cv: torch.Tensor,
         cc: torch.Tensor,
         gcv: torch.Tensor,
         gcc: torch.Tensor,
     ):
-        self.iv = iv
+        self.lower = lower
+        self.upper = upper
         self.x = x
         self.cv = cv
         self.cc = cc
@@ -49,19 +30,11 @@ class McCormickTensor:
         self.gcc = gcc
 
     @property
-    def lower(self) -> torch.Tensor:
-        return self.iv.lower
-
-    @property
-    def upper(self) -> torch.Tensor:
-        return self.iv.upper
-
-    @property
     def n(self) -> int:
         return int(self.gcv.shape[-1])
 
     def __repr__(self) -> str:
-        return f"McCormickTensor(x={self.x}, iv={self.iv}, cv={self.cv}, cc={self.cc})"
+        return f"McCormickTensor(x={self.x}, lower={self.lower}, upper={self.upper}, cv={self.cv}, cc={self.cc})"
 
     # -------------------------
     # constructors
@@ -69,20 +42,17 @@ class McCormickTensor:
     @staticmethod
     def constant(c: Union[float, int, torch.Tensor], *, n: int, like: torch.Tensor) -> "McCormickTensor":
         c_t = _as_tensor_like(c, like)
-        iv = IntervalTensor(c_t, c_t)
         z = torch.zeros((*c_t.shape, n), dtype=c_t.dtype, device=c_t.device)
-        return McCormickTensor(iv=iv, x=c_t, cv=c_t, cc=c_t, gcv=z, gcc=z)
+        return McCormickTensor(lower=c_t, upper=c_t, x=c_t, cv=c_t, cc=c_t, gcv=z, gcc=z)
 
     @staticmethod
-    def variable(iv: "IntervalTensor", x0: torch.Tensor, index: int, n: int) -> "McCormickTensor":
-        """
-        Leaf variable with bounds iv=[l,u] and expansion point value x0 (same shape as iv.lower).
-        """
-        x0 = x0.to(dtype=iv.lower.dtype, device=iv.lower.device)
-        # basis vector in last dim
+    def variable(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor, index: int, n: int) -> "McCormickTensor":
+        lower = lower.to(dtype=x0.dtype, device=x0.device)
+        upper = upper.to(dtype=x0.dtype, device=x0.device)
+        x0 = x0.to(dtype=x0.dtype, device=x0.device)
         g = torch.zeros((*x0.shape, n), dtype=x0.dtype, device=x0.device)
         g[..., index] = 1.0
-        return McCormickTensor(iv=iv, x=x0, cv=x0, cc=x0, gcv=g.clone(), gcc=g.clone())
+        return McCormickTensor(lower=lower, upper=upper, x=x0, cv=x0, cc=x0, gcv=g.clone(), gcc=g.clone())
 
     # -------------------------
     # torch dispatch
@@ -97,6 +67,8 @@ class McCormickTensor:
     ):
         if kwargs is None:
             kwargs = {}
+        if not any(issubclass(t, McCormickTensor) for t in types):
+            return NotImplemented
         if "out" in kwargs and kwargs["out"] is not None:
             return NotImplemented
         impl = _TORCH_DISPATCH_MC.get(func)
@@ -109,9 +81,11 @@ class McCormickTensor:
     # -------------------------
     def __add__(self, other):
         if isinstance(other, McCormickTensor):
-            iv = self.iv + other.iv
+            lo = self.lower + other.lower
+            hi = self.upper + other.upper
             return McCormickTensor(
-                iv=iv,
+                lower=lo,
+                upper=hi,
                 x=self.x + other.x,
                 cv=self.cv + other.cv,
                 cc=self.cc + other.cc,
@@ -120,9 +94,11 @@ class McCormickTensor:
             )
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
-            iv = self.iv + t
+            lo = self.lower + t
+            hi = self.upper + t
             return McCormickTensor(
-                iv=iv,
+                lower=lo,
+                upper=hi,
                 x=self.x + t,
                 cv=self.cv + t,
                 cc=self.cc + t,
@@ -135,9 +111,9 @@ class McCormickTensor:
         return self.__add__(other)
 
     def __neg__(self):
-        iv = -1 * self.iv
         return McCormickTensor(
-            iv=iv,
+            lower=-self.upper,
+            upper=-self.lower,
             x=-self.x,
             cv=-self.cc,
             cc=-self.cv,
@@ -147,9 +123,11 @@ class McCormickTensor:
 
     def __sub__(self, other):
         if isinstance(other, McCormickTensor):
-            iv = self.iv - other.iv
+            lo = self.lower - other.upper
+            hi = self.upper - other.lower
             return McCormickTensor(
-                iv=iv,
+                lower=lo,
+                upper=hi,
                 x=self.x - other.x,
                 cv=self.cv - other.cc,
                 cc=self.cc - other.cv,
@@ -158,9 +136,11 @@ class McCormickTensor:
             )
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
-            iv = self.iv - t
+            lo = self.lower - t
+            hi = self.upper - t
             return McCormickTensor(
-                iv=iv,
+                lower=lo,
+                upper=hi,
                 x=self.x - t,
                 cv=self.cv - t,
                 cc=self.cc - t,
@@ -172,9 +152,11 @@ class McCormickTensor:
     def __rsub__(self, other):
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
-            iv = t - self.iv
+            lo = t - self.upper
+            hi = t - self.lower
             return McCormickTensor(
-                iv=iv,
+                lower=lo,
+                upper=hi,
                 x=t - self.x,
                 cv=t - self.cc,
                 cc=t - self.cv,
@@ -185,61 +167,194 @@ class McCormickTensor:
 
     def __mul__(self, other):
         if isinstance(other, McCormickTensor):
-            # bounds from your interval arithmetic
-            iv = self.iv * other.iv
+            ll = self.lower * other.lower
+            lu = self.lower * other.upper
+            ul = self.upper * other.lower
+            uu = self.upper * other.upper
+            lo = torch.min(torch.stack([ll, lu, ul, uu], dim=0), dim=0).values
+            hi = torch.max(torch.stack([ll, lu, ul, uu], dim=0), dim=0).values
+
             xL, xU = self.lower, self.upper
             yL, yU = other.lower, other.upper
-
-            # McCormick bilinear envelopes evaluated at (self.x, other.x)
             u1 = xL * other.x + yL * self.x - xL * yL
             u2 = xU * other.x + yU * self.x - xU * yU
-
             o1 = xU * other.x + yL * self.x - xU * yL
             o2 = xL * other.x + yU * self.x - xL * yU
 
-            # choose active pieces (subgradient of max/min piece)
             use_u1 = (u1 >= u2)
             cv = torch.where(use_u1, u1, u2)
-            gcv = torch.where(use_u1.unsqueeze(-1), yL.unsqueeze(-1) * self.gcv + xL.unsqueeze(-1) * other.gcv,
-                              yU.unsqueeze(-1) * self.gcv + xU.unsqueeze(-1) * other.gcv)
+            gcv = torch.where(
+                use_u1.unsqueeze(-1),
+                yL.unsqueeze(-1) * self.gcv + xL.unsqueeze(-1) * other.gcv,
+                yU.unsqueeze(-1) * self.gcv + xU.unsqueeze(-1) * other.gcv,
+            )
 
             use_o1 = (o1 <= o2)
             cc = torch.where(use_o1, o1, o2)
-            gcc = torch.where(use_o1.unsqueeze(-1), yL.unsqueeze(-1) * self.gcc + xU.unsqueeze(-1) * other.gcc,
-                              yU.unsqueeze(-1) * self.gcc + xL.unsqueeze(-1) * other.gcc)
-
-            return McCormickTensor(
-                iv=iv,
-                x=self.x * other.x,
-                cv=cv,
-                cc=cc,
-                gcv=gcv,
-                gcc=gcc,
+            gcc = torch.where(
+                use_o1.unsqueeze(-1),
+                yL.unsqueeze(-1) * self.gcc + xU.unsqueeze(-1) * other.gcc,
+                yU.unsqueeze(-1) * self.gcc + xL.unsqueeze(-1) * other.gcc,
             )
+
+            return McCormickTensor(lower=lo, upper=hi, x=self.x * other.x, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
-            iv = self.iv * t
-            # multiplication by constant preserves convex/concave forms
+            p1 = self.lower * t
+            p2 = self.upper * t
+            lo = torch.minimum(p1, p2)
+            hi = torch.maximum(p1, p2)
             if torch.all(t >= 0):
-                return McCormickTensor(iv=iv, x=self.x * t, cv=self.cv * t, cc=self.cc * t, gcv=self.gcv * t, gcc=self.gcc * t)
-            else:
-                # sign flip swaps under/over
-                return McCormickTensor(iv=iv, x=self.x * t, cv=self.cc * t, cc=self.cv * t, gcv=self.gcc * t, gcc=self.gcv * t)
+                return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=self.cv * t, cc=self.cc * t, gcv=self.gcv * t, gcc=self.gcc * t)
+            return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=self.cc * t, cc=self.cv * t, gcv=self.gcc * t, gcc=self.gcv * t)
 
         return NotImplemented
 
     def __rmul__(self, other):
         return self.__mul__(other)
+
+    def __truediv__(self, other):
+        if isinstance(other, McCormickTensor):
+            return self * torch.reciprocal(other)
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = _as_tensor_like(other, self.x)
+            lo, hi = _reciprocal_bounds(t, t)
+            return self * McCormickTensor.constant(1.0, n=self.n, like=self.x)._replace_bounds(lo, hi, 1.0 / t)
+        return NotImplemented
+
+    def __rtruediv__(self, other):
+        if isinstance(other, (int, float, torch.Tensor)):
+            t = _as_tensor_like(other, self.x)
+            return McCormickTensor.constant(t, n=self.n, like=self.x) * torch.reciprocal(self)
+        return NotImplemented
+
+    def __pow__(self, p):
+        if isinstance(p, int):
+            if p == 0:
+                return McCormickTensor.constant(1.0, n=self.n, like=self.x)
+            if p < 0:
+                return torch.reciprocal(self ** (-p))
+            out = self
+            for _ in range(p - 1):
+                out = out * self
+            return out
+        if isinstance(p, (float, int)):
+            return torch.exp(torch.log(self) * float(p))
+        return NotImplemented
+
+    def __abs__(self):
+        abs_l = torch.abs(self.lower)
+        abs_u = torch.abs(self.upper)
+        crosses_zero = (self.lower <= 0) & (self.upper >= 0)
+        lo = torch.where(crosses_zero, torch.zeros_like(self.lower), torch.minimum(abs_l, abs_u))
+        hi = torch.maximum(abs_l, abs_u)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.abs(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def floor(self):
+        lo = torch.floor(self.lower)
+        hi = torch.floor(self.upper)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.floor(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def tanh(self):
+        lo = torch.tanh(self.lower)
+        hi = torch.tanh(self.upper)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.tanh(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def sqrt(self):
+        lo_in, hi_in = self.lower, self.upper
+        lo = torch.empty_like(lo_in)
+        hi = torch.empty_like(hi_in)
+        safe = lo_in >= 0
+        cross = (lo_in < 0) & (hi_in >= 0)
+        neg = hi_in < 0
+
+        if torch.any(safe):
+            lo = torch.where(safe, torch.sqrt(lo_in), lo)
+            hi = torch.where(safe, torch.sqrt(hi_in), hi)
+        if torch.any(cross):
+            lo = torch.where(cross, torch.zeros_like(lo_in), lo)
+            hi = torch.where(cross, torch.sqrt(hi_in), hi)
+        if torch.any(neg):
+            lo = torch.where(neg, torch.full_like(lo_in, float("-inf")), lo)
+            hi = torch.where(neg, torch.full_like(hi_in, float("inf")), hi)
+
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.sqrt(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def lt(self, other):
+        o = _as_mc_like(other, like=self)
+        lo = (self.upper < o.lower).to(self.x.dtype)
+        hi = (self.lower < o.upper).to(self.x.dtype)
+        xv = (self.x < o.x).to(self.x.dtype)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def gt(self, other):
+        o = _as_mc_like(other, like=self)
+        lo = (self.lower > o.upper).to(self.x.dtype)
+        hi = (self.upper > o.lower).to(self.x.dtype)
+        xv = (self.x > o.x).to(self.x.dtype)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def le(self, other):
+        o = _as_mc_like(other, like=self)
+        lo = (self.upper <= o.lower).to(self.x.dtype)
+        hi = (self.lower <= o.upper).to(self.x.dtype)
+        xv = (self.x <= o.x).to(self.x.dtype)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def ge(self, other):
+        o = _as_mc_like(other, like=self)
+        lo = (self.lower >= o.upper).to(self.x.dtype)
+        hi = (self.upper >= o.lower).to(self.x.dtype)
+        xv = (self.x >= o.x).to(self.x.dtype)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def logical_and(self, other):
+        o = _as_mc_like(other, like=self)
+        lo = torch.logical_and(self.lower.bool(), o.lower.bool()).to(self.x.dtype)
+        hi = torch.logical_and(self.upper.bool(), o.upper.bool()).to(self.x.dtype)
+        xv = torch.logical_and(self.x.bool(), o.x.bool()).to(self.x.dtype)
+        z = torch.zeros_like(self.gcv)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def where(self, condition, other):
+        other_mc = _as_mc_like(other, like=self)
+        cond_lo, cond_hi, cond_x = _condition_masks(condition, like=self.x)
+
+        definitely_true = cond_lo
+        definitely_false = ~cond_hi
+
+        lo_branch = torch.minimum(self.lower, other_mc.lower)
+        hi_branch = torch.maximum(self.upper, other_mc.upper)
+        lo = torch.where(definitely_true, self.lower, torch.where(definitely_false, other_mc.lower, lo_branch))
+        hi = torch.where(definitely_true, self.upper, torch.where(definitely_false, other_mc.upper, hi_branch))
+
+        x = torch.where(cond_x, self.x, other_mc.x)
+        cv = torch.where(definitely_true, self.cv, torch.where(definitely_false, other_mc.cv, torch.minimum(self.cv, other_mc.cv)))
+        cc = torch.where(definitely_true, self.cc, torch.where(definitely_false, other_mc.cc, torch.maximum(self.cc, other_mc.cc)))
+
+        z = torch.zeros_like(self.gcv)
+        gcv = torch.where(
+            definitely_true.unsqueeze(-1),
+            self.gcv,
+            torch.where(definitely_false.unsqueeze(-1), other_mc.gcv, z),
+        )
+        gcc = torch.where(
+            definitely_true.unsqueeze(-1),
+            self.gcc,
+            torch.where(definitely_false.unsqueeze(-1), other_mc.gcc, z),
+        )
+        return McCormickTensor(lower=lo, upper=hi, x=x, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+
     def cut_coeffs(self, x0_vec: torch.Tensor):
-        """
-        Return explicit affine cuts (a,b) for under/over estimators.
-
-        Under cut:  f(x) >= a_cv^T x + b_cv
-        Over  cut:  f(x) <= a_cc^T x + b_cc
-
-        x0_vec: (n,) or (batch,n)
-        """
         if x0_vec.ndim == 1:
             x0_vec = x0_vec.unsqueeze(0)
 
@@ -251,27 +366,15 @@ class McCormickTensor:
         return (a_cv, b_cv), (a_cc, b_cc)
 
     @staticmethod
-    def _affine_min_over_box(a: torch.Tensor, b: torch.Tensor,
-                             x_lo: torch.Tensor, x_hi: torch.Tensor) -> torch.Tensor:
-        """
-        min_{x in [x_lo,x_hi]} a^T x + b
-        a: (batch,n) or (...,n)
-        b: (batch,) or (...)
-        x_lo/x_hi: (batch,n) or (n,)
-        """
+    def _affine_min_over_box(a: torch.Tensor, b: torch.Tensor, x_lo: torch.Tensor, x_hi: torch.Tensor) -> torch.Tensor:
         if x_lo.ndim == 1:
             x_lo = x_lo.unsqueeze(0)
             x_hi = x_hi.unsqueeze(0)
-        # pick lower if coeff positive, else upper
         x_star = torch.where(a >= 0, x_lo, x_hi)
         return (a * x_star).sum(dim=-1) + b
 
     @staticmethod
-    def _affine_max_over_box(a: torch.Tensor, b: torch.Tensor,
-                             x_lo: torch.Tensor, x_hi: torch.Tensor) -> torch.Tensor:
-        """
-        max_{x in [x_lo,x_hi]} a^T x + b
-        """
+    def _affine_max_over_box(a: torch.Tensor, b: torch.Tensor, x_lo: torch.Tensor, x_hi: torch.Tensor) -> torch.Tensor:
         if x_lo.ndim == 1:
             x_lo = x_lo.unsqueeze(0)
             x_hi = x_hi.unsqueeze(0)
@@ -279,172 +382,130 @@ class McCormickTensor:
         return (a * x_star).sum(dim=-1) + b
 
     def bound_over_box(self, x0_vec: torch.Tensor, x_lo: torch.Tensor, x_hi: torch.Tensor):
-        """
-        GLOBAL bounds over the decision-variable box [x_lo, x_hi] using the stored affine cuts:
-
-          LB = min_{x in box} (a_cv^T x + b_cv)
-          UB = max_{x in box} (a_cc^T x + b_cc)
-
-        x0_vec: (n,) or (batch,n)
-        x_lo/x_hi: (n,) or (batch,n)   <-- THESE are the box bounds, not f.iv bounds.
-        """
         if x0_vec.ndim == 1:
             x0_vec = x0_vec.unsqueeze(0)
-
         (a_cv, b_cv), (a_cc, b_cc) = self.cut_coeffs(x0_vec)
+        lb = self._affine_min_over_box(a_cv, b_cv, x_lo, x_hi)
+        ub = self._affine_max_over_box(a_cc, b_cc, x_lo, x_hi)
+        return lb, ub
 
-        LB = self._affine_min_over_box(a_cv, b_cv, x_lo, x_hi)
-        UB = self._affine_max_over_box(a_cc, b_cc, x_lo, x_hi)
-        return LB, UB
-    def __truediv__(self, other):
-        if isinstance(other, McCormickTensor):
-            return self * torch.reciprocal(other)  # dispatched below
-        if isinstance(other, (int, float, torch.Tensor)):
-            t = _as_tensor_like(other, self.x)
-            return self * (1.0 / t)
-        return NotImplemented
+    def _replace_bounds(self, lower: torch.Tensor, upper: torch.Tensor, x: torch.Tensor) -> "McCormickTensor":
+        return McCormickTensor(lower=lower, upper=upper, x=x, cv=x, cc=x, gcv=self.gcv, gcc=self.gcc)
 
-    def __rtruediv__(self, other):
-        if isinstance(other, (int, float, torch.Tensor)):
-            t = _as_tensor_like(other, self.x)
-            return McCormickTensor.constant(t, n=self.n, like=self.x) * torch.reciprocal(self)
-        return NotImplemented
 
-    def __pow__(self, p):
-        # integer powers: use repeated multiplication (simple + correct for now)
-        if isinstance(p, int):
-            if p == 0:
-                return McCormickTensor.constant(1.0, n=self.n, like=self.x)
-            if p < 0:
-                return torch.reciprocal(self ** (-p))
-            out = self
-            for _ in range(p - 1):
-                out = out * self
-            return out
-        # non-integer: use exp(p*log(x)) (requires bounds positive)
-        if isinstance(p, (float, int)):
-            return torch.exp(torch.log(self) * float(p))
-        return NotImplemented
+
 def implements_mc(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator to register a McCormickTensor implementation for a torch function."""
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         _TORCH_DISPATCH_MC[torch_func] = fn
         return fn
     return decorator
+
+
 @implements_mc(torch.reciprocal)
 def _torch_reciprocal(x: Any, *args, **kwargs):
     x = _require_mc(x)
-    iv = torch.reciprocal(x.iv)  # IntervalTensor handles 0-crossing conservatively
-    lo, hi = iv.lower, iv.upper
+    lo, hi = _reciprocal_bounds(x.lower, x.upper)
 
-    # Use secant/tangent based on convexity of 1/t on interval:
-    # t>0 => convex decreasing
-    # t<0 => concave decreasing
-    # If it spans 0, interval lib returns unbounded; this is hard for McCormick -> we’ll be conservative.
     spans0 = (x.lower <= 0) & (x.upper >= 0)
     if torch.any(spans0):
-        # conservative fallback: constants with zero gradients
         z = torch.zeros_like(x.gcv)
-        # cv = lo (under), cc = hi (over) in value space at x0
-        return McCormickTensor(iv=iv, x=torch.reciprocal(x.x), cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.reciprocal(x.x), cv=lo, cc=hi, gcv=z, gcc=z)
 
     f0 = 1.0 / x.x
     fp0 = -1.0 / (x.x * x.x)
 
-    # secant slope on [lo_in, hi_in] in x-domain
     lo_in, hi_in = x.lower, x.upper
     f_lo = 1.0 / lo_in
     f_hi = 1.0 / hi_in
-    m = (f_hi - f_lo) / (hi_in - lo_in)
+    denom = hi_in - lo_in
+    m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
 
-    pos = (lo_in > 0)
-    # If convex: tangent under, secant over
+    pos = lo_in > 0
     cv = torch.where(pos, f0, f_lo + m * (x.x - lo_in))
     cc = torch.where(pos, f_lo + m * (x.x - lo_in), f0)
-
     gcv = torch.where(pos.unsqueeze(-1), fp0.unsqueeze(-1) * x.gcv, m.unsqueeze(-1) * x.gcv)
     gcc = torch.where(pos.unsqueeze(-1), m.unsqueeze(-1) * x.gcc, fp0.unsqueeze(-1) * x.gcc)
 
-    return McCormickTensor(iv=iv, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
 
 @implements_mc(torch.exp)
 def _torch_exp(x: Any, *args, **kwargs):
     x = _require_mc(x)
-    iv = torch.exp(x.iv)  # interval bounds from your library
-    lo, hi = x.lower, x.upper
+    lo = torch.exp(x.lower)
+    hi = torch.exp(x.upper)
 
     f0 = torch.exp(x.x)
-    fp0 = f0  # derivative
-
-    # exp is convex increasing:
-    # under = tangent at x0, over = secant on [lo,hi]
-    f_lo = torch.exp(lo)
-    f_hi = torch.exp(hi)
-    m = (f_hi - f_lo) / (hi - lo)
+    fp0 = f0
+    f_lo = torch.exp(x.lower)
+    f_hi = torch.exp(x.upper)
+    denom = x.upper - x.lower
+    m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
 
     cv = f0
-    cc = f_lo + m * (x.x - lo)
-
+    cc = f_lo + m * (x.x - x.lower)
     gcv = fp0.unsqueeze(-1) * x.gcv
     gcc = m.unsqueeze(-1) * x.gcc
 
-    return McCormickTensor(iv=iv, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
 
 @implements_mc(torch.log)
 def _torch_log(x: Any, *args, **kwargs):
     x = _require_mc(x)
-    iv = torch.log(x.iv)  # your interval lib handles <=0 conservatively
-    lo, hi = x.lower, x.upper
-    if torch.any(lo <= 0):
-        # conservative fallback if invalid: constants with zero gradients
+    lo_in, hi_in = x.lower, x.upper
+
+    lo = torch.empty_like(lo_in)
+    hi = torch.empty_like(hi_in)
+    safe = lo_in > 0
+    crosses = (lo_in <= 0) & (hi_in > 0)
+    nonpos = hi_in <= 0
+
+    if torch.any(safe):
+        lo = torch.where(safe, torch.log(lo_in), lo)
+        hi = torch.where(safe, torch.log(hi_in), hi)
+    if torch.any(crosses):
+        lo = torch.where(crosses, torch.full_like(lo_in, float("-inf")), lo)
+        hi = torch.where(crosses, torch.log(hi_in), hi)
+    if torch.any(nonpos):
+        lo = torch.where(nonpos, torch.full_like(lo_in, float("-inf")), lo)
+        hi = torch.where(nonpos, torch.full_like(hi_in, float("inf")), hi)
+
+    if torch.any(lo_in <= 0):
         z = torch.zeros_like(x.gcv)
-        return McCormickTensor(iv=iv, x=torch.log(x.x), cv=iv.lower, cc=iv.upper, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.log(x.x), cv=lo, cc=hi, gcv=z, gcc=z)
 
     f0 = torch.log(x.x)
     fp0 = 1.0 / x.x
+    f_lo = torch.log(lo_in)
+    f_hi = torch.log(hi_in)
+    denom = hi_in - lo_in
+    m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
 
-    # log is concave increasing:
-    # under = secant, over = tangent
-    f_lo = torch.log(lo)
-    f_hi = torch.log(hi)
-    m = (f_hi - f_lo) / (hi - lo)
-
-    cv = f_lo + m * (x.x - lo)
+    cv = f_lo + m * (x.x - lo_in)
     cc = f0
-
     gcv = m.unsqueeze(-1) * x.gcv
     gcc = fp0.unsqueeze(-1) * x.gcc
 
-    return McCormickTensor(iv=iv, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
 
 @implements_mc(torch.sin)
 def _torch_sin(x: Any, *args, **kwargs):
     x = _require_mc(x)
-    iv = torch.sin(x.iv)  # interval bounds from your lib
-    lo, hi = x.lower, x.upper
-
+    lo, hi = _sin_bounds(x.lower, x.upper)
     f0 = torch.sin(x.x)
-    fp0 = torch.cos(x.x)
-
-    # sin is not globally convex/concave.
-    # Simple, safe (user-friendly) default:
-    #   cv = interval lower, cc = interval upper, zero grads
-    # This guarantees validity over the whole box; tighten later by branching.
     z = torch.zeros_like(x.gcv)
-    return McCormickTensor(iv=iv, x=f0, cv=iv.lower, cc=iv.upper, gcv=z, gcc=z)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z)
 
 
 @implements_mc(torch.cos)
 def _torch_cos(x: Any, *args, **kwargs):
     x = _require_mc(x)
-    iv = torch.cos(x.iv)
+    lo, hi = _cos_bounds(x.lower, x.upper)
     f0 = torch.cos(x.x)
-    # safe default as with sin
     z = torch.zeros_like(x.gcv)
-    return McCormickTensor(iv=iv, x=f0, cv=iv.lower, cc=iv.upper, gcv=z, gcc=z)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z)
 
 
 @implements_mc(torch.add)
@@ -465,7 +526,7 @@ def _torch_sub(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
     if alpha != 1:
         b = other * alpha
     if a is None:
-        return (input) - (_require_mc(other) * alpha)
+        return input - (_require_mc(other) * alpha)
     return a - b
 
 
@@ -498,26 +559,119 @@ def _torch_neg(input: Any, **kwargs):
 @implements_mc(torch.pow)
 def _torch_pow(x: Any, other: Any, *args, **kwargs):
     return _require_mc(x) ** other
-_TORCH_DISPATCH_MC: Dict[Callable[..., Any], Callable[..., Any]] = {
-                                                                  torch.sin:_torch_sin,
-                                                                  torch.cos:_torch_cos,
-                                                                  torch.log:_torch_log,
-                                                                  
-                                                                  torch.add:_torch_add,
-                                                                  torch.sub:_torch_sub,
-                                                                  torch.mul:_torch_mul,
-                                                                  torch.true_divide:_torch_true_divide,
-                                                                  torch.div:_torch_div,
-                                                                  torch.neg:_torch_neg,
-                                                                  torch.exp:_torch_exp,
-
-                                                                  torch.pow:_torch_pow,
-                                                                  torch.reciprocal:_torch_reciprocal}
 
 
+@implements_mc(torch.abs)
+def _torch_abs(input: Any, **kwargs):
+    return abs(_require_mc(input))
 
 
-def _require_mc(x: Any) -> "McCormickTensor":
+@implements_mc(torch.floor)
+def _torch_floor(input: Any, **kwargs):
+    return _require_mc(input).floor()
+
+
+@implements_mc(torch.tanh)
+def _torch_tanh(input: Any, **kwargs):
+    return _require_mc(input).tanh()
+
+
+@implements_mc(torch.sqrt)
+def _torch_sqrt(input: Any, **kwargs):
+    return _require_mc(input).sqrt()
+
+
+@implements_mc(torch.gt)
+def _torch_gt(input: Any, other: Any, **kwargs):
+    if isinstance(input, McCormickTensor):
+        return _require_mc(input).gt(other)
+    if isinstance(other, McCormickTensor):
+        return _require_mc(other).lt(input)
+    return NotImplemented
+
+
+@implements_mc(torch.lt)
+def _torch_lt(input: Any, other: Any, **kwargs):
+    if isinstance(input, McCormickTensor):
+        return _require_mc(input).lt(other)
+    if isinstance(other, McCormickTensor):
+        return _require_mc(other).gt(input)
+    return NotImplemented
+
+
+@implements_mc(torch.le)
+def _torch_le(input: Any, other: Any, **kwargs):
+    if isinstance(input, McCormickTensor):
+        return _require_mc(input).le(other)
+    if isinstance(other, McCormickTensor):
+        return _require_mc(other).ge(input)
+    return NotImplemented
+
+
+@implements_mc(torch.ge)
+def _torch_ge(input: Any, other: Any, **kwargs):
+    if isinstance(input, McCormickTensor):
+        return _require_mc(input).ge(other)
+    if isinstance(other, McCormickTensor):
+        return _require_mc(other).le(input)
+    return NotImplemented
+
+
+@implements_mc(torch.logical_and)
+def _torch_logical_and(input: Any, other: Any, **kwargs):
+    if isinstance(input, McCormickTensor):
+        return _require_mc(input).logical_and(other)
+    if isinstance(other, McCormickTensor):
+        return _require_mc(other).logical_and(input)
+    return NotImplemented
+
+
+@implements_mc(torch.where)
+def _torch_where(condition: Any, input: Any, other: Any, **kwargs):
+    if isinstance(input, McCormickTensor):
+        return _require_mc(input).where(condition, other)
+    if isinstance(other, McCormickTensor):
+        return _as_mc_like(input, like=_require_mc(other)).where(condition, other)
+    if isinstance(condition, McCormickTensor) and isinstance(input, (int, float, torch.Tensor)):
+        inp = _as_tensor_like(input, condition.x)
+        oth = _as_tensor_like(other, condition.x)
+        l1 = torch.where(condition.lower.bool(), inp, oth)
+        u1 = torch.where(condition.upper.bool(), inp, oth)
+        lower = torch.minimum(l1, u1)
+        upper = torch.maximum(l1, u1)
+        x = torch.where(condition.x.bool(), inp, oth)
+        z = torch.zeros((*x.shape, condition.n), dtype=x.dtype, device=x.device)
+        return McCormickTensor(lower=lower, upper=upper, x=x, cv=lower, cc=upper, gcv=z, gcc=z)
+    return NotImplemented
+
+
+_TORCH_DISPATCH_MC = {
+    torch.abs: _torch_abs,
+    torch.sin: _torch_sin,
+    torch.cos: _torch_cos,
+    torch.log: _torch_log,
+    torch.sqrt: _torch_sqrt,
+    torch.add: _torch_add,
+    torch.sub: _torch_sub,
+    torch.mul: _torch_mul,
+    torch.true_divide: _torch_true_divide,
+    torch.div: _torch_div,
+    torch.neg: _torch_neg,
+    torch.exp: _torch_exp,
+    torch.tanh: _torch_tanh,
+    torch.floor: _torch_floor,
+    torch.pow: _torch_pow,
+    torch.reciprocal: _torch_reciprocal,
+    torch.gt: _torch_gt,
+    torch.lt: _torch_lt,
+    torch.where: _torch_where,
+    torch.logical_and: _torch_logical_and,
+    torch.le: _torch_le,
+    torch.ge: _torch_ge,
+}
+
+
+def _require_mc(x: Any) -> McCormickTensor:
     if not isinstance(x, McCormickTensor):
         raise TypeError("Expected McCormickTensor")
     return x
@@ -529,17 +683,116 @@ def _as_tensor_like(x, like: torch.Tensor) -> torch.Tensor:
     return torch.tensor(x, dtype=like.dtype, device=like.device)
 
 
+def _as_mc_like(x: Any, *, like: McCormickTensor) -> McCormickTensor:
+    if isinstance(x, McCormickTensor):
+        return x
+    return McCormickTensor.constant(x, n=like.n, like=like.x)
+
+
+def _condition_masks(condition: Any, *, like: torch.Tensor):
+    if isinstance(condition, McCormickTensor):
+        return condition.lower.bool(), condition.upper.bool(), condition.x.bool()
+    cond = condition.bool() if isinstance(condition, torch.Tensor) else torch.as_tensor(condition, device=like.device).bool()
+    return cond, cond, cond
+
+
+def _reciprocal_bounds(lower: torch.Tensor, upper: torch.Tensor):
+    neg_inf = torch.full_like(lower, float("-inf"))
+    pos_inf = torch.full_like(upper, float("inf"))
+
+    spans_zero = (lower < 0) & (upper > 0)
+    touches_left = (lower == 0) & (upper > 0)
+    touches_right = (lower < 0) & (upper == 0)
+    exactly_zero = (lower == 0) & (upper == 0)
+    safe = ~(spans_zero | touches_left | touches_right | exactly_zero)
+
+    out_lower = torch.empty_like(lower)
+    out_upper = torch.empty_like(upper)
+
+    if torch.any(safe):
+        rl = 1.0 / lower
+        ru = 1.0 / upper
+        lo = torch.minimum(rl, ru)
+        hi = torch.maximum(rl, ru)
+        out_lower = torch.where(safe, lo, out_lower)
+        out_upper = torch.where(safe, hi, out_upper)
+
+    if torch.any(touches_left):
+        lo = 1.0 / upper
+        out_lower = torch.where(touches_left, lo, out_lower)
+        out_upper = torch.where(touches_left, pos_inf, out_upper)
+
+    if torch.any(touches_right):
+        hi = 1.0 / lower
+        out_lower = torch.where(touches_right, neg_inf, out_lower)
+        out_upper = torch.where(touches_right, hi, out_upper)
+
+    bad = spans_zero | exactly_zero
+    if torch.any(bad):
+        out_lower = torch.where(bad, neg_inf, out_lower)
+        out_upper = torch.where(bad, pos_inf, out_upper)
+
+    return out_lower, out_upper
+
+
+def _contains_shifted_period_points(lo: torch.Tensor, hi: torch.Tensor, *, shift: float, period: float) -> torch.Tensor:
+    p = torch.full_like(lo, period)
+    s = torch.full_like(lo, shift)
+    k_min = torch.ceil((lo - s) / p)
+    k_max = torch.floor((hi - s) / p)
+    return k_min <= k_max
+
+
+def _sin_bounds(lo: torch.Tensor, hi: torch.Tensor):
+    nonfinite = (~torch.isfinite(lo)) | (~torch.isfinite(hi))
+    period = 2.0 * math.pi
+    full_cycle = (hi - lo) >= period
+
+    s_lo = torch.sin(lo)
+    s_hi = torch.sin(hi)
+    out_lo = torch.minimum(s_lo, s_hi)
+    out_hi = torch.maximum(s_lo, s_hi)
+
+    out_lo = torch.where(full_cycle | nonfinite, torch.full_like(out_lo, -1.0), out_lo)
+    out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
+
+    mask = ~(full_cycle | nonfinite)
+    if torch.any(mask):
+        has_max = _contains_shifted_period_points(lo, hi, shift=math.pi / 2.0, period=period)
+        has_min = _contains_shifted_period_points(lo, hi, shift=3.0 * math.pi / 2.0, period=period)
+        out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
+        out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
+
+    return torch.clamp(out_lo, -1.0, 1.0), torch.clamp(out_hi, -1.0, 1.0)
+
+
+def _cos_bounds(lo: torch.Tensor, hi: torch.Tensor):
+    nonfinite = (~torch.isfinite(lo)) | (~torch.isfinite(hi))
+    period = 2.0 * math.pi
+    full_cycle = (hi - lo) >= period
+
+    c_lo = torch.cos(lo)
+    c_hi = torch.cos(hi)
+    out_lo = torch.minimum(c_lo, c_hi)
+    out_hi = torch.maximum(c_lo, c_hi)
+
+    out_lo = torch.where(full_cycle | nonfinite, torch.full_like(out_lo, -1.0), out_lo)
+    out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
+
+    mask = ~(full_cycle | nonfinite)
+    if torch.any(mask):
+        has_max = _contains_shifted_period_points(lo, hi, shift=0.0, period=period)
+        has_min = _contains_shifted_period_points(lo, hi, shift=math.pi, period=period)
+        out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
+        out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
+
+    return torch.clamp(out_lo, -1.0, 1.0), torch.clamp(out_hi, -1.0, 1.0)
+
 
 # -------------------------
-# convenience creator like your create_tensor_tuple
+# convenience creator
 # -------------------------
 def create_mc_tuple(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor) -> Tuple[McCormickTensor, ...]:
-    """
-    Create a tuple of McCormickTensor leaf variables, one per dimension.
-
-    lower, upper: shape (batch, n) or (n,)
-    x0:          shape (batch, n) or (n,)
-    """
     if lower.ndim == 1:
         lower = lower.unsqueeze(0)
         upper = upper.unsqueeze(0)
@@ -548,6 +801,5 @@ def create_mc_tuple(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor) 
     _, n = lower.shape
     out = []
     for i in range(n):
-        iv = IntervalTensor(lower[:, i], upper[:, i])
-        out.append(McCormickTensor.variable(iv=iv, x0=x0[:, i], index=i, n=n))
+        out.append(McCormickTensor.variable(lower=lower[:, i], upper=upper[:, i], x0=x0[:, i], index=i, n=n))
     return tuple(out)

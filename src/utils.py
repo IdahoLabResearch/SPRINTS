@@ -2,10 +2,14 @@ import torch
 from interval_analysis import IntervalTensor
 from torch.optim.optimizer import Optimizer
 torch.use_deterministic_algorithms(True)
-torch.manual_seed(0)
+seed = 0
+torch.manual_seed(seed)
+torch.mps.manual_seed(seed)
 from typing import Callable
 from functools import reduce
 import math
+import random
+random.seed(15)
 import sympy as sp
 from interval_analysis import *
 from mccormick import *
@@ -610,6 +614,26 @@ class LBFGSB(Optimizer):
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, maxes,var_to_constraints):
     '''
     Docstring for rule_out_domains_derivatives
@@ -632,13 +656,14 @@ def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, ma
     L = create_tensor_tuple(lower, upper)
 
     # Evaluate constraints once: list length 9 of IntervalTensor-like
-    consts = constraints(L)
+    if constraints is not None:
+        consts = constraints(L)
 
     
 
     # Gradient interval functions
     _, grad_fns = sympy_grad_lambdas(expr, vars)
-
+    #print(vars)
     prune = torch.zeros(num_boxes, dtype=torch.bool, device=device)
 
     for i, fn in enumerate(grad_fns):
@@ -652,7 +677,7 @@ def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, ma
         lb = grad.lower
 
         ub = grad.upper
-
+        #print(lb,ub)
         # derivative excludes 0
         deriv_nonzero = (lb > 0) | (ub < 0)
 
@@ -660,8 +685,10 @@ def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, ma
         interior_i = (lower[:, i] > mins[i]) & (upper[:, i] < maxes[i])
 
         # slackness only for constraints involving variable i
-        rel = var_to_constraints.get(i, [])
-
+        if constraints is not None:
+            rel = var_to_constraints.get(i, [])
+        else:
+            rel = []
         if len(rel) == 0:
 
             # no inequality constraints involve x_i -> if it's interior, KKT doesn't need multipliers from g
@@ -682,8 +709,9 @@ def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, ma
 
     return lower[keep], upper[keep]
 
-
-
+seed = 0
+torch.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
 def sympy_grad_lambdas(expr, sym_vars,):
 
     grad_exprs = [sp.diff(expr, v) for v in sym_vars]
@@ -703,63 +731,63 @@ def optim(f,constraints,bounds,init_guess = None):
     else:
         x = torch.tensor(init_guess)
     x.requires_grad_()
+    if constraints is not None:
+        lam = torch.ones((2,)).requires_grad_()
 
-    lam = torch.ones((9,)).requires_grad_()
+        x_l=torch.cat([bounds.lower,torch.zeros((2,))])
 
-    x_l=torch.cat([bounds.lower,torch.zeros((9,))])
+        x_u=torch.cat([bounds.upper,1e20*torch.ones((2,))])
 
-    x_u=torch.cat([bounds.upper,1e20*torch.ones((9,))])
+        optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=250, batch_mode=True,cost_use_gradient=True)
 
-    optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=250, batch_mode=True,cost_use_gradient=True)
+        for ci in range(150):
+            print(ci)
+            def closure():
+                
+                optimizer.zero_grad()
 
-    for ci in range(150):
+                loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(torch.zeros(len(constraints(x))),torch.dot(lam,constraints(x))**2))*rho/2
 
-        def closure():
+                loss.backward()
 
-            optimizer.zero_grad()
+                return loss
+            
+            rho *= 1.08
 
-            loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(torch.zeros(len(constraints(x))),torch.dot(lam,constraints(x))**2))*rho/2
+            optimizer.step(closure)
 
-            loss.backward()
+        return x.detach().clone()
+    else:
 
-            return loss
-        
-        rho *= 1.05
+        x_l=bounds.lower
 
-        optimizer.step(closure)
+        x_u=bounds.upper
 
-    return x.detach().clone()
+        optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=250, batch_mode=True,cost_use_gradient=True)
 
-def feasibility_via_points(var_bounds,g,interval_cost,npoints = 3000000,):
+        for ci in range(150):
+            print(ci)
+            def closure():
 
-    domain = var_bounds.packed()
+                optimizer.zero_grad()
 
-    points = torch.rand(size = (npoints,domain.shape[0]))
+                loss = f(x)
 
-    points = domain[:,0] + points*(domain[:,1] - domain[:,0])
+                loss.backward()
 
-    cst = interval_cost(points.T)
+                return loss
 
-    fsb = g(points.T)
+            optimizer.step(closure)
 
-    msk = torch.all(fsb < torch.zeros((fsb.size())),dim = 0)
-
-    pts_eval = points[msk]
-
-    if(len(pts_eval) == 0):
-
-        return -1
-
-    _,ind = cst[msk].min(dim=0)
-
-    return pts_eval[ind]
+        return x.detach().clone()
 
 def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float,interval_cost) -> torch.tensor:
 
     L = create_tensor_tuple(lower,upper)
-    
+    #print(L)
+    #print(L,type(L))
     costs = interval_cost(L)
-
+    #print(costs)
     mask = costs.lower <= GUB
     
     return lower[mask],upper[mask]
@@ -782,20 +810,27 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
     for c in constrs:
 
         rule_outs = c.lower
-
-        mask &= (rule_outs <= 0)
-
+        rule_outs_upper = c.upper
+        mask &= (rule_outs <= 0) 
+        mask &= (rule_outs_upper >= 0)
     return lower[mask],upper[mask]
 
 def convergence_diameter(A,B,epsilon):
+    if A.ndim != 2 or B.ndim != 2:
+        raise ValueError(f"A and B must be 2D; got {A.shape=} {B.shape=}")
+    if A.shape != B.shape:
+        raise ValueError(f"A and B must have same shape; got {A.shape=} {B.shape=}")
+    if A.shape[0] == 0:
+        return False
 
-    lengths = B - A
+    # Global possible range per variable across all active boxes.
+    min_possible = torch.min(A, dim=0).values
+    max_possible = torch.max(B, dim=0).values
+    print(max_possible - min_possible)
+    ranges = torch.abs(max_possible - min_possible)
 
-    if torch.all(lengths < epsilon):
-
-        return True
-    
-    return False
+    # Converged when every variable's global range is within epsilon.
+    return bool(torch.max(ranges) < epsilon)
 
 def convergence_eps(GUB,M,epsilon):
 
@@ -804,68 +839,225 @@ def convergence_eps(GUB,M,epsilon):
         return True
     
     return False
-def constraints(x):
+# def constraints(x):
 
-        c1 = 2*x[0] + 2*x[1] + x[9] + x[10] - 10
+#         c1 = 2*x[0] + 2*x[1] + x[9] + x[10] - 10
 
-        c2 = 2*x[0] + 2*x[2] + x[9] + x[10] - 10
+#         c2 = 2*x[0] + 2*x[2] + x[9] + x[10] - 10
 
-        c3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
+#         c3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
 
-        c4 = -8*x[0] + x[9]
+#         c4 = -8*x[0] + x[9]
 
-        c5 = -8*x[1] + x[10]
+#         c5 = -8*x[1] + x[10]
 
-        c6 = -8*x[2] + x[11]
+#         c6 = -8*x[2] + x[11]
 
-        c7 = -2*x[3] - x[4] + x[9]
+#         c7 = -2*x[3] - x[4] + x[9]
 
-        c8 = -2*x[5] - x[6] + x[10]
+#         c8 = -2*x[5] - x[6] + x[10]
 
-        c9 = -2*x[7] - x[8] + x[11]
+#         c9 = -2*x[7] - x[8] + x[11]
 
-        return [c1,c2,c3,c4,c5,c6,c7,c8,c9]
-x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
+#         return [c1,c2,c3,c4,c5,c6,c7,c8,c9]
+# x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
 
-x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
-X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,7,7,7,1]))
-f = (
-            (5*(x1*x2*x3*x4) + 5*(x1**2*x2**2*x3**2*x4**2) - sp.log(x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
+# x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
+# X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,7,7,7,1]))
+# f = (
+#             (5*(x1*x2*x3*x4) + 5*(x1**2*x2**2*x3**2*x4**2) - sp.log(x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
+#         )
+# simple_func = (
+#             (5*(x1+x2+x3+x4) - 5*(x1**2 + x2**2 + x3**2 + x4**2) - (x5 + x13 + x6 + x7 + x8 + x9 + x10 + x11 + x12))
+#         )
+# quadri_func = (
+#             (5*(x1*x2*x3*x4) - 5*(x1**2*x2**2*x3**2*x4**2) - (x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
+#         )
+# def simple_cost(x):
+#     return (5*(x[0]+x[1]+x[2]+x[3]) - 5*(x[0]**2+x[1]**2+x[2]**2+x[3]**2) - (x[4] + x[5] + x[6] + x[7] + x[8] + x[9] + x[10] + x[11] + x[12]))
+# def quadri_cost(x):
+#     return (5*(x[0]*x[1]*x[2]*x[3]) - 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - (x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
+# def concave_cost(x):
+#     return (5*(x[0]*x[1]*x[2]*x[3]) + 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - torch.log(x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
+# var_to_constraints = {
+#                 0: [0, 1, 3],        # x0 in c1,c2,c4
+#                 1: [0, 2, 4],        # x1 in c1,c3,c5
+#                 2: [1, 2, 5],        # x2 in c2,c3,c6
+#                 3: [6],              # x3 in c7
+#                 4: [6],              # x4 in c7
+#                 5: [7],              # x5 in c8
+#                 6: [7],              # x6 in c8
+#                 7: [8],              # x7 in c9
+#                 8: [8],              # x8 in c9
+#                 9: [0, 1, 3, 6],     # x9 in c1,c2,c4,c7
+#                 10:[0, 1, 2, 4, 7],  # x10 in c1,c2,c3,c5,c8
+#                 11:[2, 5, 8],        # x11 in c3,c6,c9
+#                 12: [],              # x12 in no constraints
+#                 },
+# params = dict(X = X, 
+#               symbols = x,
+#               function = simple_func,
+#               cost = simple_cost,
+#               constraints = constraints,
+#               constraint_map = var_to_constraints,
+#                 optimizer_rule = "points",
+#                 convergence_criterion = "GUB",
+#                 epsilon = 1e-5,
+#                 max_constraint_violation = 1e-5)
+
+
+def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int = 1):
+    """
+    Vectorized split of many boxes along up to `n` widest dimensions per box.
+
+    Parameters
+    ----------
+    lower_bounds : array-like or torch.Tensor
+        Shape (num_boxes, dim) or (dim,)
+    upper_bounds : array-like or torch.Tensor
+        Shape (num_boxes, dim) or (dim,)
+    n : int
+        Number of dimensions to split per box.
+    split_points : int
+        Number of uniform interior split points per selected dimension.
+        `split_points=1` reproduces midpoint splitting.
+
+    Returns
+    -------
+    sub_lower : torch.Tensor
+        Stacked lower bounds with shape
+        (num_boxes * (split_points+1)^k, dim), where k=min(n, dim).
+    sub_upper : torch.Tensor
+        Stacked upper bounds with shape
+        (num_boxes * (split_points+1)^k, dim), where k=min(n, dim).
+    """
+    lower = torch.as_tensor(lower_bounds, dtype=torch.float64)
+    upper = torch.as_tensor(upper_bounds, dtype=torch.float64, device=lower.device)
+
+    if lower.ndim == 1:
+        lower = lower.unsqueeze(0)
+    if upper.ndim == 1:
+        upper = upper.unsqueeze(0)
+
+    if lower.shape != upper.shape:
+        raise ValueError("lower_bounds and upper_bounds must have the same shape")
+    if lower.ndim != 2:
+        raise ValueError("bounds must be rank-2: (num_boxes, dim) or rank-1: (dim,)")
+    if torch.any(lower > upper):
+        raise ValueError("All lower bounds must be <= upper bounds")
+
+    num_boxes, dim = lower.shape
+    if n < 1:
+        return lower.clone(), upper.clone()
+    if int(split_points) < 1:
+        raise ValueError(f"split_points must be >= 1, got {split_points}")
+
+    k = min(int(n), dim)
+    segments = int(split_points) + 1
+    num_children = segments ** k
+
+    widths = upper - lower
+    split_dims = torch.topk(widths, k=k, dim=1).indices
+    split_l = lower.gather(1, split_dims)
+    split_u = upper.gather(1, split_dims)
+
+    sub_lower = lower[:, None, :].expand(num_boxes, num_children, dim).clone()
+    sub_upper = upper[:, None, :].expand(num_boxes, num_children, dim).clone()
+
+    child_ids = torch.arange(num_children, device=lower.device)
+    powers = (segments ** torch.arange(k, device=lower.device))
+    child_idx = ((child_ids[:, None] // powers[None, :]) % segments).long()
+
+    fractions = torch.linspace(
+        0.0, 1.0, steps=segments + 1, device=lower.device, dtype=lower.dtype
+    )
+    edges = split_l[:, :, None] + (split_u - split_l)[:, :, None] * fractions[None, None, :]
+
+    rows = torch.arange(num_boxes, device=lower.device)[:, None, None].expand(num_boxes, num_children, k)
+    childs = torch.arange(num_children, device=lower.device)[None, :, None].expand(num_boxes, num_children, k)
+    cols = split_dims[:, None, :].expand(num_boxes, num_children, k)
+    child_idx_bc = child_idx[None, :, :].expand(num_boxes, num_children, k)
+
+    edges_bc = edges[:, None, :, :].expand(num_boxes, num_children, k, segments + 1)
+    split_child_l = torch.gather(edges_bc, 3, child_idx_bc.unsqueeze(-1)).squeeze(-1)
+    split_child_u = torch.gather(edges_bc, 3, (child_idx_bc + 1).unsqueeze(-1)).squeeze(-1)
+
+    sub_lower[rows, childs, cols] = split_child_l
+    sub_upper[rows, childs, cols] = split_child_u
+
+    return sub_lower.reshape(num_boxes * num_children, dim), sub_upper.reshape(num_boxes * num_children, dim)
+
+def split_boxes_finite(lower_bounds, upper_bounds, interval_cost: Callable, n: int = 1, max_iters: int = 64):
+    """
+    Repeatedly split boxes until all remaining boxes have finite interval-cost bounds.
+
+    Parameters
+    ----------
+    lower_bounds : array-like or torch.Tensor
+        Shape (num_boxes, dim) or (dim,)
+    upper_bounds : array-like or torch.Tensor
+        Shape (num_boxes, dim) or (dim,)
+    interval_cost : Callable
+        Interval-valued cost function used in this project.
+    n : int
+        Number of dimensions to split per iteration for each non-finite box.
+    max_iters : int
+        Safety cap on refinement rounds.
+
+    Returns
+    -------
+    finite_lower : torch.Tensor
+        Lower bounds for all boxes whose cost interval is finite.
+    finite_upper : torch.Tensor
+        Upper bounds for all boxes whose cost interval is finite.
+    """
+    lower = torch.as_tensor(lower_bounds, dtype=torch.float64)
+    upper = torch.as_tensor(upper_bounds, dtype=torch.float64, device=lower.device)
+
+    if lower.ndim == 1:
+        lower = lower.unsqueeze(0)
+    if upper.ndim == 1:
+        upper = upper.unsqueeze(0)
+
+    if lower.shape != upper.shape:
+        raise ValueError("lower_bounds and upper_bounds must have the same shape")
+    if lower.ndim != 2:
+        raise ValueError("bounds must be rank-2: (num_boxes, dim) or rank-1: (dim,)")
+    if torch.any(lower > upper):
+        raise ValueError("All lower bounds must be <= upper bounds")
+
+    active_lower = lower
+    active_upper = upper
+    finite_lower_chunks = []
+    finite_upper_chunks = []
+
+    for it in range(max_iters):
+        print(f"split_boxes_finite iteration {it+1}")
+        if len(active_lower) == 0:
+            break
+
+        costs = interval_cost(create_tensor_tuple(active_lower, active_upper))
+        finite_mask = torch.isfinite(costs.lower) & torch.isfinite(costs.upper)
+
+        if torch.any(finite_mask):
+            finite_lower_chunks.append(active_lower[finite_mask])
+            finite_upper_chunks.append(active_upper[finite_mask])
+
+        if torch.all(finite_mask):
+            active_lower = active_lower[:0]
+            active_upper = active_upper[:0]
+            break
+
+        active_lower, active_upper = split_boxes_multidim(
+            active_lower[~finite_mask], active_upper[~finite_mask], n=n
         )
-simple_func = (
-            (5*(x1+x2+x3+x4) - 5*(x1**2 + x2**2 + x3**2 + x4**2) - (x5 + x13 + x6 + x7 + x8 + x9 + x10 + x11 + x12))
+
+    if len(active_lower) > 0:
+        raise RuntimeError(
+            f"split_boxes_finite reached max_iters={max_iters} with {len(active_lower)} non-finite boxes remaining"
         )
-quadri_func = (
-            (5*(x1*x2*x3*x4) - 5*(x1**2*x2**2*x3**2*x4**2) - (x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
-        )
-def simple_cost(x):
-    return (5*(x[0]+x[1]+x[2]+x[3]) - 5*(x[0]**2+x[1]**2+x[2]**2+x[3]**2) - (x[4] + x[5] + x[6] + x[7] + x[8] + x[9] + x[10] + x[11] + x[12]))
-def quadri_cost(x):
-    return (5*(x[0]*x[1]*x[2]*x[3]) - 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - (x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
-def concave_cost(x):
-    return (5*(x[0]*x[1]*x[2]*x[3]) + 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - torch.log(x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
-var_to_constraints = {
-                0: [0, 1, 3],        # x0 in c1,c2,c4
-                1: [0, 2, 4],        # x1 in c1,c3,c5
-                2: [1, 2, 5],        # x2 in c2,c3,c6
-                3: [6],              # x3 in c7
-                4: [6],              # x4 in c7
-                5: [7],              # x5 in c8
-                6: [7],              # x6 in c8
-                7: [8],              # x7 in c9
-                8: [8],              # x8 in c9
-                9: [0, 1, 3, 6],     # x9 in c1,c2,c4,c7
-                10:[0, 1, 2, 4, 7],  # x10 in c1,c2,c3,c5,c8
-                11:[2, 5, 8],        # x11 in c3,c6,c9
-                12: [],              # x12 in no constraints
-                },
-params = dict(X = X, 
-              symbols = x,
-              function = simple_func,
-              cost = simple_cost,
-              constraints = constraints,
-              constraint_map = var_to_constraints,
-                optimizer_rule = "points",
-                convergence_criterion = "GUB",
-                epsilon = 1e-5,
-                max_constraint_violation = 1e-5)
+
+    if len(finite_lower_chunks) == 0:
+        return lower[:0], upper[:0]
+
+    return torch.vstack(finite_lower_chunks), torch.vstack(finite_upper_chunks)
