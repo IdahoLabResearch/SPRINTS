@@ -1,245 +1,165 @@
 # AGENTS.md
 
-# Coding Agents Playbook
+## Repository State
 
-This file defines roles, prompts, inputs/outputs, and acceptance criteria for autonomous or semi-autonomous coding agents contributing to this repo. Each agent operates within the constraints of **PyTorch numerics, OOP architecture, and deterministic behavior**.
+This repository is a PyTorch-based global optimization prototype for reduced CALPHAD Gibbs-energy problems. The current implementation combines:
 
----
+- symbolic model construction and constraint elimination in [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
+- interval arithmetic in [`src/interval_analysis/interval_tensor.py`](/Users/kittan/optim/IntervalAnalysis/src/interval_analysis/interval_tensor.py)
+- McCormick relaxations in [`src/mccormick/mccormick.py`](/Users/kittan/optim/IntervalAnalysis/src/mccormick/mccormick.py)
+- branch-and-bound orchestration in [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
+- shared pruning, splitting, sampling, and local-search helpers in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
+- a runnable entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py)
+
+This file is meant to orient coding agents to the code that exists now, not to a planned future architecture.
 
 ## Global Guardrails
 
-- **Deterministic numerics:** Use `float64`. Avoid fast-math and nondeterministic reductions. For interval ops, always call `inflate()` (outward rounding via `torch.nextafter`).
-- **API stability:** Don’t change public signatures without updating tests and DESIGN.md.
-- **Tests first:** Each change ships with unit tests and, where relevant, micro-benchmarks.
-- **Docs:** Update docstrings and this file when behavior changes.
+- Use `torch.float64` for numerical work unless there is a very strong reason not to.
+- Preserve deterministic behavior. The repository currently seeds PyTorch and NumPy in the main execution paths.
+- Prefer vectorized tensor operations over Python loops when changing numerical kernels.
+- Be careful with pruning logic. Any lower-bound change must remain a valid underestimate before using it to discard boxes.
+- Keep CALPHAD-specific symbolic logic in `tdb.py`; do not scatter TDB parsing logic into optimizer files.
+- Update docstrings and this file when the repository structure or workflow meaningfully changes.
 
----
+## Current Layout
 
-## Agent Roster
+- [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py)
+  Configures one optimization run: database path, phases, composition target, tolerances, split settings, and McCormick cut-point count.
 
-### 1) Spec Agent
-**Goal:** Keep `DESIGN.md` and interfaces synchronized with code.
+- [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
+  Builds fixed-`T,P` symbolic Gibbs expressions from pycalphad, eliminates solvable equality constraints symbolically, and compiles reduced torch callables.
 
-- **Input:** Proposed changes, architectural notes, new operators.
-- **Output:** Updated `DESIGN.md`, interface diffs, migration notes.
-- **Checklist:**  
-  - [ ] Capture new classes/methods.  
-  - [ ] Document invariants & shapes.  
-  - [ ] Add/adjust milestones.
+- [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
+  Holds most shared mechanics:
+  - custom `LBFGSB`
+  - constraint bundling
+  - interval/McCormick box construction helpers
+  - derivative and constraint pruning
+  - box splitting
+  - incumbent search by sampling or local optimization
+  - convergence checks
 
-**Prompt starter:**  
-> “Given the following interface change, update DESIGN.md sections (Architecture, Algorithms, Public API). Generate concise diff-ready text and a migration checklist.”
+- [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
+  Runs the active-set branch-and-bound loop over box tensors `A`, `B`, and lower bounds `C`.
 
----
+- [`src/interval_analysis/interval_tensor.py`](/Users/kittan/optim/IntervalAnalysis/src/interval_analysis/interval_tensor.py)
+  Implements outward-rounded interval arithmetic with torch dispatch.
 
-### 2) IntervalOps Agent
-**Goal:** Implement and verify outward-rounded primitives.
+- [`src/mccormick/mccormick.py`](/Users/kittan/optim/IntervalAnalysis/src/mccormick/mccormick.py)
+  Implements McCormick convex/concave relaxations and torch dispatch for the same operator family.
 
-- **Input:** Operator spec (e.g., `mul`, `div`, `exp`, `sin`).
-- **Output:** Functions in `interval_ops.py`, plus unit tests.
-- **Acceptance:**  
-  - [ ] Property tests vs. high-precision reference (random boxes).  
-  - [ ] Edge cases (zeros, sign flips, domain restrictions) covered.  
-  - [ ] Deterministic results across repeated runs.
+- [`tests/`](/Users/kittan/optim/IntervalAnalysis/tests)
+  Contains regression and behavior tests for the current prototype.
 
-**Prompt starter:**  
-> “Implement `IntervalOps.mul(a: Interval, b: Interval) → Interval` and tests: random boxes (1000), compare against reference intervals inflated by 1 ULP.”
+## How The Solver Works Today
 
----
+1. [`main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) builds a [`CalphadGibbsProblem`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py) and asks it for:
+   - a reduced torch objective callable
+   - a reduced symbolic expression
+   - the reduced decision-variable ordering
 
-### 3) Expression Agent
-**Goal:** Expression DAG and evaluators for point & interval modes.
+2. [`build_constraint_bundle(...)`](/Users/kittan/optim/IntervalAnalysis/src/utils.py) converts deferred equalities into paired inequality constraints with tolerance.
 
-- **Input:** Operator set and serialization format.
-- **Output:** `expression.py` with DAG, CSE, `eval_point`, `eval_interval`.
-- **Acceptance:**  
-  - [ ] Supports core ops {+, −, ×, ÷, exp, log, sqrt, sin, cos}.  
-  - [ ] Unit tests on named problems (Branin) match known values.  
-  - [ ] Vectorized evaluation over B boxes.
+3. [`optimize(...)`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py) initializes a box domain, splits it, prunes by:
+   - derivative screening
+   - interval constraint infeasibility
+   - incumbent comparison using McCormick lower bounds
 
-**Prompt starter:**  
-> “Implement a factorable Expression DAG with topological eval. Provide `eval_point(x: [n])` and `eval_interval(box: Box)`. Include tests on Branin nodes.”
+4. The loop repeatedly:
+   - selects the lowest-bound active boxes
+   - samples or optimizes locally for a better incumbent
+   - splits selected boxes
+   - prunes the resulting children
+   - appends surviving children back into the active set
 
----
+## Agent Guidance By File
 
-### 4) Evaluator Agent
-**Goal:** Wire `Expression` with `IntervalOps` and add gradient for point mode.
+### `src/tdb.py`
 
-- **Input:** `Expression` API.
-- **Output:** `evaluator.py` with `IntervalEvaluator`.
-- **Acceptance:**  
-  - [ ] Interval evaluation consistent with IntervalOps tests.  
-  - [ ] Point evaluation differentiable (autograd) for local UB steps (no autograd inside interval routines).
+- Treat this file as the symbolic front-end.
+- Preserve deterministic symbol ordering.
+- Avoid adding `sp.simplify(...)` in hot or global build paths unless necessary; this file intentionally uses targeted simplification and branch collapse.
+- If you change constraint elimination, re-check:
+  - deferred constraint generation
+  - reduced symbol ordering
+  - compatibility with both interval and McCormick backends
 
-**Prompt starter:**  
-> “Create `IntervalEvaluator` with `interval_f(node)` and `point_f(x)`. Ensure float64 and device propagation.”
+### `src/utils.py`
 
----
+- This is the heaviest “glue” file in the repository.
+- Prefer improving tensor batching here before changing the high-level optimizer loop.
+- Be careful when changing:
+  - `rule_out_domains_derivatives`
+  - `rule_out_domains_constraints`
+  - `compute_mc_lower_bounds`
+  - `split_boxes_multidim`
+- These routines directly affect correctness and throughput.
 
-### 5) Contractor Agent (v1)
-**Goal:** Implement HC4 contractor and a `ContractorStack`.
+### `src/optimizer/optimization_loop.py`
 
-- **Input:** Constraints \(g\le0, h=0\); Expression DAG.
-- **Output:** `contractor.py`.
-- **Acceptance:**  
-  - [ ] Shrinks boxes or certifies emptiness.  
-  - [ ] Termination after ≤3 passes when no change.  
-  - [ ] Tests on toy constraints and HS071-like forms.
+- Keep the active-box tensors aligned: `A[i]`, `B[i]`, and `C[i]` must always refer to the same box.
+- Any change to pruning or selection order can change determinism and search behavior.
+- If you change box ranking or branching, verify that incumbent updates and convergence checks still use compatible semantics.
 
-**Prompt starter:**  
-> “Implement HC4 forward/backward contraction for scalar constraints. Provide tests that reduce box width by ≥ X% on standard cases.”
+### `src/interval_analysis/interval_tensor.py`
 
----
+- This file is a tensor kernel, not just a container.
+- Favor masked tensor code over host-side `if torch.any(...)` branching where practical.
+- Conservative enclosure is more important than prettiness of bounds.
+- NaN handling should remain conservative.
 
-### 6) Bounder Agent
-**Goal:** Implement `IntervalBounder` (v0) and `McCormickBounder` (v1).
+### `src/mccormick/mccormick.py`
 
-- **Input:** Evaluator and Expression.
-- **Output:** `bounder.py`.
-- **Acceptance (Interval):**  
-  - [ ] LB = interval lower endpoint; UB = midpoint eval (optionally + few gradient steps).  
-  - [ ] Consistent with evaluator tests.
-- **Acceptance (McCormick v1):**  
-  - [ ] Propagate convex/concave relaxations; return valid global LB.  
-  - [ ] Unit tests on bilinear/exp-composition cases.
+- Validity of lower bounds matters more than aggressiveness.
+- Multi-cut logic must only intersect bounds that were actually built at those anchors.
+- Keep an eye on GPU-friendliness here too: avoid unnecessary host-side branching in hot operator paths.
 
-**Prompt starter:**  
-> “Add `McCormickBounder.lower(node)` using recursive envelope rules for +, ×, and monotone compositions. Include tests on bilinear and exp-of-affine.”
+## What Is True Right Now
 
----
+- The repository supports both interval arithmetic and McCormick relaxations.
+- The branch-and-bound path currently uses McCormick lower bounds for pruning.
+- Constraint evaluation is batched through a single lambdified callable in `build_constraint_bundle`.
+- `split_boxes_multidim` is currently written to be permissive about input shape and split-count normalization.
+- `main.py` is configured as a concrete experiment script, not a general CLI.
 
-### 7) Brancher & NodeStore Agent
-**Goal:** Branching policy and frontier management.
+## Safe Change Patterns
 
-- **Input:** Node definition, policies.
-- **Output:** `brancher.py`, `nodestore.py`.
-- **Acceptance:**  
-  - [ ] Largest-width split; stable tie-breaking.  
-  - [ ] Best-first pop by LB; deterministic ordering.  
-  - [ ] Batch `pop_batch(k)` API with reproducible selection.
+- Good targets:
+  - vectorizing tensor kernels
+  - reducing Python overhead in pruning helpers
+  - improving documentation and diagnostics
+  - adding correctness checks around pruning
 
-**Prompt starter:**  
-> “Implement `LargestWidthBrancher` and a best-first `NodeStore` backed by a heap. Add tests for ordering and idempotent pushes.”
+- High-risk targets:
+  - changing McCormick bound validity
+  - altering symbolic elimination in `tdb.py`
+  - changing the meaning of deferred constraints
+  - modifying active-set bookkeeping in the optimizer loop
 
----
+## Suggested Validation After Changes
 
-### 8) Scheduler Agent
-**Goal:** Vectorized GPU batch processing.
-
-- **Input:** Nodes, Evaluator, Contractor, Bounder, IncumbentManager.
-- **Output:** `scheduler.py`.
-- **Acceptance:**  
-  - [ ] Builds `Lo, Hi ∈ ℝ^{B×n}`; runs interval eval; computes LB/UB; prunes; compacts.  
-  - [ ] Deterministic compaction; returns survivors and best UB.  
-  - [ ] Microbenchmarks show speedup vs. single-node loop.
-
-**Prompt starter:**  
-> “Implement `process_batch(nodes)` for interval evaluation and pruning. Ensure determinism by stable sorting on (LB, depth, idx) before compaction.”
-
----
-
-### 9) Solver Agent
-**Goal:** Glue everything into `GlobalSolver`.
-
-- **Input:** All components; tolerances; limits.
-- **Output:** `solver.py`, `minimize` API.
-- **Acceptance:**  
-  - [ ] Terminates with certified gap on Branin and Six-Hump.  
-  - [ ] Honors `eps_f`, `eps_x`, `max_nodes`, `time_limit_s`.  
-  - [ ] Returns result dict and (optional) certificate path.
-
-**Prompt starter:**  
-> “Create `GlobalSolver.solve()` with main loop: pop→contract→bound→prune→branch. Add stats (nodes, time, gap). Pass tests on starter pack.”
-
----
-
-### 10) Bench Agent
-**Goal:** Reproducible benchmarking.
-
-- **Input:** Named problems; GKLS seeds.
-- **Output:** `/bench/problems.py`, `/bench/run_bench.py`.
-- **Acceptance:**  
-  - [ ] CSV output: nodes, time, bestUB, minLB, gap.  
-  - [ ] Deterministic runs produce identical CSV rows (given seed).
-
-**Prompt starter:**  
-> “Write `run_bench.py` to execute a suite (Branin, Six-Hump, Hartmann6) at two tolerances. Save results CSV with metadata.”
-
----
-
-### 11) Docs Agent
-**Goal:** Keep README/API docs updated.
-
-- **Input:** Public API changes, new features.
-- **Output:** README sections, examples, code snippets.
-- **Acceptance:**  
-  - [ ] Working example solving Branin on GPU.  
-  - [ ] API signatures match code.
-
----
-
-### 12) Verifier Agent
-**Goal:** Cross-check soundness.
-
-- **Input:** Random test boxes, reference intervals.
-- **Output:** Property tests; “certificate hash” reproducibility test.
-- **Acceptance:**  
-  - [ ] Fuzz random intervals; check our result encloses reference.  
-  - [ ] Certificate JSONL normalized & hashed equals across runs.
-
-**Prompt starter:**  
-> “Generate 500 random boxes and compare interval results with a reference implementation (with 1-ULP inflation). Report any counterexamples.”
-
----
-
-## Workflow Templates
-
-### PR Checklist (all agents)
-- [ ] Unit tests added/updated and pass locally.
-- [ ] Determinism test (`pytest -k determinism`) passes twice.
-- [ ] Public docs updated (`README`, `DESIGN.md`, `AGENTS.md` if needed).
-- [ ] Bench smoke test (`bench/run_bench.py --quick`) shows no regressions.
-
-### Commit Message Style
-```
-[component]: short summary
-
-- What changed
-- Why (design intent)
-- Tests & benchmarks
-- Notes on determinism / rounding
+- Run:
+```bash
+python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
----
-
-## Example Tasks Backlog
-
-- [ ] M1: Implement `IntervalOps.div` with zero-crossing handling + tests.
-- [ ] M1: Expression DAG with ops {+, −, ×, ÷, exp, log, sin, cos, sqrt}.
-- [ ] M1: IntervalEvaluator + IntervalBounder + LargestWidthBrancher.
-- [ ] M2: Scheduler batching + deterministic compaction.
-- [ ] M3: HC4 contractor + stack with 3-pass fixed point.
-- [ ] M4: McCormickBounder for bilinear & exp-of-affine; unit tests.
-- [ ] M5: CertificateLogger JSONL; final proof summary & hash.
-
----
-
-## Ready-to-Run Example (Branin)
-
-```python
-# Pseudocode for constructing the Expression DAG for Branin and calling minimize()
-domain = Box(
-    lo=torch.tensor([-5.0, 0.0], dtype=torch.float64),
-    hi=torch.tensor([10.0, 15.0], dtype=torch.float64),
-)
-
-f = Expression.from_ops(
-    inputs=["x0","x1"],
-    ops=[
-      # ... node specifications describing Branin ...
-    ]
-)
-
-res = minimize(f_expr=f, domain=domain, device="cuda", eps_f=1e-6, eps_x=1e-6)
-print(res["f"], res["gap"])
+- When numerical behavior changes, also run:
+```bash
+pytest
 ```
+
+- If you touched a hot tensor path, note whether the change is intended to improve:
+  - correctness
+  - determinism
+  - GPU throughput
+  - all three
+
+## Documentation Policy
+
+When updating this repository:
+
+- prefer concise docstrings on functions and methods
+- keep README high-level
+- keep this file aligned with the code that actually exists
+- do not leave this file describing components that are not present in `src/`
