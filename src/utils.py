@@ -1,6 +1,10 @@
+"""Shared numerical utilities for interval and constrained optimization."""
+
 import torch
 from interval_analysis import IntervalTensor
+from mccormick.mccormick import create_mc_tuple
 from torch.optim.optimizer import Optimizer
+
 torch.use_deterministic_algorithms(True)
 seed = 0
 torch.manual_seed(seed)
@@ -12,8 +16,10 @@ import random
 random.seed(15)
 import sympy as sp
 from interval_analysis import *
-from mccormick import *
 be_verbose=False
+
+
+
 class LBFGSB(Optimizer):
     """Implements L-BFGS-B algorithm.
     .. warning::
@@ -635,75 +641,40 @@ class LBFGSB(Optimizer):
 
 
 def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, maxes,var_to_constraints):
-    '''
-    Docstring for rule_out_domains_derivatives
-    
-    :param expr: Symbolic expression
-    :param vars: Variables involved in the symbolic expression
-    :param lower: current variable lower bounds
-    :param upper: current variable upper bounds
-    :param constraints: the same constraints used in the program.
-    :param mins: box constraints general lower bound
-    :param maxes: box constraints general upper bound
-    :param var_to_constraints: a map (dict) that describes which variables are involved in which constraints.
-    '''
+    """Prune boxes whose interval gradients violate first-order stationarity.
 
-    num_boxes = lower.shape[0]
+    A box can be removed when some variable is strictly interior to the global
+    domain, every relevant inequality constraint is strictly slack, and the
+    interval derivative with respect to that variable excludes zero.
+    """
 
+    num_boxes, dim = lower.shape
     device = lower.device
 
-    # Build interval tuple for all boxes
     L = create_tensor_tuple(lower, upper)
+    consts = constraints(L) if constraints is not None else None
 
-    # Evaluate constraints once: list length 9 of IntervalTensor-like
-    if constraints is not None:
-        consts = constraints(L)
-
-    
-
-    # Gradient interval functions
-    _, grad_fns = sympy_grad_lambdas(expr, vars)
-    #print(vars)
-    prune = torch.zeros(num_boxes, dtype=torch.bool, device=device)
-
-    for i, fn in enumerate(grad_fns):
-
-        grad = fn(*L)
-
-        if isinstance(grad, int):
-
-            continue
-
-        lb = grad.lower
-
-        ub = grad.upper
-        #print(lb,ub)
-        # derivative excludes 0
-        deriv_nonzero = (lb > 0) | (ub < 0)
-
-        # variable i interior w.r.t global bounds on that coordinate
-        interior_i = (lower[:, i] > mins[i]) & (upper[:, i] < maxes[i])
-
-        # slackness only for constraints involving variable i
-        if constraints is not None:
+    if consts is None:
+        slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
+    else:
+        const_slack = consts.upper < 0
+        slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
+        for i in range(dim):
             rel = var_to_constraints.get(i, [])
-        else:
-            rel = []
-        if len(rel) == 0:
+            if len(rel) > 0:
+                rel_idx = torch.as_tensor(rel, dtype=torch.long, device=device)
+                slack_by_var[:, i] = torch.all(const_slack.index_select(0, rel_idx), dim=0)
 
-            # no inequality constraints involve x_i -> if it's interior, KKT doesn't need multipliers from g
+    _, grad_fns = sympy_grad_lambdas(expr, vars)
 
-            slack_i = torch.ones(num_boxes, dtype=torch.bool, device=device)
+    grad_nonzero_cols = []
+    for fn in grad_fns:
+        grad = fn(*L)
+        grad_nonzero_cols.append((grad.lower > 0) | (grad.upper < 0))
 
-        else:
-
-            slack_i = torch.ones(num_boxes, dtype=torch.bool, device=device)
-
-            for k in rel:
-
-                slack_i &= (consts[k].upper < 0)
-
-        prune |= (slack_i & interior_i & deriv_nonzero)
+    deriv_nonzero = torch.stack(grad_nonzero_cols, dim=1)
+    interior = (lower > mins.unsqueeze(0)) & (upper < maxes.unsqueeze(0))
+    prune = torch.any(slack_by_var & interior & deriv_nonzero, dim=1)
 
     keep = ~prune
 
@@ -713,6 +684,7 @@ seed = 0
 torch.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
 def sympy_grad_lambdas(expr, sym_vars,):
+    """Return symbolic partial derivatives and their torch callables."""
 
     grad_exprs = [sp.diff(expr, v) for v in sym_vars]
 
@@ -720,7 +692,12 @@ def sympy_grad_lambdas(expr, sym_vars,):
 
     return grad_exprs, grad_fns
 def optim(f,constraints,bounds,init_guess = None):
+    """Run a local bound-constrained optimization, optionally with penalties.
 
+    This helper is used only for local incumbent search inside selected boxes.
+    It wraps the custom ``LBFGSB`` optimizer and applies a simple quadratic
+    penalty scheme when deferred inequality constraints are present.
+    """
     rho = 1
 
     b = bounds.packed()
@@ -782,129 +759,54 @@ def optim(f,constraints,bounds,init_guess = None):
         return x.detach().clone()
 
 def rule_out_domains_cost(lower:torch.tensor,upper:torch.tensor,GUB: float,interval_cost) -> torch.tensor:
+    """Discard boxes whose interval lower bound already exceeds the incumbent."""
 
     L = create_tensor_tuple(lower,upper)
-    #print(L)
-    #print(L,type(L))
+
     costs = interval_cost(L)
-    #print(costs)
+
     mask = costs.lower <= GUB
     
     return lower[mask],upper[mask]
 
 
 def create_tensor_tuple(lower,upper):
+    """Convert packed box bounds into a tuple of per-variable ``IntervalTensor`` objects."""
 
     n = lower.shape[1]
 
     return tuple(IntervalTensor(lower[:,i],upper[:,i]) for i in range(n))
 
 def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constraints: Callable) -> torch.tensor:
+    """Discard boxes whose deferred constraints cannot be satisfied anywhere inside."""
 
     L = create_tensor_tuple(lower,upper)
 
     constrs = constraints(L)
 
-    mask = torch.ones(size = (len(lower),),dtype = bool)
-
-    for c in constrs:
-
-        rule_outs = c.lower
-        rule_outs_upper = c.upper
-        mask &= (rule_outs <= 0) 
-        mask &= (rule_outs_upper >= 0)
+    mask = torch.all((constrs.lower <= 0) & (constrs.upper >= 0), dim=0)
     return lower[mask],upper[mask]
 
 def convergence_diameter(A,B,epsilon):
-    if A.ndim != 2 or B.ndim != 2:
-        raise ValueError(f"A and B must be 2D; got {A.shape=} {B.shape=}")
-    if A.shape != B.shape:
-        raise ValueError(f"A and B must have same shape; got {A.shape=} {B.shape=}")
-    if A.shape[0] == 0:
-        return False
+    """Check convergence via the global coordinate-wise diameter of active boxes."""
 
     # Global possible range per variable across all active boxes.
     min_possible = torch.min(A, dim=0).values
     max_possible = torch.max(B, dim=0).values
-    print(max_possible - min_possible)
+
     ranges = torch.abs(max_possible - min_possible)
 
     # Converged when every variable's global range is within epsilon.
     return bool(torch.max(ranges) < epsilon)
 
 def convergence_eps(GUB,M,epsilon):
+    """Check convergence by comparing incumbent and best lower bound."""
 
     if torch.abs(GUB-M)/torch.abs(GUB) < epsilon:
 
         return True
     
     return False
-# def constraints(x):
-
-#         c1 = 2*x[0] + 2*x[1] + x[9] + x[10] - 10
-
-#         c2 = 2*x[0] + 2*x[2] + x[9] + x[10] - 10
-
-#         c3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
-
-#         c4 = -8*x[0] + x[9]
-
-#         c5 = -8*x[1] + x[10]
-
-#         c6 = -8*x[2] + x[11]
-
-#         c7 = -2*x[3] - x[4] + x[9]
-
-#         c8 = -2*x[5] - x[6] + x[10]
-
-#         c9 = -2*x[7] - x[8] + x[11]
-
-#         return [c1,c2,c3,c4,c5,c6,c7,c8,c9]
-# x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
-
-# x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
-# X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,7,7,7,1]))
-# f = (
-#             (5*(x1*x2*x3*x4) + 5*(x1**2*x2**2*x3**2*x4**2) - sp.log(x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
-#         )
-# simple_func = (
-#             (5*(x1+x2+x3+x4) - 5*(x1**2 + x2**2 + x3**2 + x4**2) - (x5 + x13 + x6 + x7 + x8 + x9 + x10 + x11 + x12))
-#         )
-# quadri_func = (
-#             (5*(x1*x2*x3*x4) - 5*(x1**2*x2**2*x3**2*x4**2) - (x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
-#         )
-# def simple_cost(x):
-#     return (5*(x[0]+x[1]+x[2]+x[3]) - 5*(x[0]**2+x[1]**2+x[2]**2+x[3]**2) - (x[4] + x[5] + x[6] + x[7] + x[8] + x[9] + x[10] + x[11] + x[12]))
-# def quadri_cost(x):
-#     return (5*(x[0]*x[1]*x[2]*x[3]) - 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - (x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
-# def concave_cost(x):
-#     return (5*(x[0]*x[1]*x[2]*x[3]) + 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - torch.log(x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
-# var_to_constraints = {
-#                 0: [0, 1, 3],        # x0 in c1,c2,c4
-#                 1: [0, 2, 4],        # x1 in c1,c3,c5
-#                 2: [1, 2, 5],        # x2 in c2,c3,c6
-#                 3: [6],              # x3 in c7
-#                 4: [6],              # x4 in c7
-#                 5: [7],              # x5 in c8
-#                 6: [7],              # x6 in c8
-#                 7: [8],              # x7 in c9
-#                 8: [8],              # x8 in c9
-#                 9: [0, 1, 3, 6],     # x9 in c1,c2,c4,c7
-#                 10:[0, 1, 2, 4, 7],  # x10 in c1,c2,c3,c5,c8
-#                 11:[2, 5, 8],        # x11 in c3,c6,c9
-#                 12: [],              # x12 in no constraints
-#                 },
-# params = dict(X = X, 
-#               symbols = x,
-#               function = simple_func,
-#               cost = simple_cost,
-#               constraints = constraints,
-#               constraint_map = var_to_constraints,
-#                 optimizer_rule = "points",
-#                 convergence_criterion = "GUB",
-#                 epsilon = 1e-5,
-#                 max_constraint_violation = 1e-5)
-
 
 def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int = 1):
     """
@@ -931,29 +833,15 @@ def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int =
         Stacked upper bounds with shape
         (num_boxes * (split_points+1)^k, dim), where k=min(n, dim).
     """
-    lower = torch.as_tensor(lower_bounds, dtype=torch.float64)
-    upper = torch.as_tensor(upper_bounds, dtype=torch.float64, device=lower.device)
-
-    if lower.ndim == 1:
-        lower = lower.unsqueeze(0)
-    if upper.ndim == 1:
-        upper = upper.unsqueeze(0)
-
-    if lower.shape != upper.shape:
-        raise ValueError("lower_bounds and upper_bounds must have the same shape")
-    if lower.ndim != 2:
-        raise ValueError("bounds must be rank-2: (num_boxes, dim) or rank-1: (dim,)")
-    if torch.any(lower > upper):
-        raise ValueError("All lower bounds must be <= upper bounds")
+    lower = torch.atleast_2d(torch.as_tensor(lower_bounds, dtype=torch.float64))
+    upper = torch.atleast_2d(
+        torch.as_tensor(upper_bounds, dtype=torch.float64, device=lower.device)
+    )
 
     num_boxes, dim = lower.shape
-    if n < 1:
-        return lower.clone(), upper.clone()
-    if int(split_points) < 1:
-        raise ValueError(f"split_points must be >= 1, got {split_points}")
+    k = min(max(int(n), 0), dim)
 
-    k = min(int(n), dim)
-    segments = int(split_points) + 1
+    segments = max(int(split_points), 1) + 1
     num_children = segments ** k
 
     widths = upper - lower
@@ -987,77 +875,248 @@ def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int =
 
     return sub_lower.reshape(num_boxes * num_children, dim), sub_upper.reshape(num_boxes * num_children, dim)
 
-def split_boxes_finite(lower_bounds, upper_bounds, interval_cost: Callable, n: int = 1, max_iters: int = 64):
-    """
-    Repeatedly split boxes until all remaining boxes have finite interval-cost bounds.
+def stack_constraint_values(constraints: Callable | None, x: torch.Tensor) -> torch.Tensor | None:
+    """Evaluate a constraint callable and stack the scalar outputs.
 
     Parameters
     ----------
-    lower_bounds : array-like or torch.Tensor
-        Shape (num_boxes, dim) or (dim,)
-    upper_bounds : array-like or torch.Tensor
-        Shape (num_boxes, dim) or (dim,)
-    interval_cost : Callable
-        Interval-valued cost function used in this project.
-    n : int
-        Number of dimensions to split per iteration for each non-finite box.
-    max_iters : int
-        Safety cap on refinement rounds.
-
-    Returns
-    -------
-    finite_lower : torch.Tensor
-        Lower bounds for all boxes whose cost interval is finite.
-    finite_upper : torch.Tensor
-        Upper bounds for all boxes whose cost interval is finite.
+    constraints
+        Callable returning an iterable of scalar tensor values, or ``None``.
+    x
+        Point matrix in the same layout expected by the constraint callable.
     """
-    lower = torch.as_tensor(lower_bounds, dtype=torch.float64)
-    upper = torch.as_tensor(upper_bounds, dtype=torch.float64, device=lower.device)
 
-    if lower.ndim == 1:
-        lower = lower.unsqueeze(0)
-    if upper.ndim == 1:
-        upper = upper.unsqueeze(0)
+    values = constraints(x)
+    return values
 
-    if lower.shape != upper.shape:
-        raise ValueError("lower_bounds and upper_bounds must have the same shape")
-    if lower.ndim != 2:
-        raise ValueError("bounds must be rank-2: (num_boxes, dim) or rank-1: (dim,)")
-    if torch.any(lower > upper):
-        raise ValueError("All lower bounds must be <= upper bounds")
 
-    active_lower = lower
-    active_upper = upper
-    finite_lower_chunks = []
-    finite_upper_chunks = []
+def point_is_feasible(
+    x: torch.Tensor,
+    constraints: Callable | None,
+    max_constraint_violation: float = 0.0,
+) -> bool:
+    """Return ``True`` when every constraint is satisfied within tolerance."""
+    values = stack_constraint_values(constraints, x)
 
-    for it in range(max_iters):
-        print(f"split_boxes_finite iteration {it+1}")
-        if len(active_lower) == 0:
-            break
+    tol = torch.as_tensor(
+        max_constraint_violation, dtype=values.dtype, device=values.device
+    )
+    return bool(torch.all(values <= tol))
 
-        costs = interval_cost(create_tensor_tuple(active_lower, active_upper))
-        finite_mask = torch.isfinite(costs.lower) & torch.isfinite(costs.upper)
 
-        if torch.any(finite_mask):
-            finite_lower_chunks.append(active_lower[finite_mask])
-            finite_upper_chunks.append(active_upper[finite_mask])
+def feasibility_via_points(
+    var_bounds: IntervalTensor,
+    constraints: Callable | None,
+    interval_cost: Callable,
+    npoints: int = 3000000,
+    max_constraint_violation: float = 0.0,
+):
+    """Sample candidate points in boxes and return the best feasible incumbent found."""
+    domain = var_bounds.packed()
 
-        if torch.all(finite_mask):
-            active_lower = active_lower[:0]
-            active_upper = active_upper[:0]
-            break
+    num_domains, dim, _ = domain.shape
+    points = torch.rand((num_domains, npoints, dim), dtype=domain.dtype, device=domain.device)
+    lower = domain[:, :, 0]
+    upper = domain[:, :, 1]
+    points = lower[:, None, :] + points * (upper - lower)[:, None, :]
+    points_flat = points.reshape(num_domains * npoints, dim)
 
-        active_lower, active_upper = split_boxes_multidim(
-            active_lower[~finite_mask], active_upper[~finite_mask], n=n
+    costs = interval_cost(points_flat.T)
+
+    values = stack_constraint_values(constraints, points_flat.T)
+
+    tol = torch.as_tensor(
+        max_constraint_violation, dtype=values.dtype, device=values.device
+    )
+    feasible_mask = torch.all(values <= tol, dim=0)
+
+    feasible_points = points_flat[feasible_mask]
+    if len(feasible_points) == 0:
+        return -1
+
+    _, best_idx = costs[feasible_mask].min(dim=0)
+    return feasible_points[best_idx]
+
+
+def compute_mc_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    num_cut_points: int = 3,
+) -> torch.Tensor:
+    """Compute McCormick lower bounds over a batch of boxes.
+
+    When ``num_cut_points > 1``, the relaxation is rebuilt at each anchor and
+    the resulting valid lower bounds are intersected by taking their maximum.
+    """
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+
+    if int(num_cut_points) < 1:
+        raise ValueError(f"num_cut_points must be >= 1, got {num_cut_points}")
+
+    if int(num_cut_points) == 1:
+        anchors = ((lower + upper) / 2).unsqueeze(1)
+    else:
+        alphas = torch.linspace(
+            0.0, 1.0, steps=int(num_cut_points), dtype=lower.dtype, device=lower.device
+        )
+        anchors = lower[:, None, :] + alphas[None, :, None] * (upper - lower)[:, None, :]
+
+    lower_bounds = []
+    for cut_idx in range(anchors.shape[1]):
+        x0_local = anchors[:, cut_idx, :]
+        mc_tuple = create_mc_tuple(lower, upper, x0_local)
+        mc_value = interval_cost(mc_tuple)
+        cut_lb, _ = mc_value.bound_over_box(x0_local, lower, upper)
+        lower_bounds.append(cut_lb)
+
+    return torch.stack(lower_bounds, dim=0).max(dim=0).values
+
+
+def append_pruned_boxes(
+    active_lower: torch.Tensor,
+    active_upper: torch.Tensor,
+    active_bounds: torch.Tensor,
+    candidate_lower: torch.Tensor,
+    candidate_upper: torch.Tensor,
+    interval_cost: Callable,
+    gub: torch.Tensor,
+    mc_cut_points: int = 3,
+):
+    """Append child boxes whose lower bounds do not exceed the incumbent."""
+    if len(candidate_lower) == 0:
+        return active_lower, active_upper, active_bounds
+
+    candidate_bounds = compute_mc_lower_bounds(
+        candidate_lower, candidate_upper, interval_cost, num_cut_points=mc_cut_points
+    )
+    keep = candidate_bounds <= gub
+    candidate_lower = candidate_lower[keep]
+    candidate_upper = candidate_upper[keep]
+    candidate_bounds = candidate_bounds[keep]
+
+    if len(candidate_lower) == 0:
+        return active_lower, active_upper, active_bounds
+
+    return (
+        torch.vstack((active_lower, candidate_lower)),
+        torch.vstack((active_upper, candidate_upper)),
+        torch.cat((active_bounds, candidate_bounds)),
+    )
+
+
+def refine_candidate_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    sp_function,
+    sp_symbols,
+    constraints: Callable | None,
+    mins: torch.Tensor,
+    maxes: torch.Tensor,
+    constraint_map,
+):
+    """Apply feasibility and derivative pruning to a new batch of child boxes."""
+    if constraints is not None:
+        lower, upper = rule_out_domains_constraints(lower, upper, constraints)
+    return rule_out_domains_derivatives(
+        sp_function, sp_symbols, lower, upper, constraints, mins, maxes, constraint_map
+    )
+
+
+def select_local_min_candidate(
+    optimizer_rule: str,
+    var_bounds: IntervalTensor,
+    selected_lower: torch.Tensor,
+    selected_upper: torch.Tensor,
+    interval_cost: Callable,
+    constraints: Callable | None,
+    max_constraint_violation: float,
+    npoints: int = 100,
+):
+    """Return the best incumbent candidate found inside the selected boxes."""
+    if optimizer_rule == "points":
+        return feasibility_via_points(
+            var_bounds,
+            constraints,
+            interval_cost,
+            npoints=npoints,
+            max_constraint_violation=max_constraint_violation,
         )
 
-    if len(active_lower) > 0:
-        raise RuntimeError(
-            f"split_boxes_finite reached max_iters={max_iters} with {len(active_lower)} non-finite boxes remaining"
+    local_best = -1
+    best_val = torch.tensor(float("inf"), dtype=selected_lower.dtype, device=selected_lower.device)
+    for idx in range(len(selected_lower)):
+        candidate_bounds = IntervalTensor(selected_lower[idx], selected_upper[idx])
+        candidate = optim(
+            interval_cost,
+            lambda x: stack_constraint_values(constraints, x),
+            candidate_bounds,
         )
+        if isinstance(candidate, int):
+            continue
+        if point_is_feasible(candidate, constraints, max_constraint_violation):
+            cand_val = interval_cost(candidate)
+            if cand_val < best_val:
+                best_val = cand_val
+                local_best = candidate
+    return local_best
 
-    if len(finite_lower_chunks) == 0:
-        return lower[:0], upper[:0]
 
-    return torch.vstack(finite_lower_chunks), torch.vstack(finite_upper_chunks)
+def get_convergence_checker(convergence_criterion: str, epsilon: float):
+    """Return a convergence predicate selected once before the optimization loop.
+       Function is GPU-safe since it is called once at the start of the program
+    """
+
+    if convergence_criterion == "GUB":
+        def check_convergence(current_gub, current_lb, current_lower, current_upper):
+            return torch.abs(current_gub - current_lb) / torch.abs(current_gub) < epsilon
+
+        return check_convergence
+
+    def check_convergence(current_gub, current_lb, current_lower, current_upper):
+        return convergence_diameter(current_lower, current_upper, epsilon)
+
+    return check_convergence
+
+
+def build_constraint_bundle(problem, symbols, constraint_eps: float):
+    """Compile deferred equalities into two-sided inequality constraints.
+
+    Each equality ``c(x)=0`` is converted into the pair
+    ``c(x)-eps <= 0`` and ``-c(x)-eps <= 0`` so the optimizer can enforce
+    ``|c(x)| <= eps`` with the same reduced variable ordering as the objective.
+    """
+    constraint_exprs = []
+    for constraint in problem.deferred_constraints:
+        constraint_exprs.append(sp.simplify(constraint - constraint_eps))
+        constraint_exprs.append(sp.simplify(-constraint - constraint_eps))
+
+    normalized_exprs = [
+        problem._normalize_for_lambdify(expr) for expr in constraint_exprs
+    ]
+    constraint_fn = sp.lambdify(
+        symbols,
+        tuple(normalized_exprs),
+        modules=problem._lambdify_modules(),
+    )
+
+    def constraints(x):
+        """Evaluate all deferred inequality constraints in one batched call."""
+        values = constraint_fn(*x)
+        if len(values) == 0:
+            return None
+        first = values[0]
+        if isinstance(first, IntervalTensor):
+            lower = torch.stack([value.lower for value in values], dim=0)
+            upper = torch.stack([value.upper for value in values], dim=0)
+            return IntervalTensor(lower, upper)
+        return torch.stack(values)
+
+    constraint_map = {}
+    for i, symbol in enumerate(symbols):
+        constraint_map[i] = [
+            j for j, expr in enumerate(constraint_exprs) if symbol in expr.free_symbols
+        ]
+
+    return constraints, constraint_exprs, constraint_map

@@ -205,9 +205,12 @@ class McCormickTensor:
             p2 = self.upper * t
             lo = torch.minimum(p1, p2)
             hi = torch.maximum(p1, p2)
-            if torch.all(t >= 0):
-                return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=self.cv * t, cc=self.cc * t, gcv=self.gcv * t, gcc=self.gcc * t)
-            return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=self.cc * t, cc=self.cv * t, gcv=self.gcc * t, gcc=self.gcv * t)
+            nonneg = t >= 0
+            cv = torch.where(nonneg, self.cv * t, self.cc * t)
+            cc = torch.where(nonneg, self.cc * t, self.cv * t)
+            gcv = torch.where(nonneg.unsqueeze(-1), self.gcv * t.unsqueeze(-1), self.gcc * t.unsqueeze(-1))
+            gcc = torch.where(nonneg.unsqueeze(-1), self.gcc * t.unsqueeze(-1), self.gcv * t.unsqueeze(-1))
+            return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
         return NotImplemented
 
@@ -266,21 +269,15 @@ class McCormickTensor:
 
     def sqrt(self):
         lo_in, hi_in = self.lower, self.upper
-        lo = torch.empty_like(lo_in)
-        hi = torch.empty_like(hi_in)
         safe = lo_in >= 0
         cross = (lo_in < 0) & (hi_in >= 0)
         neg = hi_in < 0
-
-        if torch.any(safe):
-            lo = torch.where(safe, torch.sqrt(lo_in), lo)
-            hi = torch.where(safe, torch.sqrt(hi_in), hi)
-        if torch.any(cross):
-            lo = torch.where(cross, torch.zeros_like(lo_in), lo)
-            hi = torch.where(cross, torch.sqrt(hi_in), hi)
-        if torch.any(neg):
-            lo = torch.where(neg, torch.full_like(lo_in, float("-inf")), lo)
-            hi = torch.where(neg, torch.full_like(hi_in, float("inf")), hi)
+        safe_lo = torch.where(safe, lo_in, torch.zeros_like(lo_in))
+        safe_hi = torch.where(safe | cross, hi_in, torch.zeros_like(hi_in))
+        sqrt_lo = torch.sqrt(safe_lo)
+        sqrt_hi = torch.sqrt(safe_hi)
+        lo = torch.where(neg, torch.full_like(lo_in, float("-inf")), torch.where(cross, torch.zeros_like(lo_in), sqrt_lo))
+        hi = torch.where(neg, torch.full_like(hi_in, float("inf")), sqrt_hi)
 
         z = torch.zeros_like(self.gcv)
         return McCormickTensor(lower=lo, upper=hi, x=torch.sqrt(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
@@ -384,6 +381,10 @@ class McCormickTensor:
     def bound_over_box(self, x0_vec: torch.Tensor, x_lo: torch.Tensor, x_hi: torch.Tensor):
         if x0_vec.ndim == 1:
             x0_vec = x0_vec.unsqueeze(0)
+        if x_lo.ndim == 1:
+            x_lo = x_lo.unsqueeze(0)
+            x_hi = x_hi.unsqueeze(0)
+
         (a_cv, b_cv), (a_cc, b_cc) = self.cut_coeffs(x0_vec)
         lb = self._affine_min_over_box(a_cv, b_cv, x_lo, x_hi)
         ub = self._affine_max_over_box(a_cc, b_cc, x_lo, x_hi)
@@ -405,26 +406,29 @@ def implements_mc(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any
 def _torch_reciprocal(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo, hi = _reciprocal_bounds(x.lower, x.upper)
-
     spans0 = (x.lower <= 0) & (x.upper >= 0)
-    if torch.any(spans0):
-        z = torch.zeros_like(x.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.reciprocal(x.x), cv=lo, cc=hi, gcv=z, gcc=z)
-
     f0 = 1.0 / x.x
     fp0 = -1.0 / (x.x * x.x)
 
     lo_in, hi_in = x.lower, x.upper
-    f_lo = 1.0 / lo_in
-    f_hi = 1.0 / hi_in
+    safe_lo = torch.where(spans0, torch.ones_like(lo_in), lo_in)
+    safe_hi = torch.where(spans0, torch.ones_like(hi_in), hi_in)
+    f_lo = 1.0 / safe_lo
+    f_hi = 1.0 / safe_hi
     denom = hi_in - lo_in
     m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
 
     pos = lo_in > 0
-    cv = torch.where(pos, f0, f_lo + m * (x.x - lo_in))
-    cc = torch.where(pos, f_lo + m * (x.x - lo_in), f0)
-    gcv = torch.where(pos.unsqueeze(-1), fp0.unsqueeze(-1) * x.gcv, m.unsqueeze(-1) * x.gcv)
-    gcc = torch.where(pos.unsqueeze(-1), m.unsqueeze(-1) * x.gcc, fp0.unsqueeze(-1) * x.gcc)
+    unsafe = spans0
+    base_cv = torch.where(pos, f0, f_lo + m * (x.x - lo_in))
+    base_cc = torch.where(pos, f_lo + m * (x.x - lo_in), f0)
+    base_gcv = torch.where(pos.unsqueeze(-1), fp0.unsqueeze(-1) * x.gcv, m.unsqueeze(-1) * x.gcv)
+    base_gcc = torch.where(pos.unsqueeze(-1), m.unsqueeze(-1) * x.gcc, fp0.unsqueeze(-1) * x.gcc)
+    z = torch.zeros_like(x.gcv)
+    cv = torch.where(unsafe, lo, base_cv)
+    cc = torch.where(unsafe, hi, base_cc)
+    gcv = torch.where(unsafe.unsqueeze(-1), z, base_gcv)
+    gcc = torch.where(unsafe.unsqueeze(-1), z, base_gcc)
 
     return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
@@ -455,37 +459,31 @@ def _torch_log(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo_in, hi_in = x.lower, x.upper
 
-    lo = torch.empty_like(lo_in)
-    hi = torch.empty_like(hi_in)
     safe = lo_in > 0
     crosses = (lo_in <= 0) & (hi_in > 0)
     nonpos = hi_in <= 0
-
-    if torch.any(safe):
-        lo = torch.where(safe, torch.log(lo_in), lo)
-        hi = torch.where(safe, torch.log(hi_in), hi)
-    if torch.any(crosses):
-        lo = torch.where(crosses, torch.full_like(lo_in, float("-inf")), lo)
-        hi = torch.where(crosses, torch.log(hi_in), hi)
-    if torch.any(nonpos):
-        lo = torch.where(nonpos, torch.full_like(lo_in, float("-inf")), lo)
-        hi = torch.where(nonpos, torch.full_like(hi_in, float("inf")), hi)
-
-    if torch.any(lo_in <= 0):
-        z = torch.zeros_like(x.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.log(x.x), cv=lo, cc=hi, gcv=z, gcc=z)
+    safe_lo = torch.where(safe, lo_in, torch.ones_like(lo_in))
+    safe_hi = torch.where(safe | crosses, hi_in, torch.ones_like(hi_in))
+    lo = torch.where(safe, torch.log(safe_lo), torch.full_like(lo_in, float("-inf")))
+    hi = torch.where(nonpos, torch.full_like(hi_in, float("inf")), torch.log(safe_hi))
 
     f0 = torch.log(x.x)
     fp0 = 1.0 / x.x
-    f_lo = torch.log(lo_in)
-    f_hi = torch.log(hi_in)
+    f_lo = torch.log(safe_lo)
+    f_hi = torch.log(safe_hi)
     denom = hi_in - lo_in
     m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
 
-    cv = f_lo + m * (x.x - lo_in)
-    cc = f0
-    gcv = m.unsqueeze(-1) * x.gcv
-    gcc = fp0.unsqueeze(-1) * x.gcc
+    unsafe = lo_in <= 0
+    base_cv = f_lo + m * (x.x - lo_in)
+    base_cc = f0
+    base_gcv = m.unsqueeze(-1) * x.gcv
+    base_gcc = fp0.unsqueeze(-1) * x.gcc
+    z = torch.zeros_like(x.gcv)
+    cv = torch.where(unsafe, lo, base_cv)
+    cc = torch.where(unsafe, hi, base_cc)
+    gcv = torch.where(unsafe.unsqueeze(-1), z, base_gcv)
+    gcc = torch.where(unsafe.unsqueeze(-1), z, base_gcc)
 
     return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
@@ -706,31 +704,30 @@ def _reciprocal_bounds(lower: torch.Tensor, upper: torch.Tensor):
     exactly_zero = (lower == 0) & (upper == 0)
     safe = ~(spans_zero | touches_left | touches_right | exactly_zero)
 
-    out_lower = torch.empty_like(lower)
-    out_upper = torch.empty_like(upper)
+    safe_lower = torch.where(safe, lower, torch.ones_like(lower))
+    safe_upper = torch.where(safe, upper, torch.ones_like(upper))
+    rl = 1.0 / safe_lower
+    ru = 1.0 / safe_upper
+    safe_lo = torch.minimum(rl, ru)
+    safe_hi = torch.maximum(rl, ru)
 
-    if torch.any(safe):
-        rl = 1.0 / lower
-        ru = 1.0 / upper
-        lo = torch.minimum(rl, ru)
-        hi = torch.maximum(rl, ru)
-        out_lower = torch.where(safe, lo, out_lower)
-        out_upper = torch.where(safe, hi, out_upper)
+    left_upper = torch.where(touches_left, upper, torch.ones_like(upper))
+    left_lo = 1.0 / left_upper
 
-    if torch.any(touches_left):
-        lo = 1.0 / upper
-        out_lower = torch.where(touches_left, lo, out_lower)
-        out_upper = torch.where(touches_left, pos_inf, out_upper)
-
-    if torch.any(touches_right):
-        hi = 1.0 / lower
-        out_lower = torch.where(touches_right, neg_inf, out_lower)
-        out_upper = torch.where(touches_right, hi, out_upper)
+    right_lower = torch.where(touches_right, lower, -torch.ones_like(lower))
+    right_hi = 1.0 / right_lower
 
     bad = spans_zero | exactly_zero
-    if torch.any(bad):
-        out_lower = torch.where(bad, neg_inf, out_lower)
-        out_upper = torch.where(bad, pos_inf, out_upper)
+    out_lower = torch.where(
+        bad,
+        neg_inf,
+        torch.where(touches_right, neg_inf, torch.where(touches_left, left_lo, safe_lo)),
+    )
+    out_upper = torch.where(
+        bad,
+        pos_inf,
+        torch.where(touches_left, pos_inf, torch.where(touches_right, right_hi, safe_hi)),
+    )
 
     return out_lower, out_upper
 
@@ -757,11 +754,10 @@ def _sin_bounds(lo: torch.Tensor, hi: torch.Tensor):
     out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
 
     mask = ~(full_cycle | nonfinite)
-    if torch.any(mask):
-        has_max = _contains_shifted_period_points(lo, hi, shift=math.pi / 2.0, period=period)
-        has_min = _contains_shifted_period_points(lo, hi, shift=3.0 * math.pi / 2.0, period=period)
-        out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
-        out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
+    has_max = _contains_shifted_period_points(lo, hi, shift=math.pi / 2.0, period=period)
+    has_min = _contains_shifted_period_points(lo, hi, shift=3.0 * math.pi / 2.0, period=period)
+    out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
+    out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
 
     return torch.clamp(out_lo, -1.0, 1.0), torch.clamp(out_hi, -1.0, 1.0)
 
@@ -780,11 +776,10 @@ def _cos_bounds(lo: torch.Tensor, hi: torch.Tensor):
     out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
 
     mask = ~(full_cycle | nonfinite)
-    if torch.any(mask):
-        has_max = _contains_shifted_period_points(lo, hi, shift=0.0, period=period)
-        has_min = _contains_shifted_period_points(lo, hi, shift=math.pi, period=period)
-        out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
-        out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
+    has_max = _contains_shifted_period_points(lo, hi, shift=0.0, period=period)
+    has_min = _contains_shifted_period_points(lo, hi, shift=math.pi, period=period)
+    out_hi = torch.where(mask & has_max, torch.full_like(out_hi, 1.0), out_hi)
+    out_lo = torch.where(mask & has_min, torch.full_like(out_lo, -1.0), out_lo)
 
     return torch.clamp(out_lo, -1.0, 1.0), torch.clamp(out_hi, -1.0, 1.0)
 

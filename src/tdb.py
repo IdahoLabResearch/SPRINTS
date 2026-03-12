@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import numpy as np
 import sympy as sp
 
 from dataclasses import dataclass
@@ -65,6 +64,7 @@ R_GAS = 8.31446261815324  # J/mol/K
 # ============================================================
 
 def _sanitize_name(name: str) -> str:
+    """Normalize symbol names so SymPy and lambdified callables use stable keys."""
     return name.replace(" ", "")
 
 
@@ -192,6 +192,7 @@ def _freeze_TPR_and_collapse(expr: sp.Expr, T_value: float, P_value: float, R_va
 
 @dataclass(frozen=True)
 class PhaseExpressions:
+    """Cached symbolic expressions extracted from a single pycalphad phase model."""
     phase_name: str
     y_vars: List[v.SiteFraction]                # SymEngine symbols
     GM_expr_se: Any                             # SymEngine expr
@@ -250,6 +251,7 @@ class CalphadGibbsProblem:
     # ------------------------------------------------------------
 
     def _augment_components_for_phases(self) -> None:
+        """Ensure the component list includes species needed by the requested phases."""
         db_phases = self.db.phases
         comp_set = {c.upper() for c in self.components}
 
@@ -277,6 +279,7 @@ class CalphadGibbsProblem:
             self.components.append("VA")
 
     def _build_phase_expressions(self) -> None:
+        """Extract per-phase symbolic Gibbs, composition, and internal-constraint expressions."""
         for ph in self.phases:
             model = Model(self.db, self.components, ph)
             y_vars = list(model.site_fractions)
@@ -300,6 +303,7 @@ class CalphadGibbsProblem:
     # ------------------------------------------------------------
 
     def variable_order(self) -> List[str]:
+        """Return the full decision-vector ordering before symbolic elimination."""
         order: List[str] = [f"n({ph})" for ph in self.phases]
         for ph in self.phases:
             pe = self.phase_exprs[ph]
@@ -332,6 +336,7 @@ class CalphadGibbsProblem:
         return n_syms, y_syms_by_phase, symbols, order_names
 
     def _lambdify_modules(self, modules=None):
+        """Assemble the custom torch-aware module list passed to ``sympy.lambdify``."""
         if modules is None:
             return [TORCH_MODULES_FOR_LAMBDIFY, "torch"]
         if isinstance(modules, (list, tuple)):
@@ -339,6 +344,7 @@ class CalphadGibbsProblem:
         return [modules, "torch"]
 
     def _normalize_for_lambdify(self, expr: sp.Expr) -> sp.Expr:
+        """Normalize expressions so lambdify preserves explicit power nodes."""
         # Ensure Pow nodes are explicit
         return expr.replace(
             lambda e: isinstance(e, sp.Pow),
@@ -361,6 +367,7 @@ class CalphadGibbsProblem:
         nvars = len(ordered_symbols)
 
         def wrapped(x):
+            """Evaluate the compiled scalar expression on the project's vector layout."""
             args = [x[i] for i in range(nvars)]
             return f(*args)
 
@@ -374,11 +381,7 @@ class CalphadGibbsProblem:
         N_total: float = 1.0,
         include_total_amount: bool = True,
     ) -> Tuple[List[sp.Expr], List[sp.Symbol], List[str], int]:
-        """
-        Build equality residuals c(x)=0 for:
-          - mass balance (with optional total amount)
-          - internal phase constraints
-        """
+        """Build fixed-state equality residuals for balances and internal phase constraints."""
         X_target_u = {k.upper(): float(vv) for k, vv in X_target.items()}
         for c in X_target_u.keys():
             if c not in self.nonvacant_components:
@@ -433,11 +436,7 @@ class CalphadGibbsProblem:
         symbols: List[sp.Symbol],
         n_mass_balance_eq: int,
     ) -> Tuple[List[sp.Symbol], Dict[sp.Symbol, int]]:
-        """
-        Choose one elimination target per equation, maximizing total eliminations and preferring:
-          - phase amounts for mass-balance equations
-          - site fractions for internal equations
-        """
+        """Choose a deterministic set of symbols to eliminate from the equality system."""
         n_symbol_set = {sp.Symbol(f"n_{ph}") for ph in self.phases}
         if not eq_exprs or not symbols:
             return [], {}
@@ -474,6 +473,7 @@ class CalphadGibbsProblem:
         match_sym_to_eq: Dict[sp.Symbol, int] = {}
 
         def _try_match(eq_idx: int, seen: set[sp.Symbol]) -> bool:
+            """Augment the equation-to-symbol matching used for elimination targets."""
             for s in candidate_lists[eq_idx]:
                 if s in seen:
                     continue
@@ -493,33 +493,21 @@ class CalphadGibbsProblem:
         target_to_eq_idx = {s: eq_idx for s, eq_idx in match_sym_to_eq.items()}
         return targets, target_to_eq_idx
 
-    def _has_symbolic_subtraction_denominator(
+    def _has_symbolic_denominator(
         self,
         expr: sp.Expr,
         symbol_set: set[sp.Symbol],
     ) -> bool:
         """
-        Return True if expr has a symbolic denominator containing subtraction-like
-        structure (e.g. a - b), which can cross zero in-domain.
+        Return True if expr has a non-constant denominator that still depends on
+        optimization symbols. Such substitutions can introduce artificial poles.
         """
         den = sp.simplify(sp.denom(sp.together(sp.simplify(expr))))
         if den == 1:
             return False
         if den.is_number:
             return den == 0
-        if den.free_symbols.isdisjoint(symbol_set):
-            return False
-
-        factors = den.args if isinstance(den, sp.Mul) else (den,)
-        for fac in factors:
-            base = fac.base if isinstance(fac, sp.Pow) else fac
-            if isinstance(base, sp.Add):
-                terms = base.as_ordered_terms()
-                has_pos = any(not t.could_extract_minus_sign() for t in terms)
-                has_neg = any(t.could_extract_minus_sign() for t in terms)
-                if has_pos and has_neg:
-                    return True
-        return False
+        return not den.free_symbols.isdisjoint(symbol_set)
 
     def _collect_safe_linear_single_eq_subs(
         self,
@@ -571,7 +559,7 @@ class CalphadGibbsProblem:
                     if s != target:
                         rhs -= c * s
                 rhs = sp.simplify(rhs / coeffs[target])
-                if self._has_symbolic_subtraction_denominator(rhs, symbol_set):
+                if self._has_symbolic_denominator(rhs, symbol_set):
                     continue
                 sub_map[target] = rhs
                 source_eq_idx[target] = eq_idx
@@ -587,10 +575,7 @@ class CalphadGibbsProblem:
         N_total: float = 1.0,
         include_total_amount: bool = True,
     ) -> Tuple[Dict[sp.Symbol, sp.Expr], List[sp.Symbol], List[sp.Symbol], List[str]]:
-        """
-        Solve equality constraints symbolically for a subset of variables and return
-        substitution map {eliminated_symbol: expression(remaining_symbols)}.
-        """
+        """Solve and collect safe symbolic substitutions for fixed-state equalities."""
         eq_exprs, symbols, eq_names, n_mb = self._build_equality_constraints_sympy_fixedTP(
             T_value,
             P_value,
@@ -621,7 +606,7 @@ class CalphadGibbsProblem:
                 deferred_symbols.append(s)
                 continue
             rhs = sp.simplify(sol0[s])
-            if self._has_symbolic_subtraction_denominator(rhs, symbol_set):
+            if self._has_symbolic_denominator(rhs, symbol_set):
                 deferred_symbols.append(s)
                 continue
             sub_map[s] = rhs
@@ -708,11 +693,7 @@ class CalphadGibbsProblem:
         include_total_amount: bool = True,
         eliminate_constraints: bool = True,
     ) -> Tuple[sp.Expr, List[sp.Symbol], List[str]]:
-        """
-        Total Gibbs energy with fixed T,P and collapsed T-range logic.
-        If X_target is provided and eliminate_constraints=True, symbolic equality
-        constraints are solved and substituted into G to remove design variables.
-        """
+        """Build the reduced symbolic Gibbs objective at fixed ``T`` and ``P``."""
         n_syms, y_syms_by_phase, symbols, order_names = self._decision_symbols()
 
         G_total = sp.Integer(0)
@@ -766,11 +747,10 @@ class CalphadGibbsProblem:
         eliminate_constraints: bool = True,
         modules=None,
     ) -> Tuple[Callable[[Any], Any], sp.Expr, List[str]]:
-        """
-        Returns:
-          G(x) callable,
-          symbolic expression (possibly with eliminated variables),
-          variable order names for the reduced decision vector
+        """Compile the fixed-state Gibbs objective into a torch-callable function.
+
+        Returns the callable objective, the reduced symbolic expression, and the
+        reduced decision-vector ordering used by that callable.
         """
         G_sym, symbols, order_names = self.gibbs_energy_sympy_fixedTP(
             T_value,
