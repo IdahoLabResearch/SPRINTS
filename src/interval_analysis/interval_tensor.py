@@ -907,7 +907,7 @@ class IntervalTensor:
     @implements(torch.log)
     def _torch_log(x: Any, *args, **kwargs):
 
-        return _require_interval(x).log_safe(eps = 1e-15,finite = True)
+        return _require_interval(x).log_safe(eps = 1e-15,finite = False)
 
 
     @implements(torch.sqrt)

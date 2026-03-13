@@ -127,9 +127,9 @@ def optimize(
             mc_cut_points=mc_cut_points,
         )
 
-        converged = check_convergence(gub, m, A, B)
+        converged = len(A) == 0 or check_convergence(gub, m, A, B)
         iteration += 1
 
-        print(iteration, len(A), n, gub, m, local_min)
+        print(iteration, len(A), n, gub, m)
 
     return current_place, interval_cost(current_place)

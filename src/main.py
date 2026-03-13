@@ -1,5 +1,9 @@
 """Entry point for the interval Gibbs-energy optimizer."""
 
+import argparse
+import os
+from pathlib import Path
+
 import torch
 
 from interval_analysis import IntervalTensor
@@ -15,7 +19,7 @@ torch.set_printoptions(precision=16)
 torch.backends.cudnn.deterministic = True
 
 
-TDB_PATH = "/Users/kittan/optim/IntervalAnalysis/src/CrFe_Jacob.tdb"
+DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2", "LIQUID"]
@@ -34,7 +38,15 @@ SPLIT_POINTS = 2
 MC_CUT_POINTS = 10
 
 
-def build_problem_setup():
+def resolve_tdb_path(tdb_path: str) -> Path:
+    """Resolve relative TDB paths from this file so runtime overrides stay flexible."""
+    path = Path(tdb_path).expanduser()
+    if path.is_absolute():
+        return path
+    return Path(__file__).resolve().parent / path
+
+
+def build_problem_setup(tdb_path: str):
     """Build the CALPHAD problem, reduced objective, and optimizer metadata.
 
     This entrypoint freezes the thermodynamic state, eliminates solvable
@@ -43,7 +55,7 @@ def build_problem_setup():
     optimizer.
     """
     problem = CalphadGibbsProblem(
-        TDB_PATH, COMPONENTS, PHASES, dependent_component=None
+        str(resolve_tdb_path(tdb_path)), COMPONENTS, PHASES, dependent_component=None
     )
     interval_cost, _, _ = problem.gibbs_energy_python_fixedTP(
         T, P, X_TARGET, N_TOTAL, eliminate_constraints=True
@@ -55,7 +67,7 @@ def build_problem_setup():
     constraints, constraint_exprs, constraint_map = build_constraint_bundle(
         problem, sp_symbols, CONSTRAINT_EPS
     )
-    print(constraint_exprs)
+
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
@@ -74,9 +86,24 @@ def build_problem_setup():
     }
 
 
+def parse_args():
+    """Parse runtime configuration for the optimization entrypoint."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--tdb-path",
+        default=os.environ.get("TDB_PATH", DEFAULT_TDB_PATH),
+        help=(
+            "Path to the TDB file. Accepts absolute or relative paths. "
+            f"Defaults to {DEFAULT_TDB_PATH!r} or the TDB_PATH environment variable."
+        ),
+    )
+    return parser.parse_args()
+
+
 def main():
     """Execute the configured optimization run and print the final solution."""
-    setup = build_problem_setup()
+    args = parse_args()
+    setup = build_problem_setup(args.tdb_path)
     point, value = optimize(
         X=setup["domain"],
         sp_symbols=setup["sp_symbols"],
