@@ -1,220 +1,165 @@
 # DESIGN.md
 
-# Deterministic Global Optimization Solver (PyTorch, OOP)
+## Purpose
 
-## 0) Purpose
-A deterministic global optimizer for factorable functions on a bounded box. It uses interval analysis and (optionally) McCormick relaxations within a branch–contract–bound framework. PyTorch is used for all numerics and tensor orchestration; the design is modular and GPU-friendly.
+This repository currently implements a deterministic prototype for reduced CALPHAD Gibbs-energy optimization in PyTorch. The present codebase combines:
 
----
+- symbolic model construction and equality elimination in [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
+- interval arithmetic in [`src/interval_analysis/interval_tensor.py`](/Users/kittan/optim/IntervalAnalysis/src/interval_analysis/interval_tensor.py)
+- McCormick relaxations in [`src/mccormick/mccormick.py`](/Users/kittan/optim/IntervalAnalysis/src/mccormick/mccormick.py)
+- a branch-and-bound loop in [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
+- shared pruning, sampling, splitting, and local-search helpers in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
+- a single-run experiment entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py)
 
-## 1) Problem Statement
+This document describes the current implementation and the next planned direction, not a larger future framework that has not yet been built.
 
-We solve
-\[
-\min_{x\in X} f(x)\quad\text{s.t.}\quad g_i(x)\le 0,\; h_j(x)=0,
-\]
-where \(X=\prod_{k=1}^n [\ell_k,u_k]\) is a bounded box. Functions are **factorable** (composition of a finite set of elemental operations). We aim to produce:
-- A candidate solution \(x^\star\) and value \(f^\star\).
-- A **rigorous certificate** that \(f^\star - f_{\text{global}} \le \varepsilon_f\) (and optionally diameter ≤ \(\varepsilon_x\)).
+## Current Execution Model
 
-Out-of-scope (for v0): discrete variables, stochastic/noisy objectives, unbounded domains, black-box functions lacking a factorable representation.
+The repository is presently organized around one configured optimization run:
 
----
+1. [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) defines the thermodynamic state, components, phases, target composition, and optimizer settings.
+2. The entrypoint resolves the TDB path and builds a [`CalphadGibbsProblem`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py).
+3. [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py) generates reduced symbolic and torch-callable Gibbs expressions at fixed `T` and `P`.
+4. [`build_constraint_bundle(...)`](/Users/kittan/optim/IntervalAnalysis/src/utils.py) compiles deferred constraints into batched inequality callables.
+5. [`optimize(...)`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py) runs the active-set branch-and-bound loop over lower corners `A`, upper corners `B`, and lower bounds `C`.
 
-## 2) Design Principles
+## Current Solver Flow
 
-- **Determinism & Soundness:** outward rounding for interval ops; reproducible reductions; documented tolerances.
-- **PyTorch-first:** all numerics are `torch.float64` tensors on a chosen `device` (CPU/GPU). Avoid fast-math that could break guarantees.
-- **OOP & Swap-ability:** clear interfaces for `Evaluator`, `Contractor`, `Bounder`, `Brancher`, `NodeStore`, `Scheduler`. Components can be replaced without touching the main loop.
-- **Vectorized Batching:** process thousands of boxes per pass on GPU; compact survivors; minimize Python overhead.
-- **Certificates:** every prune is justified (empty, lower-bound dominated, existence tests, etc.).
+The optimization loop currently works like this:
 
----
+1. Start from the unit box over the reduced decision variables.
+2. Split the domain along the widest selected dimensions.
+3. Prune boxes using:
+   - interval derivative screening
+   - deferred-constraint infeasibility
+   - incumbent comparison against McCormick lower bounds
+4. Sample feasible candidates or use local optimization to improve the incumbent.
+5. Split promising boxes, refine the children, and append survivors back into the active set.
+6. Stop when either:
+   - no active domains remain, or
+   - the configured convergence rule is satisfied
 
-## 3) Architecture Overview
+## Current GPU-Oriented Choices
 
-```
-GlobalSolver
- ├─ Problem                # objective/constraints, domain, expression DAG
- ├─ NodeStore              # frontier queues, best-first/hybrid policies
- ├─ Evaluator              # point + interval evaluation (forward mode)
- ├─ ContractorStack        # HC4, Newton–Krawczyk (v1)
- ├─ Bounder                # IntervalBounder (v0), McCormickBounder (v1)
- ├─ Brancher               # LargestWidth, Smear, etc.
- ├─ Scheduler              # batching to GPU, compaction, stats
- ├─ IncumbentManager       # best UB and candidate x
- └─ CertificateLogger      # JSONL ledger of pruning justifications
-```
+The codebase is not fully GPU-native end to end, but it already leans in that direction:
 
-### Module Responsibilities
+- interval and McCormick kernels are implemented with torch tensors and dispatch
+- the branch-and-bound loop batches boxes in tensor form
+- shared point samples for point-based incumbent search are generated once per optimization run and reused across domains
+- symbolic gradient lambdas are generated once per optimization run and reused during derivative pruning
+- numerical work is intended to remain in `torch.float64`
 
-- **Problem**: Holds `Expression` DAGs for \(f, g, h\), and the initial box.
-- **Expression**: Factorable DAG with common-subexpression elimination; supports `eval_point`, `eval_interval`.
-- **Evaluator**: Implements interval and point evaluation using `IntervalOps`.
-- **IntervalOps**: Outward-rounded arithmetic and elementary functions (`exp`, `log`, `sin`, …) built from PyTorch + `torch.nextafter`.
-- **ContractorStack** (v1): Applies HC4 / Newton–Krawczyk passes to shrink boxes.
-- **Bounder**: Computes rigorous LBs and heuristic UBs (midpoint or short local descent).
-- **Brancher**: Splits a node’s box into children (largest width by default).
-- **Scheduler**: Vectorizes a whole batch of nodes; runs on `device`; compacts survivors.
-- **NodeStore**: Priority/heap for best-first; supports `pop_batch` and `push`.
-- **CertificateLogger**: Records prune reasons and final proof summary.
+Important limitations still remain:
 
----
+- local optimization in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py) is still Python-heavy and not a strong GPU path
+- some pruning orchestration still rebuilds Python tuples and iterates in Python
+- progress printing in the hot loop can force host synchronization if left enabled
 
-## 4) Key Data Classes (PyTorch)
+## Current Configuration Surface
 
-```python
-from dataclasses import dataclass, field
-from typing import Dict, Optional, List, Tuple
-import torch
+The current run configuration lives mostly as constants in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py):
 
-@dataclass
-class Box:
-    lo: torch.Tensor  # [n], float64
-    hi: torch.Tensor  # [n], float64
+- TDB path
+- components and phases
+- target composition
+- `T`, `P`, and `N_TOTAL`
+- `CONSTRAINT_EPS`
+- `OPTIMIZER_RULE`
+- `CONVERGENCE_CRITERION`
+- `EPSILON`
+- `MAX_CONSTRAINT_VIOLATION`
+- `SPLIT_DIMENSIONS`
+- `SPLIT_POINTS`
+- `MC_CUT_POINTS`
+- `TOP_K_BOXES`
+- `NPOINTS`
 
-@dataclass
-class Interval:
-    lo: torch.Tensor  # broadcastable
-    hi: torch.Tensor
+At runtime, `--tdb-path` and the `TDB_PATH` environment variable can override the database path. The rest of the experiment configuration still lives in code.
 
-@dataclass
-class Node:
-    box: Box
-    lower_bound: torch.Tensor   # scalar
-    upper_bound: torch.Tensor   # scalar
-    depth: int
-    meta: Dict[str, torch.Tensor] = field(default_factory=dict)
-```
+## Near-Term Design Goal
 
----
+The next planned feature is readable input-file compatibility for the full optimization model configuration.
 
-## 5) Interval Arithmetic Policy (Soundness)
+The desired outcome is:
 
-- **Data type:** `float64` everywhere for intervals.
-- **Outward rounding:** After each operation, *inflate* bounds with `torch.nextafter(lo, -inf)` and `torch.nextafter(hi, +inf)`. Encapsulate this in `IntervalOps.inflate`.
-- **Elementary functions:** Implement safe interval extensions with monotonicity checks and critical point handling (e.g., `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `pow` for limited exponents).
-- **No fused fast-math:** Keep compound ops explicit.
+- `main.py` should be able to read all relevant optimization parameters from a human-readable config file
+- users should not need to edit Python source for ordinary experiment changes
+- the config format should map directly onto the current single-run experiment model
+- validation should fail early with readable errors when the input file is malformed or incomplete
 
----
+## Proposed Input-File Plan
 
-## 6) Algorithms
+### Scope for the first version
 
-### 6.1 Branch–Contract–Bound Loop (MVP)
-1. **Pop batch** of nodes from `NodeStore` (best-first by LB).
-2. **Contract** (optional in v0): Run `ContractorStack` for a small number of passes; drop empty boxes.
-3. **Bound:**
-   - Compute interval range of \(f\) → **LB** = interval lower endpoint.
-   - Compute quick **UB**: evaluate at midpoint; optionally a few gradient steps (point arithmetic).
-4. **Prune**:
-   - Remove nodes with `LB ≥ bestUB`.
-   - Update `bestUB` with any improved UB.
-5. **Branch** survivors (largest-width split).
-6. **Stop** when `bestUB - min(LB_frontier) ≤ eps_f` **and** max box width ≤ `eps_x`.
+The first version should support one optimization run per file and mirror the current `main.py` settings closely.
 
-### 6.2 Contractors (v1)
-- **HC4**: Forward/backward constraint propagation on the expression DAG.
-- **Interval Newton / Krawczyk**: Existence/uniqueness or infeasibility tests to certify emptiness or reduce boxes.
+Suggested fields:
 
-### 6.3 Better Lower Bounds (v1)
-- **McCormickBounder**: Convex underestimators bottom-up on the expression DAG; combine with OBBT.
+- database path
+- components
+- phases
+- composition target
+- thermodynamic state
+- numerical tolerances
+- branching and splitting settings
+- McCormick cut settings
+- incumbent-sampling settings
 
----
+### Suggested implementation path
 
-## 7) GPU Batching & Scheduler
+1. Introduce a small config schema in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) or a nearby helper module.
+2. Add a `--config` argument for a readable external file.
+3. Merge values in this order:
+   - hard-coded defaults
+   - config file values
+   - explicit command-line overrides
+4. Validate types, required keys, and path-like fields before building the thermodynamic problem.
+5. Keep the solver internals unchanged at first; the config layer should adapt to the current API instead of reshaping the whole program.
 
-- Stack a batch of `B` nodes into `Lo∈ℝ^{B×n}`, `Hi∈ℝ^{B×n}` (device tensors).
-- Vectorized interval evaluation over the DAG (re-using subresults per node where possible).
-- Boolean mask for pruning; stream-compaction via tensor indexing.
-- Determinism: pairwise reductions; stable sort `(LB, depth, index)` before compaction when needed.
+### Non-goals for the first version
 
----
+- multi-run sweeps
+- a full experiment database
+- refactoring the entire program into a large CLI framework
+- changing solver mathematics as part of configuration work
 
-## 8) Public API
+## Repository Layout Today
 
-```python
-result = minimize(
-    f_expr: Expression,
-    domain: Box,
-    g: Optional[List[Expression]] = None,
-    h: Optional[List[Expression]] = None,
-    device: str = "cuda",
-    method: str = "interval",     # "interval" | "mccormick"
-    eps_f: float = 1e-6,
-    eps_x: float = 1e-6,
-    max_nodes: int = 1_000_000,
-    time_limit_s: Optional[float] = None,
-    log_certificate: bool = True,
-)
-# => dict: {'x', 'f', 'gap', 'stats', 'certificate_path'}
+```text
+IntervalAnalysis/
+  README.md
+  docs/
+    AGENTS.md
+    DESIGN.md
+  src/
+    main.py
+    tdb.py
+    utils.py
+    optimizer/
+      optimization_loop.py
+    interval_analysis/
+      interval_tensor.py
+    mccormick/
+      mccormick.py
+  tests/
 ```
 
----
+## Validation Expectations
 
-## 9) Repository Layout
+After documentation or configuration updates:
 
-```
-/optimizer
-  /core
-    box.py
-    interval.py
-    expression.py
-    evaluator.py
-    contractor.py
-    bounder.py
-    brancher.py
-    nodestore.py
-    scheduler.py
-    incumbent.py
-    solver.py
-    certificates.py
-  /ops
-    interval_ops.py          # outward-rounded primitives
-    mccormick_ops.py         # v1
-  /tests
-    test_interval_ops.py
-    test_expression.py
-    test_solver_branin.py
-    test_determinism.py
-  /bench
-    problems.py              # named problems (Branin, Hartmann6, ...)
-    run_bench.py
-  DESIGN.md
-  AGENTS.md
+```bash
+python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
----
+When numerical behavior changes:
 
-## 10) Milestones & Deliverables
+```bash
+pytest
+```
 
-- **M0 (Scaffold):** data classes, `NodeStore`, `Brancher`, skeleton, unit tests.
-- **M1 (Interval MVP):** `IntervalOps`, `Expression.eval_interval`, `Evaluator`, `Bounder`, `Scheduler`, `GlobalSolver`. Pass Branin/SixHump with certified gaps.
-- **M2 (Perf/Determinism):** vectorized batches, compaction, deterministic reductions, profiling.
-- **M3 (Contractors):** HC4 + stack; prune-to-empty and tighten tests; simple constraints.
-- **M4 (McCormick):** underestimators on DAG, OBBT.
-- **M5 (Certificates & Harness):** JSONL ledger, summary, benchmark scripts.
+When config-file support lands, validation should also include:
 
----
-
-## 11) Testing & Benchmarks
-
-- **Correctness:** Branin, Six-Hump Camel, Goldstein–Price, Hartmann-6.
-- **Scaling:** GKLS (dims 2,5,10; easy→hard).
-- **Regression:** node expansions, contraction rate, LB tightness, wall time, determinism hash of certificate.
-
----
-
-## 12) Risks & Mitigations
-
-- **Rounding soundness in PyTorch:** property tests vs. a CPU interval reference; optional extra-ULP inflation.
-- **Expression DAG complexity:** start small; add operators as needed; cache subresults.
-- **GPU underutilization:** enforce minimum batch size; pre-split when frontier is small.
-
----
-
-## 13) Coding Standards
-
-- `torch.float64` for intervals; explicit `dtype`/`device` on construction.
-- No implicit broadcasting that masks dimension errors; assert shapes.
-- No global mutable state; central RNG seeding.
-- Docstrings and type hints; high unit-test coverage on `ops` and `evaluator`.
+- a run using current defaults
+- a run using a config file only
+- a run where command-line overrides intentionally replace config values

@@ -25,7 +25,7 @@ COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2", "LIQUID"]
 X_TARGET = {"CR": 0.2}
 
-T = 1300.0
+T = 500.0
 P = 1.0
 N_TOTAL = 1.0
 
@@ -34,8 +34,11 @@ OPTIMIZER_RULE = "points"
 CONVERGENCE_CRITERION = "GUB"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-9
+SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 2
 MC_CUT_POINTS = 10
+TOP_K_BOXES = 1000
+NPOINTS = 10000
 
 
 def resolve_tdb_path(tdb_path: str) -> Path:
@@ -115,8 +118,11 @@ def main():
         convergence_criterion=CONVERGENCE_CRITERION,
         epsilon=EPSILON,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
+        split_dimensions=SPLIT_DIMENSIONS,
         split_points=SPLIT_POINTS,
         mc_cut_points=MC_CUT_POINTS,
+        top_k_boxes=TOP_K_BOXES,
+        npoints=NPOINTS,
     )
 
     print("symbols:", setup["symbol_order"])

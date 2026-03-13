@@ -640,7 +640,15 @@ class LBFGSB(Optimizer):
 
 
 
-def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, maxes,var_to_constraints):
+def rule_out_domains_derivatives(
+    grad_fns,
+    lower,
+    upper,
+    constraints,
+    mins,
+    maxes,
+    var_to_constraints,
+):
     """Prune boxes whose interval gradients violate first-order stationarity.
 
     A box can be removed when some variable is strictly interior to the global
@@ -665,8 +673,6 @@ def rule_out_domains_derivatives(expr, vars, lower, upper, constraints, mins, ma
             if len(rel) > 0:
                 rel_idx = torch.as_tensor(rel, dtype=torch.long, device=device)
                 slack_by_var[:, i] = torch.all(const_slack.index_select(0, rel_idx), dim=0)
-
-    _, grad_fns = sympy_grad_lambdas(expr, vars)
 
     grad_nonzero_cols = []
     for fn in grad_fns:
@@ -909,6 +915,7 @@ def feasibility_via_points(
     var_bounds: IntervalTensor,
     constraints: Callable | None,
     interval_cost: Callable,
+    unit_points: torch.Tensor,
     npoints: int = 3000000,
     max_constraint_violation: float = 0.0,
 ):
@@ -916,7 +923,12 @@ def feasibility_via_points(
     domain = var_bounds.packed()
 
     num_domains, dim, _ = domain.shape
-    points = torch.rand((num_domains, npoints, dim), dtype=domain.dtype, device=domain.device)
+    if unit_points.shape != (npoints, dim):
+        raise ValueError(
+            f"unit_points must have shape ({npoints}, {dim}), got {tuple(unit_points.shape)}"
+        )
+
+    points = unit_points.unsqueeze(0).expand(num_domains, npoints, dim)
     lower = domain[:, :, 0]
     upper = domain[:, :, 1]
     points = lower[:, None, :] + points * (upper - lower)[:, None, :]
@@ -1010,8 +1022,7 @@ def append_pruned_boxes(
 def refine_candidate_boxes(
     lower: torch.Tensor,
     upper: torch.Tensor,
-    sp_function,
-    sp_symbols,
+    grad_fns,
     constraints: Callable | None,
     mins: torch.Tensor,
     maxes: torch.Tensor,
@@ -1021,7 +1032,7 @@ def refine_candidate_boxes(
     if constraints is not None:
         lower, upper = rule_out_domains_constraints(lower, upper, constraints)
     return rule_out_domains_derivatives(
-        sp_function, sp_symbols, lower, upper, constraints, mins, maxes, constraint_map
+        grad_fns, lower, upper, constraints, mins, maxes, constraint_map
     )
 
 
@@ -1033,6 +1044,7 @@ def select_local_min_candidate(
     interval_cost: Callable,
     constraints: Callable | None,
     max_constraint_violation: float,
+    unit_points: torch.Tensor | None = None,
     npoints: int = 100,
 ):
     """Return the best incumbent candidate found inside the selected boxes."""
@@ -1041,6 +1053,7 @@ def select_local_min_candidate(
             var_bounds,
             constraints,
             interval_cost,
+            unit_points=unit_points,
             npoints=npoints,
             max_constraint_violation=max_constraint_violation,
         )

@@ -1,6 +1,5 @@
 """Core branch-and-bound optimization loop."""
 
-import numpy as np
 import torch
 
 from interval_analysis import IntervalTensor
@@ -14,12 +13,12 @@ from utils import (
     rule_out_domains_derivatives,
     select_local_min_candidate,
     split_boxes_multidim,
+    sympy_grad_lambdas,
 )
 
 
 torch.use_deterministic_algorithms(True)
 torch.manual_seed(0)
-np.random.seed(0)
 
 
 def optimize(
@@ -33,8 +32,11 @@ def optimize(
     convergence_criterion="GUB",
     epsilon=1e-4,
     max_constraint_violation=0,
+    split_dimensions: int = 5,
     split_points: int = 1,
     mc_cut_points: int = 3,
+    top_k_boxes: int = 2000,
+    npoints: int = 100,
 ):
     """Run the branch-and-bound search on the reduced Gibbs minimization problem.
 
@@ -49,18 +51,23 @@ def optimize(
 
     gub = torch.tensor(float("inf"), dtype=X.lower.dtype, device=X.lower.device)
     mins, maxes = X.lower, X.upper
+    _, grad_fns = sympy_grad_lambdas(sp_function, sp_symbols)
+    unit_points = torch.rand(
+        (npoints, X.lower.numel()), dtype=X.lower.dtype, device=X.lower.device
+    )
 
-    A, B = split_boxes_multidim(X.lower, X.upper, 5, split_points=split_points)
+    A, B = split_boxes_multidim(
+        X.lower, X.upper, split_dimensions, split_points=split_points
+    )
 
     A, B = rule_out_domains_derivatives(
-        sp_function, sp_symbols, A, B, constraints, mins, maxes, constraint_map
+        grad_fns, A, B, constraints, mins, maxes, constraint_map
     )
     A, B = rule_out_domains_constraints(A, B, constraints=constraints)
     C = compute_mc_lower_bounds(A, B, interval_cost, num_cut_points=mc_cut_points)
 
     converged = False
     iteration = 0
-    top_k_boxes = 1000
     current_place = ((A[0] + B[0]) / 2) if len(A) > 0 else (X.lower + X.upper) / 2
 
     while not converged:
@@ -74,7 +81,7 @@ def optimize(
         var_bounds = IntervalTensor(selected_lower, selected_upper)
 
         new_A, new_B = split_boxes_multidim(
-            var_bounds.lower, var_bounds.upper, 5, split_points
+            var_bounds.lower, var_bounds.upper, split_dimensions, split_points
         )
 
         local_min = select_local_min_candidate(
@@ -85,7 +92,8 @@ def optimize(
             interval_cost=interval_cost,
             constraints=constraints,
             max_constraint_violation=max_constraint_violation,
-            npoints=100,
+            unit_points=unit_points,
+            npoints=npoints,
         )
 
         if not isinstance(local_min, int):
@@ -109,8 +117,7 @@ def optimize(
         dlf, dhf = refine_candidate_boxes(
             new_A,
             new_B,
-            sp_function,
-            sp_symbols,
+            grad_fns,
             constraints,
             mins,
             maxes,

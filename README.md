@@ -1,25 +1,81 @@
-# GPU Based Interval Arithmetic
-A deterministic global optimizer for factorable functions on a bounded box. It uses interval analysis and (optionally) McCormick relaxations within a branch–contract–bound framework. PyTorch is used for all numerics and tensor orchestration; the design is modular and GPU-friendly.
+# IntervalAnalysis
 
----
+This repository is a PyTorch-based prototype for reduced CALPHAD Gibbs-energy optimization. It combines symbolic model reduction from pycalphad with interval arithmetic, McCormick relaxations, and a branch-and-bound search loop.
 
-## Problem Statement
+## Current Status
 
-We solve
+The current codebase is organized around a single experiment-style entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py). Today it supports:
 
-$$\min_{x\in X} f(x)\quad\text{s.t.}\quad g_i(x)\le 0,\; h_j(x)=0,$$
+- fixed-`T,P` CALPHAD Gibbs model construction through [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
+- interval arithmetic through [`src/interval_analysis/interval_tensor.py`](/Users/kittan/optim/IntervalAnalysis/src/interval_analysis/interval_tensor.py)
+- McCormick lower bounds through [`src/mccormick/mccormick.py`](/Users/kittan/optim/IntervalAnalysis/src/mccormick/mccormick.py)
+- active-set branch-and-bound search through [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
+- shared pruning, splitting, sampling, and constraint helpers through [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
 
-where $X=\prod_{k=1}^n [\ell_k,u_k]$ is a bounded box. Functions are **factorable** (composition of a finite set of elemental operations). We aim to produce:
-- A candidate solution $x^\star$ and value $f^\star$.
-- A **rigorous certificate** that $f^\star - f_{\text{global}} \le \varepsilon_f$ (and optionally diameter $\leq \varepsilon_x$).
+The repository is not yet a general-purpose packaged solver CLI. Most run parameters still live as Python constants in `src/main.py`.
 
-## Development setup
+## Running the Current Entrypoint
+
+Install dependencies:
 
 ```bash
 pip install -r requirements.txt
 ```
 
+Run the current experiment:
+
+```bash
+python src/main.py
+```
+
+Override the TDB path at runtime:
+
+```bash
+python src/main.py --tdb-path /path/to/file.tdb
+```
+
+or:
+
+```bash
+TDB_PATH=/path/to/file.tdb python src/main.py
+```
+
+Relative TDB paths are resolved from the `src/` directory.
+
+## Current Configuration Knobs
+
+The current entrypoint exposes these settings in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py):
+
+- thermodynamic inputs: `T`, `P`, `N_TOTAL`
+- system definition: `COMPONENTS`, `PHASES`, `X_TARGET`
+- feasibility tolerance: `CONSTRAINT_EPS`, `MAX_CONSTRAINT_VIOLATION`
+- optimizer behavior: `OPTIMIZER_RULE`, `CONVERGENCE_CRITERION`, `EPSILON`
+- branching settings: `SPLIT_DIMENSIONS`, `SPLIT_POINTS`, `TOP_K_BOXES`
+- lower-bound settings: `MC_CUT_POINTS`
+- incumbent sampling settings: `NPOINTS`
+
+## Near-Term Direction
+
+The next planned improvement is readable input-file compatibility for the full optimization configuration, so users can specify the current `main.py` settings without editing Python source.
+
+The intended first step is a single-run config file that covers:
+
+- TDB path
+- components and phases
+- target composition
+- thermodynamic state
+- optimizer tolerances and branching settings
+- sampling and McCormick settings
+
 ## Tests
+
+Syntax-check the main code paths:
+
+```bash
+python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+```
+
+Run the test suite:
 
 ```bash
 pytest

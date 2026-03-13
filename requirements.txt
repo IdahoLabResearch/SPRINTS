@@ -1,3 +1,5 @@
-torch
+pycalphad
 pytest
 pytest-sugar
+sympy
+torch
