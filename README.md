@@ -4,13 +4,15 @@ This repository is a PyTorch-based prototype for reduced CALPHAD Gibbs-energy op
 
 ## Current Status
 
-The current codebase is organized around a single experiment-style entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py). Today it supports:
+The current codebase is organized around one experiment-style optimization entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) plus a comparison companion in [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py). Today it supports:
 
 - fixed-`T,P` CALPHAD Gibbs model construction through [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
 - interval arithmetic through [`src/interval_analysis/interval_tensor.py`](/Users/kittan/optim/IntervalAnalysis/src/interval_analysis/interval_tensor.py)
 - McCormick lower bounds through [`src/mccormick/mccormick.py`](/Users/kittan/optim/IntervalAnalysis/src/mccormick/mccormick.py)
 - active-set branch-and-bound search through [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
 - shared pruning, splitting, sampling, and constraint helpers through [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
+
+In McCormick mode, the branch-and-bound loop now carries one certified affine lower cut per active box and reuses it on descendant boxes only when subset validity is preserved, so the active-set guaranteed lower bound stays nondecreasing across iterations.
 
 The repository is not yet a general-purpose packaged solver CLI. Most run parameters still live as Python constants in `src/main.py`.
 
@@ -42,6 +44,14 @@ TDB_PATH=/path/to/file.tdb python src/main.py
 
 Relative TDB paths are resolved from the `src/` directory.
 
+Run the comparison entrypoint against a matching PyCalphad equilibrium reference:
+
+```bash
+python src/comparison.py
+```
+
+`src/comparison.py` reuses the shared setup from [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py), so `--tdb-path`, `BOUND_METHOD`, and the in-code experiment constants stay aligned across both entrypoints.
+
 ## Current Configuration Knobs
 
 The current entrypoint exposes these settings in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py):
@@ -72,7 +82,7 @@ The intended first step is a single-run config file that covers:
 Syntax-check the main code paths:
 
 ```bash
-python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/comparison.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
 Run the test suite:

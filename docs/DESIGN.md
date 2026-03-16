@@ -10,18 +10,20 @@ This repository currently implements a deterministic prototype for reduced CALPH
 - a branch-and-bound loop in [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
 - shared pruning, sampling, splitting, and local-search helpers in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
 - a single-run experiment entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py)
+- a comparison entrypoint in [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py) that reuses the same setup and reports against a PyCalphad reference
 
 This document describes the current implementation and the next planned direction, not a larger future framework that has not yet been built.
 
 ## Current Execution Model
 
-The repository is presently organized around one configured optimization run:
+The repository is presently organized around one configured optimization run plus a reference-comparison helper:
 
 1. [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) defines the thermodynamic state, components, phases, target composition, and optimizer settings.
 2. The entrypoint resolves the TDB path and builds a [`CalphadGibbsProblem`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py).
 3. [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py) generates reduced symbolic and torch-callable Gibbs expressions at fixed `T` and `P`.
 4. [`build_constraint_bundle(...)`](/Users/kittan/optim/IntervalAnalysis/src/utils.py) compiles deferred constraints into batched inequality callables.
 5. [`optimize(...)`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py) runs the active-set branch-and-bound loop over lower corners `A`, upper corners `B`, and lower bounds `C`.
+6. [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py) can reuse the same setup, run the optimizer, evaluate the matching PyCalphad equilibrium, and print projection diagnostics for side-by-side inspection.
 
 ## Current Solver Flow
 
@@ -33,9 +35,10 @@ The optimization loop currently works like this:
    - interval derivative screening
    - deferred-constraint infeasibility
    - incumbent comparison against McCormick lower bounds
-4. Sample feasible candidates or use local optimization to improve the incumbent.
-5. Split promising boxes, refine the children, and append survivors back into the active set.
-6. Stop when either:
+4. In McCormick mode, keep one certified affine lower cut per active box and reuse it only on subset child boxes so the active-set guaranteed lower bound remains nondecreasing.
+5. Sample feasible candidates or use local optimization to improve the incumbent.
+6. Split promising boxes, refine the children, and append survivors back into the active set.
+7. Stop when either:
    - no active domains remain, or
    - the configured convergence rule is satisfied
 
@@ -133,6 +136,7 @@ IntervalAnalysis/
     DESIGN.md
   src/
     main.py
+    comparison.py
     tdb.py
     utils.py
     optimizer/
@@ -149,7 +153,7 @@ IntervalAnalysis/
 After documentation or configuration updates:
 
 ```bash
-python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/comparison.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
 When numerical behavior changes:

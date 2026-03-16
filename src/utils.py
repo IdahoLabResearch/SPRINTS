@@ -2,7 +2,7 @@
 
 import torch
 from interval_analysis import IntervalTensor
-from mccormick.mccormick import create_mc_tuple
+from mccormick.mccormick import McCormickTensor, create_mc_tuple
 from torch.optim.optimizer import Optimizer
 
 torch.use_deterministic_algorithms(True)
@@ -10,7 +10,7 @@ seed = 0
 torch.manual_seed(seed)
 torch.mps.manual_seed(seed)
 from typing import Callable
-from functools import reduce
+from functools import partial, reduce
 import math
 import random
 random.seed(15)
@@ -656,48 +656,34 @@ def rule_out_domains_derivatives(
     interval derivative with respect to that variable excludes zero.
     """
 
-    num_boxes, dim = lower.shape
-    device = lower.device
-
-    L = create_tensor_tuple(lower, upper)
-
-    consts = constraints(L)
-
-    if consts is None:
-        slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
-    else:
-        const_slack = consts.upper < 0
-        slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
-        for i in range(dim):
-            rel = var_to_constraints.get(i, [])
-            if len(rel) > 0:
-                rel_idx = torch.as_tensor(rel, dtype=torch.long, device=device)
-                slack_by_var[:, i] = torch.all(const_slack.index_select(0, rel_idx), dim=0)
-
-    grad_nonzero_cols = []
-    for fn in grad_fns:
-        grad = fn(*L)
-        grad_nonzero_cols.append((grad.lower > 0) | (grad.upper < 0))
-
-    deriv_nonzero = torch.stack(grad_nonzero_cols, dim=1)
-    interior = (lower > mins.unsqueeze(0)) & (upper < maxes.unsqueeze(0))
-    prune = torch.any(slack_by_var & interior & deriv_nonzero, dim=1)
-
-    keep = ~prune
-
-    return lower[keep], upper[keep]
+    constraint_dependency_mask = build_constraint_dependency_mask(
+        var_to_constraints,
+        dim=lower.shape[1],
+        device=lower.device,
+    )
+    return rule_out_domains(
+        lower,
+        upper,
+        constraints=constraints,
+        grad_fn=grad_fns,
+        mins=mins,
+        maxes=maxes,
+        constraint_dependency_mask=constraint_dependency_mask,
+    )
 
 seed = 0
 torch.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
 def sympy_grad_lambdas(expr, sym_vars,):
-    """Return symbolic partial derivatives and their torch callables."""
+    """Return symbolic partial derivatives and one batched torch callable."""
 
-    grad_exprs = [sp.diff(expr, v) for v in sym_vars]
+    grad_exprs = tuple(sp.diff(expr, v) for v in sym_vars)
+    grad_eval = sp.lambdify(sym_vars, grad_exprs, modules="torch")
 
-    grad_fns = [sp.lambdify(sym_vars, g, modules="torch") for g in grad_exprs]
+    def grad_fn(*x):
+        return stack_symbolic_outputs(grad_eval(*x), x)
 
-    return grad_exprs, grad_fns
+    return grad_exprs, grad_fn
 def optim(f,constraints,bounds,init_guess = None):
     """Run a local bound-constrained optimization, optionally with penalties.
 
@@ -786,13 +772,194 @@ def create_tensor_tuple(lower,upper):
 
 def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constraints: Callable) -> torch.tensor:
     """Discard boxes whose deferred constraints cannot be satisfied anywhere inside."""
+    return rule_out_domains(lower, upper, constraints=constraints)
 
-    L = create_tensor_tuple(lower,upper)
 
-    constrs = constraints(L)
+def stack_symbolic_outputs(values, x):
+    """Stack lambdified symbolic outputs into tensors or ``IntervalTensor`` objects."""
+    if isinstance(values, tuple):
+        outputs = values
+    elif isinstance(values, list):
+        outputs = tuple(values)
+    else:
+        outputs = (values,)
 
-    mask = torch.all((constrs.lower <= 0), dim=0)
-    return lower[mask],upper[mask]
+    if len(outputs) == 0:
+        return None
+
+    first_arg = x[0]
+    if isinstance(first_arg, IntervalTensor):
+        like = first_arg.lower
+        interval_mask = torch.as_tensor(
+            [isinstance(value, IntervalTensor) for value in outputs],
+            dtype=torch.bool,
+            device=like.device,
+        )
+        lower = torch.empty((len(outputs), *like.shape), dtype=like.dtype, device=like.device)
+        upper = torch.empty((len(outputs), *like.shape), dtype=like.dtype, device=like.device)
+
+        if bool(torch.any(interval_mask)):
+            interval_values = tuple(value for value in outputs if isinstance(value, IntervalTensor))
+            lower[interval_mask] = torch.stack(
+                tuple(value.lower for value in interval_values),
+                dim=0,
+            )
+            upper[interval_mask] = torch.stack(
+                tuple(value.upper for value in interval_values),
+                dim=0,
+            )
+
+        scalar_mask = ~interval_mask
+        if bool(torch.any(scalar_mask)):
+            scalar_values = torch.as_tensor(
+                [float(value) for value in outputs if not isinstance(value, IntervalTensor)],
+                dtype=like.dtype,
+                device=like.device,
+            )
+            scalar_grid = scalar_values.reshape(-1, *([1] * like.ndim)).expand(-1, *like.shape)
+            lower[scalar_mask] = scalar_grid
+            upper[scalar_mask] = scalar_grid
+
+        return IntervalTensor(lower, upper)
+
+    like = first_arg if isinstance(first_arg, torch.Tensor) else torch.as_tensor(first_arg)
+    normalized = tuple(
+        value if isinstance(value, torch.Tensor) else torch.full_like(like, float(value))
+        for value in outputs
+    )
+    return torch.stack(normalized, dim=0)
+
+
+def build_constraint_dependency_mask(
+    constraint_map,
+    dim: int,
+    num_constraints: int | None = None,
+    device=None,
+) -> torch.Tensor:
+    """Build a dense variable-to-constraint dependency mask once per problem."""
+    if dim < 0:
+        raise ValueError(f"dim must be non-negative, got {dim}")
+    if not constraint_map:
+        width = 0 if num_constraints is None else int(num_constraints)
+        return torch.zeros((dim, max(width, 0)), dtype=torch.bool, device=device)
+
+    if num_constraints is None:
+        num_constraints = (
+            max((idx for indices in constraint_map.values() for idx in indices), default=-1)
+            + 1
+        )
+
+    mask = torch.zeros((dim, max(int(num_constraints), 0)), dtype=torch.bool, device=device)
+    row_indices = []
+    col_indices = []
+    for var_idx, indices in constraint_map.items():
+        row_indices.extend([var_idx] * len(indices))
+        col_indices.extend(indices)
+
+    if row_indices:
+        mask[
+            torch.as_tensor(row_indices, dtype=torch.long, device=device),
+            torch.as_tensor(col_indices, dtype=torch.long, device=device),
+        ] = True
+
+    return mask
+
+
+def _aligned_constraint_dependency_mask(
+    constraint_dependency_mask: torch.Tensor | None,
+    dim: int,
+    num_constraints: int,
+    device,
+) -> torch.Tensor:
+    aligned_mask = torch.zeros((dim, num_constraints), dtype=torch.bool, device=device)
+    if constraint_dependency_mask is None or num_constraints == 0:
+        return aligned_mask
+
+    source = constraint_dependency_mask.to(device=device, dtype=torch.bool)
+    rows = min(dim, source.shape[0])
+    cols = min(num_constraints, source.shape[1])
+    aligned_mask[:rows, :cols] = source[:rows, :cols]
+    return aligned_mask
+
+
+def rule_out_domains(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    constraints: Callable | None = None,
+    grad_fn: Callable | None = None,
+    mins: torch.Tensor | None = None,
+    maxes: torch.Tensor | None = None,
+    constraint_dependency_mask: torch.Tensor | None = None,
+    return_keep_mask: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prune boxes with one shared interval-object construction."""
+    if len(lower) == 0:
+        if return_keep_mask:
+            keep = torch.empty((0,), dtype=torch.bool, device=lower.device)
+            return lower, upper, keep
+        return lower, upper
+
+    num_boxes, dim = lower.shape
+    device = lower.device
+    keep = torch.ones(num_boxes, dtype=torch.bool, device=device)
+
+    box_tuple = create_tensor_tuple(lower, upper)
+
+    consts = constraints(box_tuple) if constraints is not None else None
+    if consts is not None and not isinstance(consts, IntervalTensor):
+        consts = stack_symbolic_outputs(consts, box_tuple)
+    if consts is not None:
+        keep &= torch.all(consts.lower <= 0, dim=0)
+
+    if grad_fn is not None and mins is not None and maxes is not None:
+        grads = grad_fn(*box_tuple)
+        deriv_nonzero = ((grads.lower > 0) | (grads.upper < 0)).transpose(0, 1)
+        interior = (lower > mins.unsqueeze(0)) & (upper < maxes.unsqueeze(0))
+
+        if consts is None:
+            slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
+        else:
+            dependency_mask = _aligned_constraint_dependency_mask(
+                constraint_dependency_mask,
+                dim,
+                consts.upper.shape[0],
+                device,
+            )
+            const_slack = (consts.upper < 0).transpose(0, 1).unsqueeze(1)
+            slack_by_var = torch.all(
+                const_slack | ~dependency_mask.unsqueeze(0),
+                dim=2,
+            )
+
+        keep &= ~torch.any(slack_by_var & interior & deriv_nonzero, dim=1)
+
+    kept_lower = lower[keep]
+    kept_upper = upper[keep]
+    if return_keep_mask:
+        return kept_lower, kept_upper, keep
+    return kept_lower, kept_upper
+
+
+def build_domain_pruner(
+    *,
+    grad_fn: Callable | None,
+    constraints: Callable | None,
+    mins: torch.Tensor | None,
+    maxes: torch.Tensor | None,
+    constraint_dependency_mask: torch.Tensor | None,
+    return_keep_mask: bool = False,
+) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Create one reusable box-pruning callable for the optimization loop."""
+    return partial(
+        rule_out_domains,
+        constraints=constraints,
+        grad_fn=grad_fn,
+        mins=mins,
+        maxes=maxes,
+        constraint_dependency_mask=constraint_dependency_mask,
+        return_keep_mask=return_keep_mask,
+    )
 
 def convergence_diameter(A,B,epsilon):
     """Check convergence via the global coordinate-wise diameter of active boxes."""
@@ -815,7 +982,13 @@ def convergence_eps(GUB,M,epsilon):
     
     return False
 
-def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int = 1):
+def split_boxes_multidim(
+    lower_bounds,
+    upper_bounds,
+    n: int,
+    split_points: int = 1,
+    return_parent_index: bool = False,
+):
     """
     Vectorized split of many boxes along up to `n` widest dimensions per box.
 
@@ -830,6 +1003,9 @@ def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int =
     split_points : int
         Number of uniform interior split points per selected dimension.
         `split_points=1` reproduces midpoint splitting.
+    return_parent_index : bool
+        When ``True``, also return a vector mapping each flattened child box
+        back to its parent row in the input batch.
 
     Returns
     -------
@@ -880,7 +1056,15 @@ def split_boxes_multidim(lower_bounds, upper_bounds, n: int, split_points: int =
     sub_lower[rows, childs, cols] = split_child_l
     sub_upper[rows, childs, cols] = split_child_u
 
-    return sub_lower.reshape(num_boxes * num_children, dim), sub_upper.reshape(num_boxes * num_children, dim)
+    sub_lower = sub_lower.reshape(num_boxes * num_children, dim)
+    sub_upper = sub_upper.reshape(num_boxes * num_children, dim)
+    if not return_parent_index:
+        return sub_lower, sub_upper
+
+    parent_index = torch.arange(num_boxes, device=lower.device).repeat_interleave(
+        num_children
+    )
+    return sub_lower, sub_upper, parent_index
 
 def stack_constraint_values(constraints: Callable | None, x: torch.Tensor) -> torch.Tensor | None:
     """Evaluate a constraint callable and stack the scalar outputs.
@@ -893,8 +1077,31 @@ def stack_constraint_values(constraints: Callable | None, x: torch.Tensor) -> to
         Point matrix in the same layout expected by the constraint callable.
     """
 
+    if constraints is None:
+        if x.ndim <= 1:
+            return torch.empty((0,), dtype=x.dtype, device=x.device)
+        return torch.empty((0, *x.shape[1:]), dtype=x.dtype, device=x.device)
+
     values = constraints(x)
-    return values
+    if values is None:
+        if x.ndim <= 1:
+            return torch.empty((0,), dtype=x.dtype, device=x.device)
+        return torch.empty((0, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    if isinstance(values, torch.Tensor):
+        return values
+    if isinstance(values, (list, tuple)):
+        if len(values) == 0:
+            if x.ndim <= 1:
+                return torch.empty((0,), dtype=x.dtype, device=x.device)
+            return torch.empty((0, *x.shape[1:]), dtype=x.dtype, device=x.device)
+        like = x if x.ndim <= 1 else x[0]
+        normalized = tuple(
+            value if isinstance(value, torch.Tensor) else torch.full_like(like, float(value))
+            for value in values
+        )
+        return torch.stack(normalized, dim=0)
+    like = x if x.ndim <= 1 else x[0]
+    return torch.full_like(like, float(values)).unsqueeze(0)
 
 
 def point_is_feasible(
@@ -912,25 +1119,23 @@ def point_is_feasible(
 
 
 def feasibility_via_points(
-    var_bounds: IntervalTensor,
+    lower: torch.Tensor | IntervalTensor,
+    upper: torch.Tensor | None,
     constraints: Callable | None,
     interval_cost: Callable,
-    unit_points: torch.Tensor,
     npoints: int = 3000000,
     max_constraint_violation: float = 0.0,
 ):
     """Sample candidate points in boxes and return the best feasible incumbent found."""
-    domain = var_bounds.packed()
+    if isinstance(lower, IntervalTensor):
+        var_bounds = lower
+        lower = var_bounds.lower
+        upper = var_bounds.upper
+    elif upper is None:
+        raise ValueError("upper must be provided when lower is not an IntervalTensor")
 
-    num_domains, dim, _ = domain.shape
-    if unit_points.shape != (npoints, dim):
-        raise ValueError(
-            f"unit_points must have shape ({npoints}, {dim}), got {tuple(unit_points.shape)}"
-        )
-
-    points = unit_points.unsqueeze(0).expand(num_domains, npoints, dim)
-    lower = domain[:, :, 0]
-    upper = domain[:, :, 1]
+    num_domains, dim = lower.shape
+    points = torch.rand((num_domains, npoints, dim), dtype=lower.dtype, device=lower.device)
     points = lower[:, None, :] + points * (upper - lower)[:, None, :]
     points_flat = points.reshape(num_domains * npoints, dim)
 
@@ -950,20 +1155,88 @@ def feasibility_via_points(
     _, best_idx = costs[feasible_mask].min(dim=0)
     return feasible_points[best_idx]
 
+def evaluate_affine_lower_bounds(
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate affine lower cuts over a batch of boxes."""
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+    return McCormickTensor._affine_min_over_box(cut_a, cut_b, lower, upper)
 
-def compute_mc_lower_bounds(
+
+def bound_tolerance(reference: torch.Tensor) -> float:
+    """Return a conservative dtype-scaled tolerance for bound invariants."""
+    return 100.0 * torch.finfo(reference.dtype).eps
+
+
+def validate_child_subset(
+    child_lower: torch.Tensor,
+    child_upper: torch.Tensor,
+    parent_lower: torch.Tensor,
+    parent_upper: torch.Tensor,
+    tol: float,
+):
+    """Ensure each child box is contained in the parent box used for cut reuse."""
+    if len(child_lower) == 0:
+        return
+
+    violations = torch.any(
+        (child_lower < (parent_lower - tol)) | (child_upper > (parent_upper + tol)),
+        dim=1,
+    )
+    if bool(torch.any(violations)):
+        raise RuntimeError(
+            "Attempted to reuse a McCormick affine cut on a box that is not a subset "
+            "of the certified parent box."
+        )
+
+
+def validate_cut_state(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    bounds: torch.Tensor,
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    tol: float,
+):
+    """Check that each stored affine cut certifies its aligned active-box bound."""
+    if len(lower) == 0:
+        return
+
+    certified_bounds = evaluate_affine_lower_bounds(cut_a, cut_b, lower, upper)
+    if not torch.allclose(bounds, certified_bounds, atol=tol, rtol=0.0):
+        max_diff = torch.max(torch.abs(bounds - certified_bounds)).item()
+        raise RuntimeError(
+            "Stored McCormick affine cuts do not certify the aligned active-box "
+            f"lower bounds (max diff {max_diff})."
+        )
+
+
+def compute_mc_lower_bounds_with_cut_state(
     lower: torch.Tensor,
     upper: torch.Tensor,
     interval_cost: Callable,
     num_cut_points: int = 3,
-) -> torch.Tensor:
-    """Compute McCormick lower bounds over a batch of boxes.
+    inherited_cut_a: torch.Tensor | None = None,
+    inherited_cut_b: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return McCormick lower bounds together with the winning affine cut.
 
-    When ``num_cut_points > 1``, the relaxation is rebuilt at each anchor and
-    the resulting valid lower bounds are intersected by taking their maximum.
+    Each returned ``(cut_a, cut_b)`` pair certifies the corresponding lower
+    bound on the same box row. Optional inherited cuts may be supplied so a
+    parent-certified affine lower bound can compete with freshly built local
+    cuts on a child box.
     """
     if len(lower) == 0:
-        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+        dim = lower.shape[1] if lower.ndim > 1 else 0
+        return (
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+            torch.empty((0, dim), dtype=lower.dtype, device=lower.device),
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+        )
 
     if int(num_cut_points) < 1:
         raise ValueError(f"num_cut_points must be >= 1, got {num_cut_points}")
@@ -976,15 +1249,109 @@ def compute_mc_lower_bounds(
         )
         anchors = lower[:, None, :] + alphas[None, :, None] * (upper - lower)[:, None, :]
 
-    lower_bounds = []
-    for cut_idx in range(anchors.shape[1]):
-        x0_local = anchors[:, cut_idx, :]
-        mc_tuple = create_mc_tuple(lower, upper, x0_local)
-        mc_value = interval_cost(mc_tuple)
-        cut_lb, _ = mc_value.bound_over_box(x0_local, lower, upper)
-        lower_bounds.append(cut_lb)
+    expanded_lower = lower[:, None, :].expand_as(anchors)
+    expanded_upper = upper[:, None, :].expand_as(anchors)
+    mc_tuple = create_mc_tuple(expanded_lower, expanded_upper, anchors)
+    mc_value = interval_cost(mc_tuple)
+    (cut_a, cut_b), _ = mc_value.cut_coeffs(anchors)
+    cut_lb = evaluate_affine_lower_bounds(cut_a, cut_b, expanded_lower, expanded_upper)
 
-    return torch.stack(lower_bounds, dim=0).max(dim=0).values
+    best_idx = cut_lb.argmax(dim=1)
+    row_idx = torch.arange(len(lower), device=lower.device)
+    best_lb = cut_lb[row_idx, best_idx]
+    best_cut_a = cut_a[row_idx, best_idx]
+    best_cut_b = cut_b[row_idx, best_idx]
+
+    if inherited_cut_a is None or inherited_cut_b is None:
+        return best_lb, best_cut_a, best_cut_b
+
+    inherited_lb = evaluate_affine_lower_bounds(
+        inherited_cut_a,
+        inherited_cut_b,
+        lower,
+        upper,
+    )
+    use_inherited = inherited_lb >= best_lb
+    winning_lb = torch.where(use_inherited, inherited_lb, best_lb)
+    winning_cut_a = torch.where(
+        use_inherited.unsqueeze(-1),
+        inherited_cut_a,
+        best_cut_a,
+    )
+    winning_cut_b = torch.where(use_inherited, inherited_cut_b, best_cut_b)
+    return winning_lb, winning_cut_a, winning_cut_b
+
+
+def compute_mc_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    num_cut_points: int = 3,
+) -> torch.Tensor:
+    """Compute McCormick lower bounds over a batch of boxes.
+
+    When ``num_cut_points > 1``, the relaxation is rebuilt at each anchor and
+    the resulting valid lower bounds are intersected by taking their maximum.
+    """
+    bounds, _, _ = compute_mc_lower_bounds_with_cut_state(
+        lower,
+        upper,
+        interval_cost,
+        num_cut_points=num_cut_points,
+    )
+    return bounds
+
+
+def compute_interval_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+) -> torch.Tensor:
+    """Compute interval lower bounds over a batch of boxes."""
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+
+    box_tuple = create_tensor_tuple(lower, upper)
+    interval_values = interval_cost(box_tuple)
+    return interval_values.lower
+
+
+def compute_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    bound_method: str = "mccormick",
+    mc_cut_points: int = 3,
+) -> torch.Tensor:
+    """Dispatch lower-bound construction between interval and McCormick modes."""
+    if bound_method == "interval":
+        return compute_interval_lower_bounds(lower, upper, interval_cost)
+    if bound_method == "mccormick":
+        return compute_mc_lower_bounds(
+            lower, upper, interval_cost, num_cut_points=mc_cut_points
+        )
+    raise ValueError(
+        f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
+    )
+
+
+def build_lower_bound_fn(
+    interval_cost: Callable,
+    bound_method: str = "mccormick",
+    mc_cut_points: int = 3,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Create one reusable lower-bound callable for the optimization loop."""
+    if bound_method == "interval":
+        return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
+    if bound_method == "mccormick":
+        return partial(
+            compute_mc_lower_bounds,
+            interval_cost=interval_cost,
+            num_cut_points=mc_cut_points,
+        )
+    raise ValueError(
+        f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
+    )
 
 
 def append_pruned_boxes(
@@ -993,17 +1360,14 @@ def append_pruned_boxes(
     active_bounds: torch.Tensor,
     candidate_lower: torch.Tensor,
     candidate_upper: torch.Tensor,
-    interval_cost: Callable,
+    lower_bound_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     gub: torch.Tensor,
-    mc_cut_points: int = 3,
 ):
     """Append child boxes whose lower bounds do not exceed the incumbent."""
     if len(candidate_lower) == 0:
         return active_lower, active_upper, active_bounds
 
-    candidate_bounds = compute_mc_lower_bounds(
-        candidate_lower, candidate_upper, interval_cost, num_cut_points=mc_cut_points
-    )
+    candidate_bounds = lower_bound_fn(candidate_lower, candidate_upper)
     keep = candidate_bounds <= gub
     candidate_lower = candidate_lower[keep]
     candidate_upper = candidate_upper[keep]
@@ -1022,38 +1386,46 @@ def append_pruned_boxes(
 def refine_candidate_boxes(
     lower: torch.Tensor,
     upper: torch.Tensor,
-    grad_fns,
-    constraints: Callable | None,
-    mins: torch.Tensor,
-    maxes: torch.Tensor,
-    constraint_map,
+    grad_fns=None,
+    constraints: Callable | None = None,
+    mins: torch.Tensor | None = None,
+    maxes: torch.Tensor | None = None,
+    constraint_map=None,
+    domain_pruner: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
 ):
     """Apply feasibility and derivative pruning to a new batch of child boxes."""
-    if constraints is not None:
-        lower, upper = rule_out_domains_constraints(lower, upper, constraints)
-    return rule_out_domains_derivatives(
-        grad_fns, lower, upper, constraints, mins, maxes, constraint_map
-    )
+    if domain_pruner is None:
+        constraint_dependency_mask = build_constraint_dependency_mask(
+            constraint_map,
+            dim=lower.shape[1],
+            device=lower.device,
+        )
+        domain_pruner = build_domain_pruner(
+            grad_fn=grad_fns,
+            constraints=constraints,
+            mins=mins,
+            maxes=maxes,
+            constraint_dependency_mask=constraint_dependency_mask,
+        )
+    return domain_pruner(lower, upper)
 
 
 def select_local_min_candidate(
     optimizer_rule: str,
-    var_bounds: IntervalTensor,
     selected_lower: torch.Tensor,
     selected_upper: torch.Tensor,
     interval_cost: Callable,
     constraints: Callable | None,
     max_constraint_violation: float,
-    unit_points: torch.Tensor | None = None,
     npoints: int = 100,
 ):
     """Return the best incumbent candidate found inside the selected boxes."""
     if optimizer_rule == "points":
         return feasibility_via_points(
-            var_bounds,
+            selected_lower,
+            selected_upper,
             constraints,
             interval_cost,
-            unit_points=unit_points,
             npoints=npoints,
             max_constraint_violation=max_constraint_violation,
         )
@@ -1125,29 +1497,7 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
 
     def constraints(x):
         """Evaluate all deferred inequality constraints in one batched call."""
-        values = constraint_fn(*x)
-        if len(values) == 0:
-            return None
-
-        if isinstance(x[0], IntervalTensor):
-            like = x[0].lower
-            normalized = []
-            for value in values:
-                if isinstance(value, IntervalTensor):
-                    normalized.append(value)
-                else:
-                    t = torch.full_like(like, float(value))
-                    normalized.append(IntervalTensor(t, t))
-            lower = torch.stack([value.lower for value in normalized], dim=0)
-            upper = torch.stack([value.upper for value in normalized], dim=0)
-            return IntervalTensor(lower, upper)
-
-        like = x[0] if isinstance(x[0], torch.Tensor) else torch.as_tensor(x[0])
-        normalized = [
-            value if isinstance(value, torch.Tensor) else torch.full_like(like, float(value))
-            for value in values
-        ]
-        return torch.stack(normalized)
+        return stack_symbolic_outputs(constraint_fn(*x), x)
 
     constraint_map = {}
     for i, symbol in enumerate(symbols):

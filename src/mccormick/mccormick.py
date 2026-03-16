@@ -20,14 +20,20 @@ class McCormickTensor:
         cc: torch.Tensor,
         gcv: torch.Tensor,
         gcc: torch.Tensor,
+        entropy_source: "McCormickTensor | None" = None,
     ):
+        lower = _nan_to_infs(lower, for_lower=True)
+        upper = _nan_to_infs(upper, for_lower=False)
+        ref = _finite_reference(lower, upper)
+
         self.lower = lower
         self.upper = upper
-        self.x = x
-        self.cv = cv
-        self.cc = cc
-        self.gcv = gcv
-        self.gcc = gcc
+        self.x = _replace_nan_with_reference(x, ref)
+        self.cv = _replace_nan_with_reference(cv, lower)
+        self.cc = _replace_nan_with_reference(cc, upper)
+        self.gcv = _replace_nan_with_reference(gcv, torch.zeros_like(gcv))
+        self.gcc = _replace_nan_with_reference(gcc, torch.zeros_like(gcc))
+        self.entropy_source = entropy_source
 
     @property
     def n(self) -> int:
@@ -167,6 +173,28 @@ class McCormickTensor:
 
     def __mul__(self, other):
         if isinstance(other, McCormickTensor):
+            entropy_source = None
+            if other.entropy_source is self:
+                entropy_source = self
+            elif self.entropy_source is other:
+                entropy_source = other
+
+            if entropy_source is not None:
+                lo, hi = _entropy_piecewise_bounds(
+                    entropy_source.lower, entropy_source.upper
+                )
+                x_val = _entropy_piecewise_value(entropy_source.x)
+                z = torch.zeros_like(self.gcv)
+                return McCormickTensor(
+                    lower=lo,
+                    upper=hi,
+                    x=x_val,
+                    cv=lo,
+                    cc=hi,
+                    gcv=z,
+                    gcc=z,
+                )
+
             ll = self.lower * other.lower
             lu = self.lower * other.upper
             ul = self.upper * other.lower
@@ -280,7 +308,52 @@ class McCormickTensor:
         hi = torch.where(neg, torch.full_like(hi_in, float("inf")), sqrt_hi)
 
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.sqrt(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+        safe_x = torch.clamp(self.x, min=0.0)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.sqrt(safe_x), cv=lo, cc=hi, gcv=z, gcc=z)
+
+    def log_safe(self, eps: float = 1e-20) -> "McCormickTensor":
+        """Finite-safe log enclosure with provenance for entropy-term tightening."""
+        lo_in, hi_in = self.lower, self.upper
+        eps_t = torch.full_like(lo_in, eps)
+        log_eps = torch.log(eps_t)
+
+        safe = lo_in > eps_t
+        all_bad = hi_in <= eps_t
+        crosses = (~safe) & (~all_bad)
+        safe_lo = torch.where(safe, lo_in, torch.ones_like(lo_in))
+        safe_hi = torch.where(safe | crosses, hi_in, eps_t)
+        lo = torch.where(safe, torch.log(safe_lo), log_eps)
+        hi = torch.where(all_bad, log_eps, torch.log(safe_hi))
+
+        safe_x = torch.clamp(self.x, min=eps)
+        f0 = torch.log(safe_x)
+        fp0 = 1.0 / safe_x
+        f_lo = torch.log(safe_lo)
+        f_hi = torch.log(safe_hi)
+        denom = hi_in - lo_in
+        m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
+
+        unsafe = lo_in <= eps_t
+        base_cv = f_lo + m * (self.x - lo_in)
+        base_cc = f0
+        base_gcv = m.unsqueeze(-1) * self.gcv
+        base_gcc = fp0.unsqueeze(-1) * self.gcc
+        z = torch.zeros_like(self.gcv)
+        cv = torch.where(unsafe, lo, base_cv)
+        cc = torch.where(unsafe, hi, base_cc)
+        gcv = torch.where(unsafe.unsqueeze(-1), z, base_gcv)
+        gcc = torch.where(unsafe.unsqueeze(-1), z, base_gcc)
+
+        return McCormickTensor(
+            lower=lo,
+            upper=hi,
+            x=f0,
+            cv=cv,
+            cc=cc,
+            gcv=gcv,
+            gcc=gcc,
+            entropy_source=self,
+        )
 
     def lt(self, other):
         o = _as_mc_like(other, like=self)
@@ -407,8 +480,9 @@ def _torch_reciprocal(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo, hi = _reciprocal_bounds(x.lower, x.upper)
     spans0 = (x.lower <= 0) & (x.upper >= 0)
-    f0 = 1.0 / x.x
-    fp0 = -1.0 / (x.x * x.x)
+    safe_x = _clamp_away_from_zero(x.x)
+    f0 = 1.0 / safe_x
+    fp0 = -1.0 / (safe_x * safe_x)
 
     lo_in, hi_in = x.lower, x.upper
     safe_lo = torch.where(spans0, torch.ones_like(lo_in), lo_in)
@@ -456,36 +530,7 @@ def _torch_exp(x: Any, *args, **kwargs):
 
 @implements_mc(torch.log)
 def _torch_log(x: Any, *args, **kwargs):
-    x = _require_mc(x)
-    lo_in, hi_in = x.lower, x.upper
-
-    safe = lo_in > 0
-    crosses = (lo_in <= 0) & (hi_in > 0)
-    nonpos = hi_in <= 0
-    safe_lo = torch.where(safe, lo_in, torch.ones_like(lo_in))
-    safe_hi = torch.where(safe | crosses, hi_in, torch.ones_like(hi_in))
-    lo = torch.where(safe, torch.log(safe_lo), torch.full_like(lo_in, float("-inf")))
-    hi = torch.where(nonpos, torch.full_like(hi_in, float("inf")), torch.log(safe_hi))
-
-    f0 = torch.log(x.x)
-    fp0 = 1.0 / x.x
-    f_lo = torch.log(safe_lo)
-    f_hi = torch.log(safe_hi)
-    denom = hi_in - lo_in
-    m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
-
-    unsafe = lo_in <= 0
-    base_cv = f_lo + m * (x.x - lo_in)
-    base_cc = f0
-    base_gcv = m.unsqueeze(-1) * x.gcv
-    base_gcc = fp0.unsqueeze(-1) * x.gcc
-    z = torch.zeros_like(x.gcv)
-    cv = torch.where(unsafe, lo, base_cv)
-    cc = torch.where(unsafe, hi, base_cc)
-    gcv = torch.where(unsafe.unsqueeze(-1), z, base_gcv)
-    gcc = torch.where(unsafe.unsqueeze(-1), z, base_gcc)
-
-    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+    return _require_mc(x).log_safe(eps=1e-20)
 
 
 @implements_mc(torch.sin)
@@ -694,6 +739,88 @@ def _condition_masks(condition: Any, *, like: torch.Tensor):
     return cond, cond, cond
 
 
+def _nan_to_infs(x: torch.Tensor, *, for_lower: bool) -> torch.Tensor:
+    """Replace NaNs with conservative signed infinities."""
+    if not torch.isnan(x).any():
+        return x
+    inf = float("-inf") if for_lower else float("inf")
+    return torch.where(torch.isnan(x), torch.full_like(x, inf), x)
+
+
+def _replace_nan_with_reference(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    """Replace NaNs in a tensor with a safe reference tensor of the same shape."""
+    if not torch.isnan(x).any():
+        return x
+    return torch.where(torch.isnan(x), ref, x)
+
+
+def _finite_reference(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """Build a finite fallback value from interval bounds for NaN anchor repair."""
+    zeros = torch.zeros_like(lower)
+    finite_lower = torch.isfinite(lower)
+    finite_upper = torch.isfinite(upper)
+    midpoint = 0.5 * (
+        torch.where(finite_lower, lower, zeros) + torch.where(finite_upper, upper, zeros)
+    )
+    return torch.where(
+        finite_lower & finite_upper,
+        midpoint,
+        torch.where(finite_lower, lower, torch.where(finite_upper, upper, zeros)),
+    )
+
+
+def _clamp_away_from_zero(x: torch.Tensor, eps: float = 1e-45) -> torch.Tensor:
+    """Move zeros to a tiny finite magnitude so reciprocal-based anchors stay finite."""
+    eps_t = torch.full_like(x, eps)
+    sign = torch.where(x < 0, -torch.ones_like(x), torch.ones_like(x))
+    return torch.where(torch.abs(x) < eps_t, sign * eps_t, x)
+
+
+def _entropy_piecewise_value(x: torch.Tensor, eps: float = 1e-15) -> torch.Tensor:
+    """Evaluate Piecewise((x*log(x), x>eps), (0, True)) at a point tensor."""
+    eps_t = torch.full_like(x, eps)
+    safe_x = torch.clamp(x, min=eps)
+    value = safe_x * torch.log(safe_x)
+    return torch.where(x > eps_t, value, torch.zeros_like(x))
+
+
+def _entropy_piecewise_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    eps: float = 1e-15,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tight hull for Piecewise((x*log(x), x>eps), (0, True))."""
+    eps_t = torch.full_like(lower, eps)
+    one_over_e = torch.full_like(lower, 1.0 / math.e)
+    zeros = torch.zeros_like(lower)
+    neg_one_over_e = torch.full_like(lower, -1.0 / math.e)
+
+    has_active = upper > eps_t
+    active_lo = torch.maximum(lower, eps_t)
+    active_hi = torch.where(has_active, upper, eps_t)
+
+    f_lo = active_lo * torch.log(active_lo)
+    f_hi = active_hi * torch.log(active_hi)
+
+    active_min = torch.minimum(f_lo, f_hi)
+    active_max = torch.maximum(f_lo, f_hi)
+    hits_entropy_min = has_active & (active_lo <= one_over_e) & (active_hi >= one_over_e)
+    active_min = torch.where(hits_entropy_min, neg_one_over_e, active_min)
+
+    includes_zero_branch = lower <= eps_t
+    out_lo = torch.where(
+        has_active,
+        torch.minimum(active_min, torch.where(includes_zero_branch, zeros, active_min)),
+        zeros,
+    )
+    out_hi = torch.where(
+        has_active,
+        torch.maximum(active_max, torch.where(includes_zero_branch, zeros, active_max)),
+        zeros,
+    )
+    return out_lo, out_hi
+
+
 def _reciprocal_bounds(lower: torch.Tensor, upper: torch.Tensor):
     neg_inf = torch.full_like(lower, float("-inf"))
     pos_inf = torch.full_like(upper, float("inf"))
@@ -793,8 +920,19 @@ def create_mc_tuple(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor) 
         upper = upper.unsqueeze(0)
         x0 = x0.unsqueeze(0)
 
-    _, n = lower.shape
-    out = []
-    for i in range(n):
-        out.append(McCormickTensor.variable(lower=lower[:, i], upper=upper[:, i], x0=x0[:, i], index=i, n=n))
-    return tuple(out)
+    if lower.shape != upper.shape or lower.shape != x0.shape:
+        raise ValueError(
+            "lower, upper, and x0 must have matching shapes in create_mc_tuple"
+        )
+
+    n = lower.shape[-1]
+    return tuple(
+        McCormickTensor.variable(
+            lower=lower[..., i],
+            upper=upper[..., i],
+            x0=x0[..., i],
+            index=i,
+            n=n,
+        )
+        for i in range(n)
+    )

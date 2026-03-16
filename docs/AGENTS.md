@@ -15,6 +15,7 @@ And this be how the code works now, not how it yet might be:
 - branch-and-bound orchestration in [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py), to steer the search about
 - shared pruning, splitting, sampling, constraint bundling, and local-search hands in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py), a common chart
 - a runnable entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py), the voyage’s starting part
+- a comparison matey in [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py), to check the optimizer against PyCalphad true
 
 This scroll exists to guide coding agents by the code that’s here today,
 Not some imagined future hull that’s still far off away.
@@ -32,6 +33,9 @@ Not some imagined future hull that’s still far off away.
 
 - [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py)
   Configures one optimization run: database path, phases, composition mark, thermodynamic state, tolerances, split settings, McCormick cut-point count, top-box count, and point-sampling count with a simple `--tdb-path` runtime override.
+
+- [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py)
+  Reuses the shared setup from `main.py`, runs the same optimization path, then compares the result against a matching PyCalphad equilibrium with projection and constraint diagnostics in tow.
 
 - [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
   Builds fixed-`T,P` symbolic Gibbs expressions from pycalphad with care, eliminates solvable equalities symbolically, and compiles reduced torch callables there.
@@ -162,7 +166,9 @@ The next voyage be input-file compatibility, so `main.py` may read a human-frien
 - The repository supports both interval arithmetic and McCormick relaxations on the same sea-lane.
 - The branch-and-bound route currently uses McCormick lower bounds for pruning with its chain.
 - Constraint evaluation is batched through a single lambdified callable in `build_constraint_bundle`, neat and plain.
+- In McCormick mode, each active box now carries one certified affine lower cut and reuses it only on subset child boxes, keeping the active-set lower bound monotone as boxes refine.
 - `main.py` is still configured as a concrete experiment script with a light CLI veneer, not a full configuration-driven command machine.
+- `comparison.py` now follows the same configuration surface as `main.py`, so TDB path resolution, bound-method selection, and the core run constants stay in one place.
 - The next planned step be readable input-file configuration so experiment parameters need not live only as Python constants in the main routine.
 
 ## Safe Change Patterns
@@ -184,7 +190,7 @@ The next voyage be input-file compatibility, so `main.py` may read a human-frien
 
 - Run:
 ```bash
-python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/comparison.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
 - When numerical behavior changes, also run:

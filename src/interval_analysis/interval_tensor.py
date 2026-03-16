@@ -42,6 +42,7 @@ class IntervalTensor:
         upper: torch.Tensor,
         *,
         piecewise_mask: torch.Tensor | bool | None = None,
+        entropy_source: "IntervalTensor | None" = None,
     ):
         if not isinstance(lower, torch.Tensor) or not isinstance(upper, torch.Tensor):
             raise TypeError("Lower and upper bounds must be PyTorch Tensors.")
@@ -71,6 +72,7 @@ class IntervalTensor:
             self.piecewise_mask = torch.full_like(
                 lower, bool(piecewise_mask), dtype=torch.bool
             )
+        self.entropy_source = entropy_source
     @classmethod
     def __torch_function__(
         cls,
@@ -285,6 +287,20 @@ class IntervalTensor:
     def __mul__(self, other):
 
         if isinstance(other, IntervalTensor):
+            entropy_source = None
+            if other.entropy_source is self:
+                entropy_source = self
+            elif self.entropy_source is other:
+                entropy_source = other
+
+            if entropy_source is not None:
+                lo, hi = IntervalTensor._entropy_piecewise_bounds(
+                    entropy_source.lower, entropy_source.upper
+                )
+                out_piecewise = self._merge_piecewise_mask(other) | torch.ones_like(
+                    lo, dtype=torch.bool
+                )
+                return IntervalTensor(lo, hi, piecewise_mask=out_piecewise)
 
             ll = self.lower * other.lower
             lu = self.lower * other.upper
@@ -661,7 +677,12 @@ class IntervalTensor:
         # Clamp to range to avoid nextafter overshooting.
         out_lo = torch.clamp(out_lo, min=-1.0, max=1.0)
         out_hi = torch.clamp(out_hi, min=-1.0, max=1.0)
-        return IntervalTensor(out_lo, out_hi, piecewise_mask=self.piecewise_mask)
+        return IntervalTensor(
+            out_lo,
+            out_hi,
+            piecewise_mask=self.piecewise_mask,
+            entropy_source=self,
+        )
 
     def cos(self) -> "IntervalTensor":
         lo = self.lower
@@ -907,7 +928,7 @@ class IntervalTensor:
     @implements(torch.log)
     def _torch_log(x: Any, *args, **kwargs):
 
-        return _require_interval(x).log_safe(eps = 1e-15,finite = False)
+        return _require_interval(x).log_safe(eps = 1e-20,finite = True)
 
 
     @implements(torch.sqrt)
@@ -1040,6 +1061,45 @@ class IntervalTensor:
         if isinstance(other, IntervalTensor):
             return _require_interval(other).le(input)
         return NotImplemented
+
+
+    @staticmethod
+    def _entropy_piecewise_bounds(
+        lower: torch.Tensor,
+        upper: torch.Tensor,
+        eps: float = 1e-15,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Tight hull for Piecewise((x*log(x), x>eps), (0, True))."""
+        eps_t = torch.full_like(lower, eps)
+        one_over_e = torch.full_like(lower, 1.0 / math.e)
+        zeros = torch.zeros_like(lower)
+        neg_one_over_e = torch.full_like(lower, -1.0 / math.e)
+
+        has_active = upper > eps_t
+        active_lo = torch.maximum(lower, eps_t)
+        active_hi = torch.where(has_active, upper, eps_t)
+
+        f_lo = active_lo * torch.log(active_lo)
+        f_hi = active_hi * torch.log(active_hi)
+
+        active_min = torch.minimum(f_lo, f_hi)
+        active_max = torch.maximum(f_lo, f_hi)
+        hits_entropy_min = has_active & (active_lo <= one_over_e) & (active_hi >= one_over_e)
+        active_min = torch.where(hits_entropy_min, neg_one_over_e, active_min)
+
+        includes_zero_branch = lower <= eps_t
+        out_lo = torch.where(
+            has_active,
+            torch.minimum(active_min, torch.where(includes_zero_branch, zeros, active_min)),
+            zeros,
+        )
+        out_hi = torch.where(
+            has_active,
+            torch.maximum(active_max, torch.where(includes_zero_branch, zeros, active_max)),
+            zeros,
+        )
+        return IntervalTensor._down(out_lo), IntervalTensor._up(out_hi)
+
     _TORCH_DISPATCH: Dict[Callable[...,Any],Callable[...,Any]] = {torch.abs:_torch_abs,
                                                                   torch.sin:_torch_sin,
                                                                   torch.cos:_torch_cos,
