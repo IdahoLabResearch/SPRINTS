@@ -1,5 +1,6 @@
 """Shared numerical utilities for interval and constrained optimization."""
 
+import warnings
 import torch
 from interval_analysis import IntervalTensor
 from mccormick.mccormick import McCormickTensor, create_mc_tuple
@@ -830,6 +831,21 @@ def stack_symbolic_outputs(values, x):
     return torch.stack(normalized, dim=0)
 
 
+def _select_interval_columns(
+    values: IntervalTensor,
+    keep_mask: torch.Tensor,
+) -> IntervalTensor:
+    """Filter an IntervalTensor whose box axis is the trailing dimension."""
+    piecewise_mask = None
+    if isinstance(values.piecewise_mask, torch.Tensor):
+        piecewise_mask = values.piecewise_mask[..., keep_mask]
+    return IntervalTensor(
+        values.lower[..., keep_mask],
+        values.upper[..., keep_mask],
+        piecewise_mask=piecewise_mask,
+    )
+
+
 def build_constraint_dependency_mask(
     constraint_map,
     dim: int,
@@ -882,6 +898,153 @@ def _aligned_constraint_dependency_mask(
     return aligned_mask
 
 
+def _extract_affine_constraint_data(
+    constraint_exprs,
+    symbols,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract numeric affine inequalities `A x + b <= 0` from symbolic constraints."""
+    rows = []
+    biases = []
+    for expr in constraint_exprs:
+        try:
+            poly = sp.Poly(sp.expand(expr), *symbols)
+        except sp.PolynomialError:
+            continue
+        if poly.total_degree() > 1:
+            continue
+
+        coeff_row = []
+        for symbol in symbols:
+            coeff = sp.simplify(poly.coeff_monomial(symbol))
+            if coeff.free_symbols:
+                coeff_row = []
+                break
+            coeff_row.append(float(sp.N(coeff)))
+        if not coeff_row:
+            continue
+
+        bias = sp.simplify(poly.coeff_monomial(1))
+        if bias.free_symbols:
+            continue
+        rows.append(coeff_row)
+        biases.append(float(sp.N(bias)))
+
+    if not rows:
+        return (
+            torch.empty((0, len(symbols)), dtype=torch.float64),
+            torch.empty((0,), dtype=torch.float64),
+        )
+    return (
+        torch.tensor(rows, dtype=torch.float64),
+        torch.tensor(biases, dtype=torch.float64),
+    )
+
+
+def tighten_boxes_via_constraints(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    constraints: Callable | None,
+    *,
+    passes: int = 2,
+    return_keep_mask: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tighten boxes using certified affine inequality propagation."""
+    if (
+        constraints is None
+        or passes <= 0
+        or len(lower) == 0
+        or not hasattr(constraints, "affine_a")
+        or constraints.affine_a.numel() == 0
+    ):
+        keep_mask = torch.ones(len(lower), dtype=torch.bool, device=lower.device)
+        if return_keep_mask:
+            return lower, upper, keep_mask
+        return lower, upper
+
+    coeffs = constraints.affine_a.to(device=lower.device, dtype=lower.dtype)
+    bias = constraints.affine_b.to(device=lower.device, dtype=lower.dtype)
+    tightened_lower = lower.clone()
+    tightened_upper = upper.clone()
+    keep_mask = torch.ones(len(lower), dtype=torch.bool, device=lower.device)
+
+    for _ in range(int(passes)):
+        if not bool(torch.any(keep_mask)):
+            break
+
+        active_lower = tightened_lower[keep_mask]
+        active_upper = tightened_upper[keep_mask]
+        coeff_batch = coeffs.unsqueeze(0)
+        selected_points = torch.where(
+            coeff_batch >= 0,
+            active_lower.unsqueeze(1),
+            active_upper.unsqueeze(1),
+        )
+        min_lhs = (coeff_batch * selected_points).sum(dim=-1) + bias.unsqueeze(0)
+        active_keep = torch.all(min_lhs <= 0, dim=1)
+
+        keep_indices = torch.nonzero(keep_mask, as_tuple=False).flatten()
+        if not bool(torch.all(active_keep)):
+            keep_mask[keep_indices[~active_keep]] = False
+        if not bool(torch.any(active_keep)):
+            break
+
+        feasible_lower = active_lower[active_keep]
+        feasible_upper = active_upper[active_keep]
+        feasible_indices = keep_indices[active_keep]
+
+        coeff_batch = coeffs.unsqueeze(0)
+        selected_points = torch.where(
+            coeff_batch >= 0,
+            feasible_lower.unsqueeze(1),
+            feasible_upper.unsqueeze(1),
+        )
+        total_min = (coeff_batch * selected_points).sum(dim=-1, keepdim=True)
+        rest_min = total_min - coeff_batch * selected_points
+
+        denom = coeff_batch
+        safe_denom = torch.where(
+            denom == 0,
+            torch.ones_like(denom),
+            denom,
+        )
+        rhs = (-bias.view(1, -1, 1) - rest_min) / safe_denom
+
+        pos_mask = coeff_batch > 0
+        neg_mask = coeff_batch < 0
+        upper_candidates = torch.where(
+            pos_mask,
+            rhs,
+            torch.full_like(rhs, torch.inf),
+        ).amin(dim=1)
+        lower_candidates = torch.where(
+            neg_mask,
+            rhs,
+            torch.full_like(rhs, -torch.inf),
+        ).amax(dim=1)
+
+        tightened_lower[feasible_indices] = torch.maximum(
+            tightened_lower[feasible_indices],
+            lower_candidates,
+        )
+        tightened_upper[feasible_indices] = torch.minimum(
+            tightened_upper[feasible_indices],
+            upper_candidates,
+        )
+
+        feasible_boxes = torch.all(
+            tightened_lower[feasible_indices] <= tightened_upper[feasible_indices],
+            dim=1,
+        )
+        if not bool(torch.all(feasible_boxes)):
+            keep_mask[feasible_indices[~feasible_boxes]] = False
+
+    kept_lower = tightened_lower[keep_mask]
+    kept_upper = tightened_upper[keep_mask]
+    if return_keep_mask:
+        return kept_lower, kept_upper, keep_mask
+    return kept_lower, kept_upper
+
+
 def rule_out_domains(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -912,27 +1075,37 @@ def rule_out_domains(
     if consts is not None:
         keep &= torch.all(consts.lower <= 0, dim=0)
 
-    if grad_fn is not None and mins is not None and maxes is not None:
-        grads = grad_fn(*box_tuple)
+    if grad_fn is not None and mins is not None and maxes is not None and bool(torch.any(keep)):
+        grad_lower = lower[keep]
+        grad_upper = upper[keep]
+        grad_box_tuple = create_tensor_tuple(grad_lower, grad_upper)
+        grads = grad_fn(*grad_box_tuple)
         deriv_nonzero = ((grads.lower > 0) | (grads.upper < 0)).transpose(0, 1)
-        interior = (lower > mins.unsqueeze(0)) & (upper < maxes.unsqueeze(0))
+        interior = (grad_lower > mins.unsqueeze(0)) & (grad_upper < maxes.unsqueeze(0))
 
         if consts is None:
-            slack_by_var = torch.ones((num_boxes, dim), dtype=torch.bool, device=device)
+            slack_by_var = torch.ones(
+                (len(grad_lower), dim), dtype=torch.bool, device=device
+            )
         else:
+            active_consts = _select_interval_columns(consts, keep)
             dependency_mask = _aligned_constraint_dependency_mask(
                 constraint_dependency_mask,
                 dim,
-                consts.upper.shape[0],
+                active_consts.upper.shape[0],
                 device,
             )
-            const_slack = (consts.upper < 0).transpose(0, 1).unsqueeze(1)
+            const_slack = (active_consts.upper < 0).transpose(0, 1).unsqueeze(1)
             slack_by_var = torch.all(
                 const_slack | ~dependency_mask.unsqueeze(0),
                 dim=2,
             )
 
-        keep &= ~torch.any(slack_by_var & interior & deriv_nonzero, dim=1)
+        keep_indices = torch.nonzero(keep, as_tuple=False).flatten()
+        keep[keep_indices] = ~torch.any(
+            slack_by_var & interior & deriv_nonzero,
+            dim=1,
+        )
 
     kept_lower = lower[keep]
     kept_upper = upper[keep]
@@ -961,17 +1134,20 @@ def build_domain_pruner(
         return_keep_mask=return_keep_mask,
     )
 
-def convergence_diameter(A,B,epsilon):
-    """Check convergence via the global coordinate-wise diameter of active boxes."""
+def convergence_width(A, B, epsilon):
+    """Check convergence via the global active-set width of each variable."""
+    if len(A) == 0:
+        return True
+    min_per_var = torch.min(A, dim=0).values
+    max_per_var = torch.max(B, dim=0).values
+    widths = torch.abs(max_per_var - min_per_var)
+    print(widths)
+    return bool(torch.all(widths <= epsilon))
 
-    # Global possible range per variable across all active boxes.
-    min_possible = torch.min(A, dim=0).values
-    max_possible = torch.max(B, dim=0).values
 
-    ranges = torch.abs(max_possible - min_possible)
-
-    # Converged when every variable's global range is within epsilon.
-    return bool(torch.max(ranges) < epsilon)
+def convergence_diameter(A, B, epsilon):
+    """Backward-compatible alias for width-based convergence."""
+    return convergence_width(A, B, epsilon)
 
 def convergence_eps(GUB,M,epsilon):
     """Check convergence by comparing incumbent and best lower bound."""
@@ -1125,6 +1301,7 @@ def feasibility_via_points(
     interval_cost: Callable,
     npoints: int = 3000000,
     max_constraint_violation: float = 0.0,
+    point_chunk_size: int | None = None,
 ):
     """Sample candidate points in boxes and return the best feasible incumbent found."""
     if isinstance(lower, IntervalTensor):
@@ -1135,41 +1312,472 @@ def feasibility_via_points(
         raise ValueError("upper must be provided when lower is not an IntervalTensor")
 
     num_domains, dim = lower.shape
-    points = torch.rand((num_domains, npoints, dim), dtype=lower.dtype, device=lower.device)
-    points = lower[:, None, :] + points * (upper - lower)[:, None, :]
-    points_flat = points.reshape(num_domains * npoints, dim)
+    total_points = int(npoints)
+    if total_points < 1:
+        raise ValueError(f"npoints must be >= 1, got {npoints}")
 
-    costs = interval_cost(points_flat.T)
+    chunk_size = total_points if point_chunk_size is None else int(point_chunk_size)
+    if chunk_size < 1:
+        raise ValueError(
+            f"point_chunk_size must be >= 1 when provided, got {point_chunk_size}"
+        )
 
-    values = stack_constraint_values(constraints, points_flat.T)
+    widths = upper - lower
+    samples_per_domain = total_points
+    total_samples = num_domains * samples_per_domain
+    best_point = None
+    best_value = None
 
-    tol = torch.as_tensor(
-        max_constraint_violation, dtype=values.dtype, device=values.device
-    )
-    feasible_mask = torch.all(values <= tol, dim=0)
+    for start in range(0, total_samples, chunk_size):
+        current_chunk = min(chunk_size, total_samples - start)
+        flat_indices = torch.arange(
+            start,
+            start + current_chunk,
+            device=lower.device,
+        )
+        domain_idx = torch.div(
+            flat_indices,
+            samples_per_domain,
+            rounding_mode="floor",
+        )
+        points = torch.rand(
+            (current_chunk, dim),
+            dtype=lower.dtype,
+            device=lower.device,
+        )
+        points_flat = lower[domain_idx] + points * widths[domain_idx]
 
-    feasible_points = points_flat[feasible_mask]
-    if len(feasible_points) == 0:
+        costs = interval_cost(points_flat.T)
+        values = stack_constraint_values(constraints, points_flat.T)
+
+        tol = torch.as_tensor(
+            max_constraint_violation, dtype=values.dtype, device=values.device
+        )
+        feasible_mask = torch.all(values <= tol, dim=0)
+        if not bool(torch.any(feasible_mask)):
+            continue
+
+        feasible_costs = costs[feasible_mask]
+        feasible_points = points_flat[feasible_mask]
+        chunk_best_idx = feasible_costs.argmin(dim=0)
+        chunk_best_value = feasible_costs[chunk_best_idx]
+        if best_value is None or bool(chunk_best_value < best_value):
+            best_value = chunk_best_value
+            best_point = feasible_points[chunk_best_idx]
+
+    if best_point is None:
         return -1
-
-    _, best_idx = costs[feasible_mask].min(dim=0)
-    return feasible_points[best_idx]
+    return best_point
 
 def evaluate_affine_lower_bounds(
     cut_a: torch.Tensor,
     cut_b: torch.Tensor,
     lower: torch.Tensor,
     upper: torch.Tensor,
+    cut_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Evaluate affine lower cuts over a batch of boxes."""
     if len(lower) == 0:
+        if cut_a.ndim == 3:
+            return torch.empty((0,), dtype=lower.dtype, device=lower.device)
         return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+
+    if cut_a.ndim == 2:
+        return McCormickTensor._affine_min_over_box(cut_a, cut_b, lower, upper)
+
+    if cut_a.ndim != 3:
+        raise ValueError(
+            f"cut_a must have rank 2 or 3, got shape {tuple(cut_a.shape)}"
+        )
+
+    if lower.ndim == 2:
+        lower = lower.unsqueeze(1)
+        upper = upper.unsqueeze(1)
+    candidate_bounds = McCormickTensor._affine_min_over_box(cut_a, cut_b, lower, upper)
+    if cut_mask is None:
+        return candidate_bounds.max(dim=1).values
+
+    neg_inf = torch.full_like(candidate_bounds, -torch.inf)
+    masked_bounds = torch.where(cut_mask, candidate_bounds, neg_inf)
+    return masked_bounds.max(dim=1).values
+
+
+def evaluate_affine_cut_candidates(
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate each affine cut over its aligned box batch."""
+    if len(lower) == 0:
+        if cut_a.ndim == 3:
+            return torch.empty(
+                (0, cut_a.shape[1]), dtype=lower.dtype, device=lower.device
+            )
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+
+    if cut_a.ndim == 2:
+        return McCormickTensor._affine_min_over_box(cut_a, cut_b, lower, upper)
+    if cut_a.ndim != 3:
+        raise ValueError(
+            f"cut_a must have rank 2 or 3, got shape {tuple(cut_a.shape)}"
+        )
+    if lower.ndim == 2:
+        lower = lower.unsqueeze(1)
+        upper = upper.unsqueeze(1)
     return McCormickTensor._affine_min_over_box(cut_a, cut_b, lower, upper)
 
 
 def bound_tolerance(reference: torch.Tensor) -> float:
     """Return a conservative dtype-scaled tolerance for bound invariants."""
     return 100.0 * torch.finfo(reference.dtype).eps
+
+
+def _sanitize_mc_cut_candidates(
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    cut_lb: torch.Tensor,
+    fallback_lb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Replace non-finite McCormick affine cuts with constant certified cuts."""
+    invalid_cut = ~torch.isfinite(cut_lb)
+    invalid_cut = invalid_cut | torch.any(~torch.isfinite(cut_a), dim=-1)
+    invalid_cut = invalid_cut | ~torch.isfinite(cut_b)
+    if not bool(torch.any(invalid_cut)):
+        return cut_a, cut_b, cut_lb
+
+    zero_a = torch.zeros_like(cut_a)
+    fallback_b = fallback_lb
+    safe_cut_a = torch.where(invalid_cut.unsqueeze(-1), zero_a, cut_a)
+    safe_cut_b = torch.where(invalid_cut, fallback_b, cut_b)
+    safe_cut_lb = torch.where(invalid_cut, fallback_lb, cut_lb)
+    return safe_cut_a, safe_cut_b, safe_cut_lb
+
+
+def _normalize_cut_bundle(
+    cut_a: torch.Tensor | None,
+    cut_b: torch.Tensor | None,
+    cut_mask: torch.Tensor | None,
+    *,
+    batch_size: int,
+    dim: int,
+    dtype,
+    device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Normalize optional affine state into a `(N, K, d)` bundle layout."""
+    if cut_a is None or cut_b is None:
+        return (
+            torch.empty((batch_size, 0, dim), dtype=dtype, device=device),
+            torch.empty((batch_size, 0), dtype=dtype, device=device),
+            torch.empty((batch_size, 0), dtype=torch.bool, device=device),
+        )
+
+    if cut_a.ndim == 2:
+        cut_a = cut_a.unsqueeze(1)
+    if cut_b.ndim == 1:
+        cut_b = cut_b.unsqueeze(1)
+    if cut_a.ndim != 3 or cut_b.ndim != 2:
+        raise ValueError(
+            "Affine bundle state must have shapes `(N, K, d)` / `(N, K)` or "
+            f"`(N, d)` / `(N,)`, got {tuple(cut_a.shape)} and {tuple(cut_b.shape)}."
+        )
+    if cut_a.shape[0] != batch_size or cut_b.shape[0] != batch_size:
+        raise ValueError(
+            "Affine bundle state must align with the box batch size. Got "
+            f"{cut_a.shape[0]} and {cut_b.shape[0]} for batch size {batch_size}."
+        )
+    if cut_a.shape[-1] != dim:
+        raise ValueError(
+            f"Affine bundle dimension mismatch: expected {dim}, got {cut_a.shape[-1]}."
+        )
+
+    normalized_a = cut_a.to(device=device, dtype=dtype)
+    normalized_b = cut_b.to(device=device, dtype=dtype)
+    if cut_mask is None:
+        normalized_mask = torch.ones_like(normalized_b, dtype=torch.bool, device=device)
+    else:
+        if cut_mask.ndim == 1:
+            cut_mask = cut_mask.unsqueeze(1)
+        normalized_mask = cut_mask.to(device=device, dtype=torch.bool)
+        if normalized_mask.shape != normalized_b.shape:
+            raise ValueError(
+                "cut_mask must match cut_b after normalization. Got "
+                f"{tuple(normalized_mask.shape)} and {tuple(normalized_b.shape)}."
+            )
+    return normalized_a, normalized_b, normalized_mask
+
+
+def _constant_cut_bundle(
+    bounds: torch.Tensor,
+    dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Create one constant affine cut per box."""
+    if bounds.ndim == 1:
+        bounds = bounds.unsqueeze(1)
+    zero_a = torch.zeros(
+        (*bounds.shape, dim),
+        dtype=bounds.dtype,
+        device=bounds.device,
+    )
+    cut_mask = torch.ones_like(bounds, dtype=torch.bool, device=bounds.device)
+    return zero_a, bounds, cut_mask
+
+
+def _gather_cut_bundle(
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    cut_mask: torch.Tensor,
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather bundle members along the cut axis."""
+    gather_idx = indices.unsqueeze(-1).expand(-1, -1, cut_a.shape[-1])
+    return (
+        torch.gather(cut_a, 1, gather_idx),
+        torch.gather(cut_b, 1, indices),
+        torch.gather(cut_mask, 1, indices),
+    )
+
+
+def _build_mc_anchor_policy(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    num_cut_points: int,
+) -> torch.Tensor:
+    """Build a deterministic mixed anchor set for McCormick bundles."""
+    if len(lower) == 0:
+        return torch.empty((0, 0, lower.shape[1]), dtype=lower.dtype, device=lower.device)
+
+    midpoint = (lower + upper) / 2
+    widths = upper - lower
+    anchors = [midpoint.unsqueeze(1)]
+
+    diag_points = max(int(num_cut_points), 2)
+    alphas = torch.linspace(
+        0.0,
+        1.0,
+        steps=diag_points,
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    diagonal = lower[:, None, :] + alphas[None, :, None] * widths[:, None, :]
+    anchors.append(diagonal)
+
+    num_face_dims = min(3, lower.shape[1])
+    if num_face_dims > 0:
+        widest_dims = widths.topk(k=num_face_dims, dim=1).indices
+        fractions = torch.tensor(
+            [0.25, 0.5, 0.75],
+            dtype=lower.dtype,
+            device=lower.device,
+        )
+        for rank in range(num_face_dims):
+            dim_idx = widest_dims[:, rank]
+            dim_lower = lower.gather(1, dim_idx.unsqueeze(1))
+            dim_width = widths.gather(1, dim_idx.unsqueeze(1))
+            for frac in fractions:
+                anchor = midpoint.clone()
+                anchor.scatter_(
+                    1,
+                    dim_idx.unsqueeze(1),
+                    dim_lower + frac * dim_width,
+                )
+                anchors.append(anchor.unsqueeze(1))
+
+    return torch.cat(anchors, dim=1)
+
+
+def _extract_hybrid_lower_bound_terms(
+    sp_function,
+    sp_symbols,
+) -> list[tuple[str, float, int | None, int | None]] | None:
+    """Extract a narrow Gibbs-oriented additive structure when available."""
+    if sp_function is None or sp_symbols is None:
+        return None
+
+    symbol_to_index = {symbol: idx for idx, symbol in enumerate(sp_symbols)}
+    terms = []
+    expanded = sp.expand(sp_function)
+    for raw_term in sp.Add.make_args(expanded):
+        coeff, factors = raw_term.as_coeff_mul()
+        coeff = sp.simplify(coeff)
+        if coeff.free_symbols:
+            return None
+        coeff_value = float(sp.N(coeff))
+
+        symbol_factors = []
+        log_symbol = None
+        unsupported = False
+        for factor in factors:
+            simplified = sp.simplify(factor)
+            if simplified == 1:
+                continue
+            if simplified in symbol_to_index:
+                symbol_factors.append(symbol_to_index[simplified])
+                continue
+            if (
+                simplified.func == sp.log
+                and len(simplified.args) == 1
+                and simplified.args[0] in symbol_to_index
+            ):
+                log_index = symbol_to_index[simplified.args[0]]
+                if log_symbol is not None:
+                    unsupported = True
+                    break
+                log_symbol = log_index
+                continue
+            unsupported = True
+            break
+
+        if unsupported:
+            return None
+        if not symbol_factors and log_symbol is None:
+            terms.append(("constant", coeff_value, None, None))
+            continue
+        if len(symbol_factors) == 1 and log_symbol is None:
+            terms.append(("linear", coeff_value, symbol_factors[0], None))
+            continue
+        if len(symbol_factors) == 2 and log_symbol is None:
+            i, j = symbol_factors
+            if i == j:
+                return None
+            if i > j:
+                i, j = j, i
+            terms.append(("bilinear", coeff_value, i, j))
+            continue
+        if len(symbol_factors) == 1 and log_symbol == symbol_factors[0]:
+            if coeff_value <= 0:
+                return None
+            terms.append(("entropy", coeff_value, symbol_factors[0], None))
+            continue
+        return None
+
+    return terms
+
+
+def objective_supports_certified_mccormick(
+    sp_function,
+    _sp_symbols=None,
+) -> bool:
+    """Return whether the symbolic objective stays inside the certified McCormick subset.
+
+    The current fail-closed policy is intentionally narrow: unresolved symbolic
+    ``Piecewise`` is treated as unsafe for optimizer-facing certified McCormick
+    bounds and falls back to interval bounds instead.
+    """
+    if sp_function is None or _sp_symbols is None:
+        return True
+    return len(sp_function.atoms(sp.Piecewise)) == 0
+
+
+def _build_hybrid_lower_bound_bundle(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    anchors: torch.Tensor,
+    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Build Gibbs-aware affine cuts when the symbolic structure is supported."""
+    if hybrid_terms is None or len(lower) == 0:
+        return None
+
+    num_boxes, num_anchors, dim = anchors.shape
+    cut_a = torch.zeros(
+        (num_boxes, num_anchors, dim),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    cut_b = torch.zeros(
+        (num_boxes, num_anchors),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    tiny = torch.finfo(lower.dtype).tiny
+
+    for kind, coeff, i, j in hybrid_terms:
+        coeff_t = torch.as_tensor(coeff, dtype=lower.dtype, device=lower.device)
+        if kind == "constant":
+            cut_b = cut_b + coeff_t
+            continue
+        if kind == "linear":
+            cut_a[:, :, i] = cut_a[:, :, i] + coeff_t
+            continue
+        if kind == "entropy":
+            x0 = anchors[:, :, i].clamp_min(tiny)
+            slope = coeff_t * (torch.log(x0) + 1.0)
+            intercept = coeff_t * x0 * torch.log(x0) - slope * x0
+            cut_a[:, :, i] = cut_a[:, :, i] + slope
+            cut_b = cut_b + intercept
+            continue
+        if kind != "bilinear":
+            return None
+
+        x_lo = lower[:, i]
+        x_hi = upper[:, i]
+        y_lo = lower[:, j]
+        y_hi = upper[:, j]
+
+        plane1_a = torch.zeros((num_boxes, dim), dtype=lower.dtype, device=lower.device)
+        plane2_a = torch.zeros((num_boxes, dim), dtype=lower.dtype, device=lower.device)
+        if coeff >= 0:
+            plane1_a[:, i] = coeff_t * y_lo
+            plane1_a[:, j] = coeff_t * x_lo
+            plane1_b = -coeff_t * x_lo * y_lo
+            plane2_a[:, i] = coeff_t * y_hi
+            plane2_a[:, j] = coeff_t * x_hi
+            plane2_b = -coeff_t * x_hi * y_hi
+        else:
+            plane1_a[:, i] = coeff_t * y_lo
+            plane1_a[:, j] = coeff_t * x_hi
+            plane1_b = -coeff_t * x_hi * y_lo
+            plane2_a[:, i] = coeff_t * y_hi
+            plane2_a[:, j] = coeff_t * x_lo
+            plane2_b = -coeff_t * x_lo * y_hi
+
+        plane1_lb = evaluate_affine_lower_bounds(plane1_a, plane1_b, lower, upper)
+        plane2_lb = evaluate_affine_lower_bounds(plane2_a, plane2_b, lower, upper)
+        use_plane2 = plane2_lb > plane1_lb
+        term_a = torch.where(use_plane2.unsqueeze(-1), plane2_a, plane1_a)
+        term_b = torch.where(use_plane2, plane2_b, plane1_b)
+
+        cut_a = cut_a + term_a.unsqueeze(1)
+        cut_b = cut_b + term_b.unsqueeze(1)
+
+    cut_mask = torch.ones_like(cut_b, dtype=torch.bool, device=cut_b.device)
+    return cut_a, cut_b, cut_mask
+
+
+def _prune_cut_bundle(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    cut_mask: torch.Tensor,
+    *,
+    mc_bundle_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Keep the best certified affine cuts for each box."""
+    if cut_a.shape[1] == 0:
+        raise ValueError("Cannot prune an empty McCormick cut bundle.")
+
+    candidate_lb = evaluate_affine_cut_candidates(cut_a, cut_b, lower, upper)
+    valid_mask = cut_mask & torch.isfinite(candidate_lb)
+    valid_mask = valid_mask & torch.isfinite(cut_b)
+    valid_mask = valid_mask & torch.all(torch.isfinite(cut_a), dim=-1)
+
+    masked_lb = torch.where(
+        valid_mask,
+        candidate_lb,
+        torch.full_like(candidate_lb, -torch.inf),
+    )
+    keep_k = min(max(int(mc_bundle_size), 1), cut_a.shape[1])
+    top_values, top_indices = torch.topk(masked_lb, k=keep_k, dim=1)
+    best_a, best_b, best_mask = _gather_cut_bundle(cut_a, cut_b, valid_mask, top_indices)
+    bounds = torch.where(
+        best_mask,
+        top_values,
+        torch.full_like(top_values, -torch.inf),
+    ).max(dim=1).values
+    return bounds, best_a, best_b, best_mask
 
 
 def validate_child_subset(
@@ -1200,13 +1808,20 @@ def validate_cut_state(
     bounds: torch.Tensor,
     cut_a: torch.Tensor,
     cut_b: torch.Tensor,
+    cut_mask: torch.Tensor,
     tol: float,
 ):
     """Check that each stored affine cut certifies its aligned active-box bound."""
     if len(lower) == 0:
         return
 
-    certified_bounds = evaluate_affine_lower_bounds(cut_a, cut_b, lower, upper)
+    certified_bounds = evaluate_affine_lower_bounds(
+        cut_a,
+        cut_b,
+        lower,
+        upper,
+        cut_mask=cut_mask,
+    )
     if not torch.allclose(bounds, certified_bounds, atol=tol, rtol=0.0):
         max_diff = torch.max(torch.abs(bounds - certified_bounds)).item()
         raise RuntimeError(
@@ -1215,21 +1830,13 @@ def validate_cut_state(
         )
 
 
-def compute_mc_lower_bounds_with_cut_state(
+def compute_mc_lower_bounds_single_cut(
     lower: torch.Tensor,
     upper: torch.Tensor,
     interval_cost: Callable,
     num_cut_points: int = 3,
-    inherited_cut_a: torch.Tensor | None = None,
-    inherited_cut_b: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return McCormick lower bounds together with the winning affine cut.
-
-    Each returned ``(cut_a, cut_b)`` pair certifies the corresponding lower
-    bound on the same box row. Optional inherited cuts may be supplied so a
-    parent-certified affine lower bound can compete with freshly built local
-    cuts on a child box.
-    """
+    """Legacy single-cut McCormick lower bound path retained for comparisons."""
     if len(lower) == 0:
         dim = lower.shape[1] if lower.ndim > 1 else 0
         return (
@@ -1254,32 +1861,116 @@ def compute_mc_lower_bounds_with_cut_state(
     mc_tuple = create_mc_tuple(expanded_lower, expanded_upper, anchors)
     mc_value = interval_cost(mc_tuple)
     (cut_a, cut_b), _ = mc_value.cut_coeffs(anchors)
-    cut_lb = evaluate_affine_lower_bounds(cut_a, cut_b, expanded_lower, expanded_upper)
+    cut_lb = evaluate_affine_cut_candidates(cut_a, cut_b, expanded_lower, expanded_upper)
+    fallback_lb = mc_value.lower
+    cut_a, cut_b, cut_lb = _sanitize_mc_cut_candidates(
+        cut_a,
+        cut_b,
+        cut_lb,
+        fallback_lb,
+    )
 
     best_idx = cut_lb.argmax(dim=1)
     row_idx = torch.arange(len(lower), device=lower.device)
     best_lb = cut_lb[row_idx, best_idx]
     best_cut_a = cut_a[row_idx, best_idx]
     best_cut_b = cut_b[row_idx, best_idx]
+    return best_lb, best_cut_a, best_cut_b
 
-    if inherited_cut_a is None or inherited_cut_b is None:
-        return best_lb, best_cut_a, best_cut_b
 
-    inherited_lb = evaluate_affine_lower_bounds(
-        inherited_cut_a,
-        inherited_cut_b,
+def compute_mc_lower_bounds_with_cut_state(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    num_cut_points: int = 3,
+    mc_bundle_size: int = 8,
+    inherited_cut_a: torch.Tensor | None = None,
+    inherited_cut_b: torch.Tensor | None = None,
+    inherited_cut_mask: torch.Tensor | None = None,
+    use_inherited_cut_bundles: bool = True,
+    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None = None,
+    sp_function=None,
+    sp_symbols=None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return certified McCormick lower bounds together with the retained affine bundle."""
+    if len(lower) == 0:
+        dim = lower.shape[1] if lower.ndim > 1 else 0
+        return (
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+            torch.empty((0, 0, dim), dtype=lower.dtype, device=lower.device),
+            torch.empty((0, 0), dtype=lower.dtype, device=lower.device),
+            torch.empty((0, 0), dtype=torch.bool, device=lower.device),
+        )
+
+    if int(mc_bundle_size) < 1:
+        raise ValueError(f"mc_bundle_size must be >= 1, got {mc_bundle_size}")
+    if not objective_supports_certified_mccormick(sp_function, sp_symbols):
+        interval_bounds = compute_interval_lower_bounds(lower, upper, interval_cost)
+        dim = lower.shape[1]
+        cut_a, cut_b, cut_mask = _constant_cut_bundle(interval_bounds, dim)
+        return interval_bounds, cut_a, cut_b, cut_mask
+    if hybrid_terms is None:
+        hybrid_terms = _extract_hybrid_lower_bound_terms(sp_function, sp_symbols)
+    dim = lower.shape[1]
+    base_anchor = ((lower + upper) / 2).unsqueeze(1)
+    mc_tuple = create_mc_tuple(
+        lower[:, None, :],
+        upper[:, None, :],
+        base_anchor,
+    )
+    mc_value = interval_cost(mc_tuple)
+    fallback_lb = mc_value.lower
+    const_cut_a, const_cut_b, const_cut_mask = _constant_cut_bundle(fallback_lb, dim)
+    candidate_a = const_cut_a
+    candidate_b = const_cut_b
+    candidate_mask = const_cut_mask
+
+    if hybrid_terms is not None:
+        anchors = _build_mc_anchor_policy(lower, upper, num_cut_points=num_cut_points)
+        hybrid_bundle = _build_hybrid_lower_bound_bundle(
+            lower,
+            upper,
+            anchors,
+            hybrid_terms,
+        )
+        if hybrid_bundle is not None:
+            hybrid_a, hybrid_b, hybrid_mask = hybrid_bundle
+            candidate_a = torch.cat((candidate_a, hybrid_a), dim=1)
+            candidate_b = torch.cat((candidate_b, hybrid_b), dim=1)
+            candidate_mask = torch.cat((candidate_mask, hybrid_mask), dim=1)
+
+    if use_inherited_cut_bundles:
+        inherited_a, inherited_b, inherited_mask = _normalize_cut_bundle(
+            inherited_cut_a,
+            inherited_cut_b,
+            inherited_cut_mask,
+            batch_size=len(lower),
+            dim=dim,
+            dtype=lower.dtype,
+            device=lower.device,
+        )
+        if inherited_a.shape[1] > 0:
+            inherited_lb = evaluate_affine_cut_candidates(
+                inherited_a,
+                inherited_b,
+                lower,
+                upper,
+            )
+            inherited_mask = inherited_mask & torch.isfinite(inherited_lb)
+            inherited_mask = inherited_mask & torch.isfinite(inherited_b)
+            inherited_mask = inherited_mask & torch.all(torch.isfinite(inherited_a), dim=-1)
+            candidate_a = torch.cat((candidate_a, inherited_a), dim=1)
+            candidate_b = torch.cat((candidate_b, inherited_b), dim=1)
+            candidate_mask = torch.cat((candidate_mask, inherited_mask), dim=1)
+
+    return _prune_cut_bundle(
         lower,
         upper,
+        candidate_a,
+        candidate_b,
+        candidate_mask,
+        mc_bundle_size=mc_bundle_size,
     )
-    use_inherited = inherited_lb >= best_lb
-    winning_lb = torch.where(use_inherited, inherited_lb, best_lb)
-    winning_cut_a = torch.where(
-        use_inherited.unsqueeze(-1),
-        inherited_cut_a,
-        best_cut_a,
-    )
-    winning_cut_b = torch.where(use_inherited, inherited_cut_b, best_cut_b)
-    return winning_lb, winning_cut_a, winning_cut_b
 
 
 def compute_mc_lower_bounds(
@@ -1287,17 +1978,25 @@ def compute_mc_lower_bounds(
     upper: torch.Tensor,
     interval_cost: Callable,
     num_cut_points: int = 3,
+    mc_bundle_size: int = 8,
+    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None = None,
+    sp_function=None,
+    sp_symbols=None,
 ) -> torch.Tensor:
     """Compute McCormick lower bounds over a batch of boxes.
 
     When ``num_cut_points > 1``, the relaxation is rebuilt at each anchor and
     the resulting valid lower bounds are intersected by taking their maximum.
     """
-    bounds, _, _ = compute_mc_lower_bounds_with_cut_state(
+    bounds, _, _, _ = compute_mc_lower_bounds_with_cut_state(
         lower,
         upper,
         interval_cost,
         num_cut_points=num_cut_points,
+        mc_bundle_size=mc_bundle_size,
+        hybrid_terms=hybrid_terms,
+        sp_function=sp_function,
+        sp_symbols=sp_symbols,
     )
     return bounds
 
@@ -1322,13 +2021,24 @@ def compute_lower_bounds(
     interval_cost: Callable,
     bound_method: str = "mccormick",
     mc_cut_points: int = 3,
+    mc_bundle_size: int = 8,
+    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None = None,
+    sp_function=None,
+    sp_symbols=None,
 ) -> torch.Tensor:
     """Dispatch lower-bound construction between interval and McCormick modes."""
     if bound_method == "interval":
         return compute_interval_lower_bounds(lower, upper, interval_cost)
     if bound_method == "mccormick":
         return compute_mc_lower_bounds(
-            lower, upper, interval_cost, num_cut_points=mc_cut_points
+            lower,
+            upper,
+            interval_cost,
+            num_cut_points=mc_cut_points,
+            mc_bundle_size=mc_bundle_size,
+            hybrid_terms=hybrid_terms,
+            sp_function=sp_function,
+            sp_symbols=sp_symbols,
         )
     raise ValueError(
         f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
@@ -1339,15 +2049,31 @@ def build_lower_bound_fn(
     interval_cost: Callable,
     bound_method: str = "mccormick",
     mc_cut_points: int = 3,
+    mc_bundle_size: int = 8,
+    sp_function=None,
+    sp_symbols=None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Create one reusable lower-bound callable for the optimization loop."""
     if bound_method == "interval":
         return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
     if bound_method == "mccormick":
+        if not objective_supports_certified_mccormick(sp_function, sp_symbols):
+            warnings.warn(
+                "Unresolved symbolic Piecewise prevents certified McCormick "
+                "bounds; falling back to interval lower bounds.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
+        hybrid_terms = _extract_hybrid_lower_bound_terms(sp_function, sp_symbols)
         return partial(
             compute_mc_lower_bounds,
             interval_cost=interval_cost,
             num_cut_points=mc_cut_points,
+            mc_bundle_size=mc_bundle_size,
+            hybrid_terms=hybrid_terms,
+            sp_function=sp_function,
+            sp_symbols=sp_symbols,
         )
     raise ValueError(
         f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
@@ -1418,6 +2144,7 @@ def select_local_min_candidate(
     constraints: Callable | None,
     max_constraint_violation: float,
     npoints: int = 100,
+    point_chunk_size: int | None = None,
 ):
     """Return the best incumbent candidate found inside the selected boxes."""
     if optimizer_rule == "points":
@@ -1428,6 +2155,7 @@ def select_local_min_candidate(
             interval_cost,
             npoints=npoints,
             max_constraint_violation=max_constraint_violation,
+            point_chunk_size=point_chunk_size,
         )
 
     local_best = -1
@@ -1459,11 +2187,15 @@ def get_convergence_checker(convergence_criterion: str, epsilon: float):
             return torch.abs(current_gub - current_lb) / torch.abs(current_gub) < epsilon
 
         return check_convergence
+    if convergence_criterion in {"width", "diameter"}:
+        def check_convergence(current_gub, current_lb, current_lower, current_upper):
+            return convergence_width(current_lower, current_upper, epsilon)
 
-    def check_convergence(current_gub, current_lb, current_lower, current_upper):
-        return convergence_diameter(current_lower, current_upper, epsilon)
-
-    return check_convergence
+        return check_convergence
+    raise ValueError(
+        f"Unsupported convergence_criterion {convergence_criterion!r}. "
+        "Expected 'GUB', 'width', or 'diameter'."
+    )
 
 
 def build_constraint_bundle(problem, symbols, constraint_eps: float):
@@ -1504,5 +2236,11 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
         constraint_map[i] = [
             j for j, expr in enumerate(constraint_exprs) if symbol in expr.free_symbols
         ]
+
+    affine_a, affine_b = _extract_affine_constraint_data(constraint_exprs, symbols)
+    constraints.constraint_exprs = tuple(constraint_exprs)
+    constraints.constraint_symbols = tuple(symbols)
+    constraints.affine_a = affine_a
+    constraints.affine_b = affine_b
 
     return constraints, constraint_exprs, constraint_map

@@ -401,6 +401,7 @@ class McCormickTensor:
 
         definitely_true = cond_lo
         definitely_false = ~cond_hi
+        uncertain = ~(definitely_true | definitely_false)
 
         lo_branch = torch.minimum(self.lower, other_mc.lower)
         hi_branch = torch.maximum(self.upper, other_mc.upper)
@@ -408,20 +409,37 @@ class McCormickTensor:
         hi = torch.where(definitely_true, self.upper, torch.where(definitely_false, other_mc.upper, hi_branch))
 
         x = torch.where(cond_x, self.x, other_mc.x)
-        cv = torch.where(definitely_true, self.cv, torch.where(definitely_false, other_mc.cv, torch.minimum(self.cv, other_mc.cv)))
-        cc = torch.where(definitely_true, self.cc, torch.where(definitely_false, other_mc.cc, torch.maximum(self.cc, other_mc.cc)))
-
         z = torch.zeros_like(self.gcv)
+        cv = torch.where(
+            definitely_true,
+            self.cv,
+            torch.where(definitely_false, other_mc.cv, lo_branch),
+        )
+        cc = torch.where(
+            definitely_true,
+            self.cc,
+            torch.where(definitely_false, other_mc.cc, hi_branch),
+        )
         gcv = torch.where(
             definitely_true.unsqueeze(-1),
             self.gcv,
-            torch.where(definitely_false.unsqueeze(-1), other_mc.gcv, z),
+            torch.where(
+                definitely_false.unsqueeze(-1),
+                other_mc.gcv,
+                z,
+            ),
         )
         gcc = torch.where(
             definitely_true.unsqueeze(-1),
             self.gcc,
-            torch.where(definitely_false.unsqueeze(-1), other_mc.gcc, z),
+            torch.where(
+                definitely_false.unsqueeze(-1),
+                other_mc.gcc,
+                z,
+            ),
         )
+        gcv = torch.where(uncertain.unsqueeze(-1), z, gcv)
+        gcc = torch.where(uncertain.unsqueeze(-1), z, gcc)
         return McCormickTensor(lower=lo, upper=hi, x=x, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
 
     def cut_coeffs(self, x0_vec: torch.Tensor):
