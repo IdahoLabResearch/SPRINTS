@@ -21,6 +21,7 @@ class McCormickTensor:
         gcv: torch.Tensor,
         gcc: torch.Tensor,
         entropy_source: "McCormickTensor | None" = None,
+        x_input: torch.Tensor | None = None,
     ):
         lower = _nan_to_infs(lower, for_lower=True)
         upper = _nan_to_infs(upper, for_lower=False)
@@ -34,6 +35,7 @@ class McCormickTensor:
         self.gcv = _replace_nan_with_reference(gcv, torch.zeros_like(gcv))
         self.gcc = _replace_nan_with_reference(gcc, torch.zeros_like(gcc))
         self.entropy_source = entropy_source
+        self.x_input = None if x_input is None else x_input.to(dtype=self.x.dtype, device=self.x.device)
 
     @property
     def n(self) -> int:
@@ -52,13 +54,13 @@ class McCormickTensor:
         return McCormickTensor(lower=c_t, upper=c_t, x=c_t, cv=c_t, cc=c_t, gcv=z, gcc=z)
 
     @staticmethod
-    def variable(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor, index: int, n: int) -> "McCormickTensor":
+    def variable(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor, index: int, n: int, x_input: torch.Tensor | None = None) -> "McCormickTensor":
         lower = lower.to(dtype=x0.dtype, device=x0.device)
         upper = upper.to(dtype=x0.dtype, device=x0.device)
         x0 = x0.to(dtype=x0.dtype, device=x0.device)
         g = torch.zeros((*x0.shape, n), dtype=x0.dtype, device=x0.device)
         g[..., index] = 1.0
-        return McCormickTensor(lower=lower, upper=upper, x=x0, cv=x0, cc=x0, gcv=g.clone(), gcc=g.clone())
+        return McCormickTensor(lower=lower, upper=upper, x=x0, cv=x0, cc=x0, gcv=g.clone(), gcc=g.clone(), x_input=x_input)
 
     # -------------------------
     # torch dispatch
@@ -97,6 +99,7 @@ class McCormickTensor:
                 cc=self.cc + other.cc,
                 gcv=self.gcv + other.gcv,
                 gcc=self.gcc + other.gcc,
+                x_input=_merge_x_input(self.x_input, other.x_input),
             )
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
@@ -110,6 +113,7 @@ class McCormickTensor:
                 cc=self.cc + t,
                 gcv=self.gcv,
                 gcc=self.gcc,
+                x_input=self.x_input,
             )
         return NotImplemented
 
@@ -125,6 +129,7 @@ class McCormickTensor:
             cc=-self.cv,
             gcv=-self.gcc,
             gcc=-self.gcv,
+            x_input=self.x_input,
         )
 
     def __sub__(self, other):
@@ -139,6 +144,7 @@ class McCormickTensor:
                 cc=self.cc - other.cv,
                 gcv=self.gcv - other.gcc,
                 gcc=self.gcc - other.gcv,
+                x_input=_merge_x_input(self.x_input, other.x_input),
             )
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
@@ -152,6 +158,7 @@ class McCormickTensor:
                 cc=self.cc - t,
                 gcv=self.gcv,
                 gcc=self.gcc,
+                x_input=self.x_input,
             )
         return NotImplemented
 
@@ -168,6 +175,7 @@ class McCormickTensor:
                 cc=t - self.cv,
                 gcv=-self.gcc,
                 gcc=-self.gcv,
+                x_input=self.x_input,
             )
         return NotImplemented
 
@@ -185,14 +193,31 @@ class McCormickTensor:
                 )
                 x_val = _entropy_piecewise_value(entropy_source.x)
                 z = torch.zeros_like(self.gcv)
+                safe = entropy_source.lower > torch.full_like(entropy_source.lower, 1e-15)
+                safe_anchor = torch.clamp(entropy_source.x, min=1e-15)
+                f0 = safe_anchor * torch.log(safe_anchor)
+                fp0 = torch.log(safe_anchor) + 1.0
+                safe_lo = torch.clamp(entropy_source.lower, min=1e-15)
+                safe_hi = torch.clamp(entropy_source.upper, min=1e-15)
+                f_lo = safe_lo * torch.log(safe_lo)
+                f_hi = safe_hi * torch.log(safe_hi)
+                denom = entropy_source.upper - entropy_source.lower
+                m = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
+                base_cc = f_lo + m * (entropy_source.x - entropy_source.lower)
+                base_gcc = m.unsqueeze(-1) * entropy_source.gcc
+                cv = torch.where(safe, f0, lo)
+                cc = torch.where(safe, base_cc, hi)
+                gcv = torch.where(safe.unsqueeze(-1), fp0.unsqueeze(-1) * entropy_source.gcv, z)
+                gcc = torch.where(safe.unsqueeze(-1), base_gcc, z)
                 return McCormickTensor(
                     lower=lo,
                     upper=hi,
                     x=x_val,
-                    cv=lo,
-                    cc=hi,
-                    gcv=z,
-                    gcc=z,
+                    cv=cv,
+                    cc=cc,
+                    gcv=gcv,
+                    gcc=gcc,
+                    x_input=entropy_source.x_input,
                 )
 
             ll = self.lower * other.lower
@@ -225,7 +250,16 @@ class McCormickTensor:
                 yU.unsqueeze(-1) * self.gcc + xL.unsqueeze(-1) * other.gcc,
             )
 
-            return McCormickTensor(lower=lo, upper=hi, x=self.x * other.x, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+            return McCormickTensor(
+                lower=lo,
+                upper=hi,
+                x=self.x * other.x,
+                cv=cv,
+                cc=cc,
+                gcv=gcv,
+                gcc=gcc,
+                x_input=_merge_x_input(self.x_input, other.x_input),
+            )
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
@@ -238,7 +272,7 @@ class McCormickTensor:
             cc = torch.where(nonneg, self.cc * t, self.cv * t)
             gcv = torch.where(nonneg.unsqueeze(-1), self.gcv * t.unsqueeze(-1), self.gcc * t.unsqueeze(-1))
             gcc = torch.where(nonneg.unsqueeze(-1), self.gcc * t.unsqueeze(-1), self.gcv * t.unsqueeze(-1))
-            return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+            return McCormickTensor(lower=lo, upper=hi, x=self.x * t, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=self.x_input)
 
         return NotImplemented
 
@@ -250,14 +284,13 @@ class McCormickTensor:
             return self * torch.reciprocal(other)
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
-            lo, hi = _reciprocal_bounds(t, t)
-            return self * McCormickTensor.constant(1.0, n=self.n, like=self.x)._replace_bounds(lo, hi, 1.0 / t)
+            return self * (1.0 / t)
         return NotImplemented
 
     def __rtruediv__(self, other):
         if isinstance(other, (int, float, torch.Tensor)):
             t = _as_tensor_like(other, self.x)
-            return McCormickTensor.constant(t, n=self.n, like=self.x) * torch.reciprocal(self)
+            return torch.reciprocal(self) * t
         return NotImplemented
 
     def __pow__(self, p):
@@ -265,11 +298,8 @@ class McCormickTensor:
             if p == 0:
                 return McCormickTensor.constant(1.0, n=self.n, like=self.x)
             if p < 0:
-                return torch.reciprocal(self ** (-p))
-            out = self
-            for _ in range(p - 1):
-                out = out * self
-            return out
+                return torch.reciprocal(_mc_int_power(self, -p))
+            return _mc_int_power(self, p)
         if isinstance(p, (float, int)):
             return torch.exp(torch.log(self) * float(p))
         return NotImplemented
@@ -280,20 +310,82 @@ class McCormickTensor:
         crosses_zero = (self.lower <= 0) & (self.upper >= 0)
         lo = torch.where(crosses_zero, torch.zeros_like(self.lower), torch.minimum(abs_l, abs_u))
         hi = torch.maximum(abs_l, abs_u)
+        positive = self.lower >= 0
+        negative = self.upper <= 0
+        secant_slope = torch.where(
+            self.upper == self.lower,
+            torch.zeros_like(self.x),
+            (abs_u - abs_l) / (self.upper - self.lower),
+        )
+        secant_intercept = abs_l - secant_slope * self.lower
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.abs(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+        x_val = torch.abs(self.x)
+        cv = torch.where(positive, self.cv, torch.where(negative, -self.cc, torch.zeros_like(self.x)))
+        cc = torch.where(
+            positive,
+            self.cc,
+            torch.where(negative, -self.cv, secant_slope * self.x + secant_intercept),
+        )
+        gcv = torch.where(
+            positive.unsqueeze(-1),
+            self.gcv,
+            torch.where(negative.unsqueeze(-1), -self.gcc, z),
+        )
+        gcc = torch.where(
+            positive.unsqueeze(-1),
+            self.gcc,
+            torch.where(negative.unsqueeze(-1), -self.gcv, secant_slope.unsqueeze(-1) * self.gcc),
+        )
+        return McCormickTensor(
+            lower=lo,
+            upper=hi,
+            x=x_val,
+            cv=cv,
+            cc=cc,
+            gcv=gcv,
+            gcc=gcc,
+            x_input=self.x_input,
+        )
 
     def floor(self):
         lo = torch.floor(self.lower)
         hi = torch.floor(self.upper)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.floor(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=torch.floor(self.x), cv=lo, cc=hi, gcv=z, gcc=z, x_input=self.x_input)
 
     def tanh(self):
         lo = torch.tanh(self.lower)
         hi = torch.tanh(self.upper)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.tanh(self.x), cv=lo, cc=hi, gcv=z, gcc=z)
+        x_val = torch.tanh(self.x)
+        positive = self.lower >= 0
+        negative = self.upper <= 0
+        deriv_x = 1.0 - x_val * x_val
+
+        secant_slope = torch.where(
+            self.upper == self.lower,
+            deriv_x,
+            (hi - lo) / (self.upper - self.lower),
+        )
+        secant_cv = lo + secant_slope * (self.x - self.lower)
+        secant_cc = secant_cv
+        tangent = x_val
+        tangent_grad_cv = deriv_x.unsqueeze(-1) * self.gcv
+        tangent_grad_cc = deriv_x.unsqueeze(-1) * self.gcc
+
+        cv = torch.where(positive, secant_cv, torch.where(negative, tangent, lo))
+        cc = torch.where(positive, tangent, torch.where(negative, secant_cc, hi))
+        gcv = torch.where(
+            positive.unsqueeze(-1),
+            secant_slope.unsqueeze(-1) * self.gcv,
+            torch.where(negative.unsqueeze(-1), tangent_grad_cv, z),
+        )
+        gcc = torch.where(
+            positive.unsqueeze(-1),
+            tangent_grad_cc,
+            torch.where(negative.unsqueeze(-1), secant_slope.unsqueeze(-1) * self.gcc, z),
+        )
+        return McCormickTensor(lower=lo, upper=hi, x=x_val, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=self.x_input)
 
     def sqrt(self):
         lo_in, hi_in = self.lower, self.upper
@@ -309,9 +401,23 @@ class McCormickTensor:
 
         z = torch.zeros_like(self.gcv)
         safe_x = torch.clamp(self.x, min=0.0)
-        return McCormickTensor(lower=lo, upper=hi, x=torch.sqrt(safe_x), cv=lo, cc=hi, gcv=z, gcc=z)
+        x_val = torch.sqrt(safe_x)
+        secant_slope = torch.where(
+            self.upper == self.lower,
+            torch.where(self.upper > 0, 0.5 / torch.sqrt(torch.clamp(self.upper, min=1e-45)), torch.zeros_like(self.upper)),
+            (sqrt_hi - sqrt_lo) / torch.clamp(self.upper - self.lower, min=torch.finfo(self.x.dtype).tiny),
+        )
+        secant_cv = sqrt_lo + secant_slope * (self.x - self.lower)
+        tangent_anchor = torch.where(safe_x > 0, safe_x, torch.clamp(self.upper, min=1e-45))
+        tangent_slope = 0.5 / torch.sqrt(torch.clamp(tangent_anchor, min=1e-45))
+        tangent_cc = torch.sqrt(tangent_anchor) + tangent_slope * (self.x - tangent_anchor)
+        cv = torch.where(safe, secant_cv, lo)
+        cc = torch.where(safe, tangent_cc, hi)
+        gcv = torch.where(safe.unsqueeze(-1), secant_slope.unsqueeze(-1) * self.gcv, z)
+        gcc = torch.where(safe.unsqueeze(-1), tangent_slope.unsqueeze(-1) * self.gcc, z)
+        return McCormickTensor(lower=lo, upper=hi, x=x_val, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=self.x_input)
 
-    def log_safe(self, eps: float = 1e-20) -> "McCormickTensor":
+    def log_safe(self, eps: float = 1e-15) -> "McCormickTensor":
         """Finite-safe log enclosure with provenance for entropy-term tightening."""
         lo_in, hi_in = self.lower, self.upper
         eps_t = torch.full_like(lo_in, eps)
@@ -353,6 +459,7 @@ class McCormickTensor:
             gcv=gcv,
             gcc=gcc,
             entropy_source=self,
+            x_input=self.x_input,
         )
 
     def lt(self, other):
@@ -361,7 +468,7 @@ class McCormickTensor:
         hi = (self.lower < o.upper).to(self.x.dtype)
         xv = (self.x < o.x).to(self.x.dtype)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z, x_input=_merge_x_input(self.x_input, o.x_input))
 
     def gt(self, other):
         o = _as_mc_like(other, like=self)
@@ -369,7 +476,7 @@ class McCormickTensor:
         hi = (self.upper > o.lower).to(self.x.dtype)
         xv = (self.x > o.x).to(self.x.dtype)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z, x_input=_merge_x_input(self.x_input, o.x_input))
 
     def le(self, other):
         o = _as_mc_like(other, like=self)
@@ -377,7 +484,7 @@ class McCormickTensor:
         hi = (self.lower <= o.upper).to(self.x.dtype)
         xv = (self.x <= o.x).to(self.x.dtype)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z, x_input=_merge_x_input(self.x_input, o.x_input))
 
     def ge(self, other):
         o = _as_mc_like(other, like=self)
@@ -385,7 +492,7 @@ class McCormickTensor:
         hi = (self.upper >= o.lower).to(self.x.dtype)
         xv = (self.x >= o.x).to(self.x.dtype)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z, x_input=_merge_x_input(self.x_input, o.x_input))
 
     def logical_and(self, other):
         o = _as_mc_like(other, like=self)
@@ -393,7 +500,7 @@ class McCormickTensor:
         hi = torch.logical_and(self.upper.bool(), o.upper.bool()).to(self.x.dtype)
         xv = torch.logical_and(self.x.bool(), o.x.bool()).to(self.x.dtype)
         z = torch.zeros_like(self.gcv)
-        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z)
+        return McCormickTensor(lower=lo, upper=hi, x=xv, cv=lo, cc=hi, gcv=z, gcc=z, x_input=_merge_x_input(self.x_input, o.x_input))
 
     def where(self, condition, other):
         other_mc = _as_mc_like(other, like=self)
@@ -440,17 +547,16 @@ class McCormickTensor:
         )
         gcv = torch.where(uncertain.unsqueeze(-1), z, gcv)
         gcc = torch.where(uncertain.unsqueeze(-1), z, gcc)
-        return McCormickTensor(lower=lo, upper=hi, x=x, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+        return McCormickTensor(lower=lo, upper=hi, x=x, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=_merge_x_input(self.x_input, other_mc.x_input))
 
-    def cut_coeffs(self, x0_vec: torch.Tensor):
-        if x0_vec.ndim == 1:
-            x0_vec = x0_vec.unsqueeze(0)
+    def cut_coeffs(self, x0_vec: torch.Tensor | None = None):
+        anchor = _resolve_cut_anchor(self, x0_vec)
 
         a_cv = self.gcv
         a_cc = self.gcc
 
-        b_cv = self.cv - (a_cv * x0_vec).sum(dim=-1)
-        b_cc = self.cc - (a_cc * x0_vec).sum(dim=-1)
+        b_cv = self.cv - (a_cv * anchor).sum(dim=-1)
+        b_cc = self.cc - (a_cc * anchor).sum(dim=-1)
         return (a_cv, b_cv), (a_cc, b_cc)
 
     @staticmethod
@@ -482,7 +588,7 @@ class McCormickTensor:
         return lb, ub
 
     def _replace_bounds(self, lower: torch.Tensor, upper: torch.Tensor, x: torch.Tensor) -> "McCormickTensor":
-        return McCormickTensor(lower=lower, upper=upper, x=x, cv=x, cc=x, gcv=self.gcv, gcc=self.gcc)
+        return McCormickTensor(lower=lower, upper=upper, x=x, cv=x, cc=x, gcv=self.gcv, gcc=self.gcc, x_input=self.x_input)
 
 
 
@@ -522,7 +628,7 @@ def _torch_reciprocal(x: Any, *args, **kwargs):
     gcv = torch.where(unsafe.unsqueeze(-1), z, base_gcv)
     gcc = torch.where(unsafe.unsqueeze(-1), z, base_gcc)
 
-    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=x.x_input)
 
 
 @implements_mc(torch.exp)
@@ -543,7 +649,7 @@ def _torch_exp(x: Any, *args, **kwargs):
     gcv = fp0.unsqueeze(-1) * x.gcv
     gcc = m.unsqueeze(-1) * x.gcc
 
-    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=x.x_input)
 
 
 @implements_mc(torch.log)
@@ -557,7 +663,7 @@ def _torch_sin(x: Any, *args, **kwargs):
     lo, hi = _sin_bounds(x.lower, x.upper)
     f0 = torch.sin(x.x)
     z = torch.zeros_like(x.gcv)
-    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z, x_input=x.x_input)
 
 
 @implements_mc(torch.cos)
@@ -566,7 +672,7 @@ def _torch_cos(x: Any, *args, **kwargs):
     lo, hi = _cos_bounds(x.lower, x.upper)
     f0 = torch.cos(x.x)
     z = torch.zeros_like(x.gcv)
-    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z)
+    return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z, x_input=x.x_input)
 
 
 @implements_mc(torch.add)
@@ -787,6 +893,34 @@ def _finite_reference(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _merge_x_input(left: torch.Tensor | None, right: torch.Tensor | None) -> torch.Tensor | None:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if left.shape != right.shape:
+        raise ValueError(
+            f"Mismatched McCormick anchor shapes {tuple(left.shape)} and {tuple(right.shape)}."
+        )
+    if not torch.allclose(left, right, atol=0.0, rtol=0.0):
+        raise ValueError("Attempted to combine McCormick tensors with different input anchors.")
+    return left
+
+
+def _resolve_cut_anchor(value: "McCormickTensor", x0_vec: torch.Tensor | None) -> torch.Tensor:
+    if value.x_input is not None:
+        anchor = value.x_input
+        if x0_vec is not None:
+            if x0_vec.ndim == 1:
+                x0_vec = x0_vec.unsqueeze(0)
+            if anchor.shape != x0_vec.shape or not torch.allclose(anchor, x0_vec, atol=0.0, rtol=0.0):
+                raise ValueError("cut_coeffs received an anchor that does not match the stored McCormick input anchor.")
+        return anchor
+    if x0_vec is not None:
+        return x0_vec.unsqueeze(0) if x0_vec.ndim == 1 else x0_vec
+    return torch.zeros_like(value.gcv)
+
+
 def _clamp_away_from_zero(x: torch.Tensor, eps: float = 1e-45) -> torch.Tensor:
     """Move zeros to a tiny finite magnitude so reciprocal-based anchors stay finite."""
     eps_t = torch.full_like(x, eps)
@@ -929,6 +1063,94 @@ def _cos_bounds(lo: torch.Tensor, hi: torch.Tensor):
     return torch.clamp(out_lo, -1.0, 1.0), torch.clamp(out_hi, -1.0, 1.0)
 
 
+def _mc_int_power(x: McCormickTensor, p: int) -> McCormickTensor:
+    if p == 1:
+        return x
+
+    lo_in, hi_in = x.lower, x.upper
+    x_val = torch.pow(x.x, p)
+    z = torch.zeros_like(x.gcv)
+
+    lo_end = torch.pow(lo_in, p)
+    hi_end = torch.pow(hi_in, p)
+    if p % 2 == 0:
+        lower = torch.where(
+            (lo_in <= 0) & (hi_in >= 0),
+            torch.zeros_like(lo_in),
+            torch.minimum(lo_end, hi_end),
+        )
+        upper = torch.maximum(lo_end.abs(), hi_end.abs())
+        deriv_lo = p * torch.pow(lo_in, p - 1)
+        deriv_hi = p * torch.pow(hi_in, p - 1)
+        tang_lo = lo_end + deriv_lo * (x.x - lo_in)
+        tang_hi = hi_end + deriv_hi * (x.x - hi_in)
+        use_hi = tang_hi > tang_lo
+        cv = torch.where(use_hi, tang_hi, tang_lo)
+        gcv = torch.where(
+            use_hi.unsqueeze(-1),
+            deriv_hi.unsqueeze(-1) * x.gcv,
+            deriv_lo.unsqueeze(-1) * x.gcv,
+        )
+        secant_slope = torch.where(
+            hi_in == lo_in,
+            p * torch.pow(x.x, p - 1),
+            (hi_end - lo_end) / (hi_in - lo_in),
+        )
+        cc = lo_end + secant_slope * (x.x - lo_in)
+        gcc = secant_slope.unsqueeze(-1) * x.gcc
+        return McCormickTensor(lower=lower, upper=upper, x=x_val, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=x.x_input)
+
+    positive = lo_in >= 0
+    negative = hi_in <= 0
+    lower = torch.minimum(lo_end, hi_end)
+    upper = torch.maximum(lo_end, hi_end)
+    deriv_lo = p * torch.pow(lo_in, p - 1)
+    deriv_hi = p * torch.pow(hi_in, p - 1)
+    tang_lo = lo_end + deriv_lo * (x.x - lo_in)
+    tang_hi = hi_end + deriv_hi * (x.x - hi_in)
+    use_hi = tang_hi > tang_lo
+    secant_slope = torch.where(
+        hi_in == lo_in,
+        p * torch.pow(x.x, p - 1),
+        (hi_end - lo_end) / (hi_in - lo_in),
+    )
+    secant = lo_end + secant_slope * (x.x - lo_in)
+
+    cv = torch.where(
+        positive,
+        torch.where(use_hi, tang_hi, tang_lo),
+        torch.where(negative, secant, lower),
+    )
+    cc = torch.where(
+        positive,
+        secant,
+        torch.where(negative, torch.where(use_hi, tang_hi, tang_lo), upper),
+    )
+    gcv = torch.where(
+        positive.unsqueeze(-1),
+        torch.where(
+            use_hi.unsqueeze(-1),
+            deriv_hi.unsqueeze(-1) * x.gcv,
+            deriv_lo.unsqueeze(-1) * x.gcv,
+        ),
+        torch.where(negative.unsqueeze(-1), secant_slope.unsqueeze(-1) * x.gcv, z),
+    )
+    gcc = torch.where(
+        positive.unsqueeze(-1),
+        secant_slope.unsqueeze(-1) * x.gcc,
+        torch.where(
+            negative.unsqueeze(-1),
+            torch.where(
+                use_hi.unsqueeze(-1),
+                deriv_hi.unsqueeze(-1) * x.gcc,
+                deriv_lo.unsqueeze(-1) * x.gcc,
+            ),
+            z,
+        ),
+    )
+    return McCormickTensor(lower=lower, upper=upper, x=x_val, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=x.x_input)
+
+
 # -------------------------
 # convenience creator
 # -------------------------
@@ -951,6 +1173,7 @@ def create_mc_tuple(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor) 
             x0=x0[..., i],
             index=i,
             n=n,
+            x_input=x0,
         )
         for i in range(n)
     )

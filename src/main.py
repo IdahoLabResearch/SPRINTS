@@ -23,7 +23,7 @@ torch.manual_seed(0)
 torch.set_default_dtype(torch.float64)
 torch.set_printoptions(precision=16)
 torch.backends.cudnn.deterministic = True
-torch.set_default_device('cuda:0')
+#torch.set_default_device('cuda:0')
 
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
@@ -41,9 +41,9 @@ CONVERGENCE_CRITERION = "width"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-9
 SPLIT_DIMENSIONS = 5
-SPLIT_POINTS = 1
+SPLIT_POINTS = 2
 MC_CUT_POINTS = 20
-MC_BUNDLE_SIZE = 8
+MC_BUNDLE_SIZE = 20
 TOP_K_BOXES = 10000
 NPOINTS = 100
 BOUND_METHOD = "mccormick"

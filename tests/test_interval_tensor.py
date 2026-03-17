@@ -913,6 +913,36 @@ def test_torch_dispatch_div_reciprocal_non_spanning_zero(device):
 
 
 @pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_scalar_division_after_log_keeps_certified_lower_cut(device):
+    lower = torch.tensor([[0.2]], device=device, dtype=torch.float64)
+    upper = torch.tensor([[1.5]], device=device, dtype=torch.float64)
+    x0 = torch.tensor([[0.7]], device=device, dtype=torch.float64)
+
+    (x1,) = create_mc_tuple(lower, upper, x0)
+    expr = torch.log(x1) / 3.0
+    (a_cv, b_cv), _ = expr.cut_coeffs()
+
+    samples = torch.linspace(0.2, 1.5, steps=17, device=device, dtype=torch.float64).unsqueeze(-1)
+    cut_values = _eval_affine(a_cv.expand(len(samples), -1), b_cv.expand(len(samples)), samples)
+    true_values = torch.log(samples[:, 0]) / 3.0
+
+    assert torch.all(cut_values <= true_values + 1e-10)
+
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_cut_coeffs_rejects_mismatched_anchor(device):
+    lower = torch.tensor([[0.2]], device=device, dtype=torch.float64)
+    upper = torch.tensor([[1.5]], device=device, dtype=torch.float64)
+    x0 = torch.tensor([[0.7]], device=device, dtype=torch.float64)
+
+    (x1,) = create_mc_tuple(lower, upper, x0)
+    expr = torch.log(x1)
+
+    with pytest.raises(ValueError):
+        expr.cut_coeffs(torch.tensor([[0.9]], device=device, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
 def test_mccormick_where_uncertain_guard_uses_conservative_constant_cut(device):
     lower = torch.tensor([[-1.0, -1.0]], device=device, dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], device=device, dtype=torch.float64)
@@ -1083,6 +1113,19 @@ def test_mccormick_entropy_product_uses_tighter_closed_form_bounds(device):
 
 
 @pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_mccormick_entropy_product_has_informative_gradients_on_positive_box(device):
+    lower = torch.tensor([[0.2]], device=device, dtype=torch.float64)
+    upper = torch.tensor([[0.8]], device=device, dtype=torch.float64)
+    x0 = torch.tensor([[0.4]], device=device, dtype=torch.float64)
+
+    (x1,) = create_mc_tuple(lower, upper, x0)
+    out = x1 * torch.log(x1)
+
+    assert torch.any(out.gcv != 0)
+    assert torch.any(out.gcc != 0)
+
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
 def test_mccormick_reciprocal_safe_has_no_nan_at_zero_anchor(device):
     lower = torch.tensor([[-1.0]], device=device, dtype=torch.float64)
     upper = torch.tensor([[1.0]], device=device, dtype=torch.float64)
@@ -1138,8 +1181,40 @@ def test_reciprocal_spans_zero_fallback_has_zero_grads(device):
     assert torch.allclose(r.gcv, torch.zeros_like(r.gcv))
     assert torch.allclose(r.gcc, torch.zeros_like(r.gcc))
     # cv/cc come from interval bounds (possibly inf)
-    assert torch.all(r.cv == r.iv.lower)
-    assert torch.all(r.cc == r.iv.upper)
+    assert torch.all(r.cv == r.lower)
+    assert torch.all(r.cc == r.upper)
+
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_integer_square_mixed_sign_box_has_nonnegative_lower_bound(device):
+    lower = torch.tensor([[-1.0]], device=device, dtype=torch.float64)
+    upper = torch.tensor([[2.0]], device=device, dtype=torch.float64)
+    x0 = torch.tensor([[0.5]], device=device, dtype=torch.float64)
+
+    (x1,) = create_mc_tuple(lower, upper, x0)
+    out = x1 ** 2
+
+    assert torch.all(out.lower >= 0)
+
+
+@pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
+def test_sqrt_tanh_abs_emit_informative_gradients_on_safe_boxes(device):
+    lower = torch.tensor([[0.2], [0.1], [-2.0]], device=device, dtype=torch.float64)
+    upper = torch.tensor([[1.5], [1.0], [-0.5]], device=device, dtype=torch.float64)
+    x0 = torch.tensor([[0.7], [0.4], [-1.0]], device=device, dtype=torch.float64)
+
+    (sqrt_x,) = create_mc_tuple(lower[:1], upper[:1], x0[:1])
+    (tanh_x,) = create_mc_tuple(lower[1:2], upper[1:2], x0[1:2])
+    (abs_x,) = create_mc_tuple(lower[2:], upper[2:], x0[2:])
+
+    sqrt_out = torch.sqrt(sqrt_x)
+    tanh_out = torch.tanh(tanh_x)
+    abs_out = torch.abs(abs_x)
+
+    assert torch.any(sqrt_out.gcv != 0)
+    assert torch.any(sqrt_out.gcc != 0)
+    assert torch.any(tanh_out.gcv != 0) or torch.any(tanh_out.gcc != 0)
+    assert torch.any(abs_out.gcv != 0) or torch.any(abs_out.gcc != 0)
 
 
 @pytest.mark.parametrize("device", _maybe_cpu_cuda_param())

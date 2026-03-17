@@ -345,7 +345,62 @@ class CalphadGibbsProblem:
         return [modules, "torch"]
 
     def _normalize_for_lambdify(self, expr: sp.Expr) -> sp.Expr:
-        """Normalize expressions so lambdify preserves explicit power nodes."""
+        """Normalize expressions so lambdify keeps certified Gibbs operators explicit."""
+        entropy_eps = sp.Float("1e-15")
+
+        def _protected_entropy(symbol: sp.Symbol) -> sp.Expr:
+            log_term = sp.log(symbol, evaluate=False)
+            active = sp.Mul(symbol, log_term, evaluate=False)
+            return sp.Piecewise((active, symbol > entropy_eps), (sp.Integer(0), True))
+
+        def _rewrite_entropy_factors(node: sp.Expr) -> sp.Expr:
+            if not isinstance(node, sp.Mul):
+                return node
+
+            factors = list(node.args)
+            used = [False] * len(factors)
+            rewritten: List[sp.Expr] = []
+
+            for idx, factor in enumerate(factors):
+                if used[idx]:
+                    continue
+
+                matched = False
+                if factor.is_Symbol:
+                    for jdx, other in enumerate(factors):
+                        if idx == jdx or used[jdx]:
+                            continue
+                        if (
+                            other.func == sp.log
+                            and len(other.args) == 1
+                            and other.args[0] == factor
+                        ):
+                            used[idx] = True
+                            used[jdx] = True
+                            rewritten.append(_protected_entropy(factor))
+                            matched = True
+                            break
+                elif factor.func == sp.log and len(factor.args) == 1:
+                    arg = factor.args[0]
+                    for jdx, other in enumerate(factors):
+                        if idx == jdx or used[jdx]:
+                            continue
+                        if other == arg and other.is_Symbol:
+                            used[idx] = True
+                            used[jdx] = True
+                            rewritten.append(_protected_entropy(arg))
+                            matched = True
+                            break
+
+                if matched:
+                    continue
+
+                used[idx] = True
+                rewritten.append(factor)
+
+            return sp.Mul(*rewritten, evaluate=False)
+
+        expr = expr.replace(lambda e: isinstance(e, sp.Mul), _rewrite_entropy_factors)
         # Ensure Pow nodes are explicit
         return expr.replace(
             lambda e: isinstance(e, sp.Pow),
