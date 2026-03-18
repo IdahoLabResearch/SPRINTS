@@ -63,16 +63,13 @@ The current entrypoint exposes these settings in [`src/main.py`](/Users/kittan/o
 - branching settings: `SPLIT_DIMENSIONS`, `SPLIT_POINTS`, `TOP_K_BOXES`
 - lower-bound settings: `MC_CUT_POINTS`, `MC_BUNDLE_SIZE`
 - incumbent sampling settings: `NPOINTS`
-- tightening and bundle reuse: `CONSTRAINT_TIGHTENING_PASSES`, `USE_INHERITED_CUT_BUNDLES`
 
 The most important lower-bound controls are also available as CLI flags:
 
 ```bash
 python src/main.py \
   --mc-cut-points 6 \
-  --mc-bundle-size 12 \
-  --constraint-tightening-passes 2 \
-  --use-inherited-cut-bundles
+  --mc-bundle-size 12
 ```
 
 ## Certified Gibbs Log Handling
@@ -129,30 +126,11 @@ How many certified affine cuts are retained per box after pruning.
 If bounds stop improving when `MC_CUT_POINTS` grows, increasing `MC_BUNDLE_SIZE`
 can help preserve the extra useful cuts instead of pruning them away immediately.
 
-### `CONSTRAINT_TIGHTENING_PASSES`
-
-How many certified affine propagation passes are run on the active boxes before
-branching and lower-bound evaluation.
-
-- `0`: disable tightening entirely.
-- `1`: cheapest useful setting.
-- `2`: current default and usually a good balance.
-- `> 2`: only worthwhile when linear constraints are strong enough to noticeably
-  shrink boxes before branching.
-
-More passes can tighten boxes and improve both interval and McCormick bounds, but
-they do extra work every iteration.
-
-### `USE_INHERITED_CUT_BUNDLES`
-
-Whether child boxes reuse certified affine cuts inherited from their parent boxes.
-
-- `True`: usually the best choice for performance and bound quality.
-- `False`: useful for debugging, ablation studies, or checking how much inherited
-  bundles are helping on a problem.
-
-Inherited bundles are only reused on verified child subsets, so keeping this on
-does not weaken certification.
+Constraint tightening currently runs for two certified affine propagation passes
+before branching and lower-bound evaluation. Child boxes always reuse certified
+affine cuts inherited from their parent boxes when those cuts are available.
+Those behaviors are fixed in the code now to keep the optimization path easier
+to read and reason about.
 
 ## Near-Term Direction
 

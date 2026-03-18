@@ -1,6 +1,5 @@
 """Shared numerical utilities for interval and constrained optimization."""
 
-import warnings
 import torch
 from interval_analysis import IntervalTensor
 from mccormick.mccormick import McCormickTensor, create_mc_tuple
@@ -940,111 +939,6 @@ def _extract_affine_constraint_data(
     )
 
 
-def tighten_boxes_via_constraints(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    constraints: Callable | None,
-    *,
-    passes: int = 2,
-    return_keep_mask: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Tighten boxes using certified affine inequality propagation."""
-    if (
-        constraints is None
-        or passes <= 0
-        or len(lower) == 0
-        or not hasattr(constraints, "affine_a")
-        or constraints.affine_a.numel() == 0
-    ):
-        keep_mask = torch.ones(len(lower), dtype=torch.bool, device=lower.device)
-        if return_keep_mask:
-            return lower, upper, keep_mask
-        return lower, upper
-
-    coeffs = constraints.affine_a.to(device=lower.device, dtype=lower.dtype)
-    bias = constraints.affine_b.to(device=lower.device, dtype=lower.dtype)
-    tightened_lower = lower.clone()
-    tightened_upper = upper.clone()
-    keep_mask = torch.ones(len(lower), dtype=torch.bool, device=lower.device)
-
-    for _ in range(int(passes)):
-        if not bool(torch.any(keep_mask)):
-            break
-
-        active_lower = tightened_lower[keep_mask]
-        active_upper = tightened_upper[keep_mask]
-        coeff_batch = coeffs.unsqueeze(0)
-        selected_points = torch.where(
-            coeff_batch >= 0,
-            active_lower.unsqueeze(1),
-            active_upper.unsqueeze(1),
-        )
-        min_lhs = (coeff_batch * selected_points).sum(dim=-1) + bias.unsqueeze(0)
-        active_keep = torch.all(min_lhs <= 0, dim=1)
-
-        keep_indices = torch.nonzero(keep_mask, as_tuple=False).flatten()
-        if not bool(torch.all(active_keep)):
-            keep_mask[keep_indices[~active_keep]] = False
-        if not bool(torch.any(active_keep)):
-            break
-
-        feasible_lower = active_lower[active_keep]
-        feasible_upper = active_upper[active_keep]
-        feasible_indices = keep_indices[active_keep]
-
-        coeff_batch = coeffs.unsqueeze(0)
-        selected_points = torch.where(
-            coeff_batch >= 0,
-            feasible_lower.unsqueeze(1),
-            feasible_upper.unsqueeze(1),
-        )
-        total_min = (coeff_batch * selected_points).sum(dim=-1, keepdim=True)
-        rest_min = total_min - coeff_batch * selected_points
-
-        denom = coeff_batch
-        safe_denom = torch.where(
-            denom == 0,
-            torch.ones_like(denom),
-            denom,
-        )
-        rhs = (-bias.view(1, -1, 1) - rest_min) / safe_denom
-
-        pos_mask = coeff_batch > 0
-        neg_mask = coeff_batch < 0
-        upper_candidates = torch.where(
-            pos_mask,
-            rhs,
-            torch.full_like(rhs, torch.inf),
-        ).amin(dim=1)
-        lower_candidates = torch.where(
-            neg_mask,
-            rhs,
-            torch.full_like(rhs, -torch.inf),
-        ).amax(dim=1)
-
-        tightened_lower[feasible_indices] = torch.maximum(
-            tightened_lower[feasible_indices],
-            lower_candidates,
-        )
-        tightened_upper[feasible_indices] = torch.minimum(
-            tightened_upper[feasible_indices],
-            upper_candidates,
-        )
-
-        feasible_boxes = torch.all(
-            tightened_lower[feasible_indices] <= tightened_upper[feasible_indices],
-            dim=1,
-        )
-        if not bool(torch.all(feasible_boxes)):
-            keep_mask[feasible_indices[~feasible_boxes]] = False
-
-    kept_lower = tightened_lower[keep_mask]
-    kept_upper = tightened_upper[keep_mask]
-    if return_keep_mask:
-        return kept_lower, kept_upper, keep_mask
-    return kept_lower, kept_upper
-
-
 def rule_out_domains(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1547,16 +1441,20 @@ def _build_mc_anchor_policy(
     """Build a deterministic mixed anchor set for McCormick bundles."""
     if len(lower) == 0:
         return torch.empty((0, 0, lower.shape[1]), dtype=lower.dtype, device=lower.device)
+    if int(num_cut_points) < 1:
+        raise ValueError(f"num_cut_points must be >= 1, got {num_cut_points}")
 
     midpoint = (lower + upper) / 2
+    if int(num_cut_points) == 1:
+        return midpoint.unsqueeze(1)
+
     widths = upper - lower
     anchors = [midpoint.unsqueeze(1)]
 
-    diag_points = max(int(num_cut_points), 2)
     alphas = torch.linspace(
         0.0,
         1.0,
-        steps=diag_points,
+        steps=int(num_cut_points),
         dtype=lower.dtype,
         device=lower.device,
     )
@@ -1585,165 +1483,6 @@ def _build_mc_anchor_policy(
                 anchors.append(anchor.unsqueeze(1))
 
     return torch.cat(anchors, dim=1)
-
-
-def _extract_hybrid_lower_bound_terms(
-    sp_function,
-    sp_symbols,
-) -> list[tuple[str, float, int | None, int | None]] | None:
-    """Extract a narrow Gibbs-oriented additive structure when available."""
-    if sp_function is None or sp_symbols is None:
-        return None
-
-    symbol_to_index = {symbol: idx for idx, symbol in enumerate(sp_symbols)}
-    terms = []
-    expanded = sp.expand(sp_function)
-    for raw_term in sp.Add.make_args(expanded):
-        coeff, factors = raw_term.as_coeff_mul()
-        coeff = sp.simplify(coeff)
-        if coeff.free_symbols:
-            return None
-        coeff_value = float(sp.N(coeff))
-
-        symbol_factors = []
-        log_symbol = None
-        unsupported = False
-        for factor in factors:
-            simplified = sp.simplify(factor)
-            if simplified == 1:
-                continue
-            if simplified in symbol_to_index:
-                symbol_factors.append(symbol_to_index[simplified])
-                continue
-            if (
-                simplified.func == sp.log
-                and len(simplified.args) == 1
-                and simplified.args[0] in symbol_to_index
-            ):
-                log_index = symbol_to_index[simplified.args[0]]
-                if log_symbol is not None:
-                    unsupported = True
-                    break
-                log_symbol = log_index
-                continue
-            unsupported = True
-            break
-
-        if unsupported:
-            return None
-        if not symbol_factors and log_symbol is None:
-            terms.append(("constant", coeff_value, None, None))
-            continue
-        if len(symbol_factors) == 1 and log_symbol is None:
-            terms.append(("linear", coeff_value, symbol_factors[0], None))
-            continue
-        if len(symbol_factors) == 2 and log_symbol is None:
-            i, j = symbol_factors
-            if i == j:
-                return None
-            if i > j:
-                i, j = j, i
-            terms.append(("bilinear", coeff_value, i, j))
-            continue
-        if len(symbol_factors) == 1 and log_symbol == symbol_factors[0]:
-            if coeff_value <= 0:
-                return None
-            terms.append(("entropy", coeff_value, symbol_factors[0], None))
-            continue
-        return None
-
-    return terms
-
-
-def objective_supports_certified_mccormick(
-    sp_function,
-    _sp_symbols=None,
-) -> bool:
-    """Return whether the symbolic objective stays inside the certified McCormick subset.
-
-    The current fail-closed policy is intentionally narrow: unresolved symbolic
-    ``Piecewise`` is treated as unsafe for optimizer-facing certified McCormick
-    bounds and falls back to interval bounds instead.
-    """
-    if sp_function is None or _sp_symbols is None:
-        return True
-    return len(sp_function.atoms(sp.Piecewise)) == 0
-
-
-def _build_hybrid_lower_bound_bundle(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    anchors: torch.Tensor,
-    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Build Gibbs-aware affine cuts when the symbolic structure is supported."""
-    if hybrid_terms is None or len(lower) == 0:
-        return None
-
-    num_boxes, num_anchors, dim = anchors.shape
-    cut_a = torch.zeros(
-        (num_boxes, num_anchors, dim),
-        dtype=lower.dtype,
-        device=lower.device,
-    )
-    cut_b = torch.zeros(
-        (num_boxes, num_anchors),
-        dtype=lower.dtype,
-        device=lower.device,
-    )
-    tiny = torch.finfo(lower.dtype).tiny
-
-    for kind, coeff, i, j in hybrid_terms:
-        coeff_t = torch.as_tensor(coeff, dtype=lower.dtype, device=lower.device)
-        if kind == "constant":
-            cut_b = cut_b + coeff_t
-            continue
-        if kind == "linear":
-            cut_a[:, :, i] = cut_a[:, :, i] + coeff_t
-            continue
-        if kind == "entropy":
-            x0 = anchors[:, :, i].clamp_min(tiny)
-            slope = coeff_t * (torch.log(x0) + 1.0)
-            intercept = coeff_t * x0 * torch.log(x0) - slope * x0
-            cut_a[:, :, i] = cut_a[:, :, i] + slope
-            cut_b = cut_b + intercept
-            continue
-        if kind != "bilinear":
-            return None
-
-        x_lo = lower[:, i]
-        x_hi = upper[:, i]
-        y_lo = lower[:, j]
-        y_hi = upper[:, j]
-
-        plane1_a = torch.zeros((num_boxes, dim), dtype=lower.dtype, device=lower.device)
-        plane2_a = torch.zeros((num_boxes, dim), dtype=lower.dtype, device=lower.device)
-        if coeff >= 0:
-            plane1_a[:, i] = coeff_t * y_lo
-            plane1_a[:, j] = coeff_t * x_lo
-            plane1_b = -coeff_t * x_lo * y_lo
-            plane2_a[:, i] = coeff_t * y_hi
-            plane2_a[:, j] = coeff_t * x_hi
-            plane2_b = -coeff_t * x_hi * y_hi
-        else:
-            plane1_a[:, i] = coeff_t * y_lo
-            plane1_a[:, j] = coeff_t * x_hi
-            plane1_b = -coeff_t * x_hi * y_lo
-            plane2_a[:, i] = coeff_t * y_hi
-            plane2_a[:, j] = coeff_t * x_lo
-            plane2_b = -coeff_t * x_lo * y_hi
-
-        plane1_lb = evaluate_affine_lower_bounds(plane1_a, plane1_b, lower, upper)
-        plane2_lb = evaluate_affine_lower_bounds(plane2_a, plane2_b, lower, upper)
-        use_plane2 = plane2_lb > plane1_lb
-        term_a = torch.where(use_plane2.unsqueeze(-1), plane2_a, plane1_a)
-        term_b = torch.where(use_plane2, plane2_b, plane1_b)
-
-        cut_a = cut_a + term_a.unsqueeze(1)
-        cut_b = cut_b + term_b.unsqueeze(1)
-
-    cut_mask = torch.ones_like(cut_b, dtype=torch.bool, device=cut_b.device)
-    return cut_a, cut_b, cut_mask
 
 
 def _prune_cut_bundle(
@@ -1887,12 +1626,12 @@ def compute_mc_lower_bounds_with_cut_state(
     inherited_cut_a: torch.Tensor | None = None,
     inherited_cut_b: torch.Tensor | None = None,
     inherited_cut_mask: torch.Tensor | None = None,
-    use_inherited_cut_bundles: bool = True,
-    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None = None,
-    sp_function=None,
-    sp_symbols=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return certified McCormick lower bounds together with the retained affine bundle."""
+    """Return certified McCormick bounds and the retained affine bundle.
+
+    Any inherited cut bundle supplied by the caller is normalized, validated,
+    and appended to the candidate cut set before pruning.
+    """
     if len(lower) == 0:
         dim = lower.shape[1] if lower.ndim > 1 else 0
         return (
@@ -1902,66 +1641,72 @@ def compute_mc_lower_bounds_with_cut_state(
             torch.empty((0, 0), dtype=torch.bool, device=lower.device),
         )
 
+    if int(num_cut_points) < 1:
+        raise ValueError(f"num_cut_points must be >= 1, got {num_cut_points}")
     if int(mc_bundle_size) < 1:
         raise ValueError(f"mc_bundle_size must be >= 1, got {mc_bundle_size}")
-    if not objective_supports_certified_mccormick(sp_function, sp_symbols):
-        interval_bounds = compute_interval_lower_bounds(lower, upper, interval_cost)
-        dim = lower.shape[1]
-        cut_a, cut_b, cut_mask = _constant_cut_bundle(interval_bounds, dim)
-        return interval_bounds, cut_a, cut_b, cut_mask
-    if hybrid_terms is None:
-        hybrid_terms = _extract_hybrid_lower_bound_terms(sp_function, sp_symbols)
     dim = lower.shape[1]
-    base_anchor = ((lower + upper) / 2).unsqueeze(1)
+    anchors = _build_mc_anchor_policy(
+        lower,
+        upper,
+        num_cut_points=num_cut_points,
+    )
+    expanded_lower = lower[:, None, :].expand_as(anchors)
+    expanded_upper = upper[:, None, :].expand_as(anchors)
     mc_tuple = create_mc_tuple(
-        lower[:, None, :],
-        upper[:, None, :],
-        base_anchor,
+        expanded_lower,
+        expanded_upper,
+        anchors,
     )
     mc_value = interval_cost(mc_tuple)
+    (cut_a, cut_b), _ = mc_value.cut_coeffs(anchors)
     fallback_lb = mc_value.lower
-    const_cut_a, const_cut_b, const_cut_mask = _constant_cut_bundle(fallback_lb, dim)
+    cut_lb = evaluate_affine_cut_candidates(
+        cut_a,
+        cut_b,
+        expanded_lower,
+        expanded_upper,
+    )
+    cut_a, cut_b, cut_lb = _sanitize_mc_cut_candidates(
+        cut_a,
+        cut_b,
+        cut_lb,
+        fallback_lb,
+    )
+    best_fallback_lb = fallback_lb.max(dim=1, keepdim=True).values
+    const_cut_a, const_cut_b, const_cut_mask = _constant_cut_bundle(best_fallback_lb, dim)
     candidate_a = const_cut_a
     candidate_b = const_cut_b
     candidate_mask = const_cut_mask
+    candidate_a = torch.cat((candidate_a, cut_a), dim=1)
+    candidate_b = torch.cat((candidate_b, cut_b), dim=1)
+    candidate_mask = torch.cat(
+        (candidate_mask, torch.ones_like(cut_lb, dtype=torch.bool, device=lower.device)),
+        dim=1,
+    )
 
-    if hybrid_terms is not None:
-        anchors = _build_mc_anchor_policy(lower, upper, num_cut_points=num_cut_points)
-        hybrid_bundle = _build_hybrid_lower_bound_bundle(
+    inherited_a, inherited_b, inherited_mask = _normalize_cut_bundle(
+        inherited_cut_a,
+        inherited_cut_b,
+        inherited_cut_mask,
+        batch_size=len(lower),
+        dim=dim,
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    if inherited_a.shape[1] > 0:
+        inherited_lb = evaluate_affine_cut_candidates(
+            inherited_a,
+            inherited_b,
             lower,
             upper,
-            anchors,
-            hybrid_terms,
         )
-        if hybrid_bundle is not None:
-            hybrid_a, hybrid_b, hybrid_mask = hybrid_bundle
-            candidate_a = torch.cat((candidate_a, hybrid_a), dim=1)
-            candidate_b = torch.cat((candidate_b, hybrid_b), dim=1)
-            candidate_mask = torch.cat((candidate_mask, hybrid_mask), dim=1)
-
-    if use_inherited_cut_bundles:
-        inherited_a, inherited_b, inherited_mask = _normalize_cut_bundle(
-            inherited_cut_a,
-            inherited_cut_b,
-            inherited_cut_mask,
-            batch_size=len(lower),
-            dim=dim,
-            dtype=lower.dtype,
-            device=lower.device,
-        )
-        if inherited_a.shape[1] > 0:
-            inherited_lb = evaluate_affine_cut_candidates(
-                inherited_a,
-                inherited_b,
-                lower,
-                upper,
-            )
-            inherited_mask = inherited_mask & torch.isfinite(inherited_lb)
-            inherited_mask = inherited_mask & torch.isfinite(inherited_b)
-            inherited_mask = inherited_mask & torch.all(torch.isfinite(inherited_a), dim=-1)
-            candidate_a = torch.cat((candidate_a, inherited_a), dim=1)
-            candidate_b = torch.cat((candidate_b, inherited_b), dim=1)
-            candidate_mask = torch.cat((candidate_mask, inherited_mask), dim=1)
+        inherited_mask = inherited_mask & torch.isfinite(inherited_lb)
+        inherited_mask = inherited_mask & torch.isfinite(inherited_b)
+        inherited_mask = inherited_mask & torch.all(torch.isfinite(inherited_a), dim=-1)
+        candidate_a = torch.cat((candidate_a, inherited_a), dim=1)
+        candidate_b = torch.cat((candidate_b, inherited_b), dim=1)
+        candidate_mask = torch.cat((candidate_mask, inherited_mask), dim=1)
 
     return _prune_cut_bundle(
         lower,
@@ -1979,9 +1724,6 @@ def compute_mc_lower_bounds(
     interval_cost: Callable,
     num_cut_points: int = 3,
     mc_bundle_size: int = 8,
-    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None = None,
-    sp_function=None,
-    sp_symbols=None,
 ) -> torch.Tensor:
     """Compute McCormick lower bounds over a batch of boxes.
 
@@ -1994,9 +1736,6 @@ def compute_mc_lower_bounds(
         interval_cost,
         num_cut_points=num_cut_points,
         mc_bundle_size=mc_bundle_size,
-        hybrid_terms=hybrid_terms,
-        sp_function=sp_function,
-        sp_symbols=sp_symbols,
     )
     return bounds
 
@@ -2022,9 +1761,6 @@ def compute_lower_bounds(
     bound_method: str = "mccormick",
     mc_cut_points: int = 3,
     mc_bundle_size: int = 8,
-    hybrid_terms: list[tuple[str, float, int | None, int | None]] | None = None,
-    sp_function=None,
-    sp_symbols=None,
 ) -> torch.Tensor:
     """Dispatch lower-bound construction between interval and McCormick modes."""
     if bound_method == "interval":
@@ -2036,9 +1772,6 @@ def compute_lower_bounds(
             interval_cost,
             num_cut_points=mc_cut_points,
             mc_bundle_size=mc_bundle_size,
-            hybrid_terms=hybrid_terms,
-            sp_function=sp_function,
-            sp_symbols=sp_symbols,
         )
     raise ValueError(
         f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
@@ -2050,30 +1783,16 @@ def build_lower_bound_fn(
     bound_method: str = "mccormick",
     mc_cut_points: int = 3,
     mc_bundle_size: int = 8,
-    sp_function=None,
-    sp_symbols=None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Create one reusable lower-bound callable for the optimization loop."""
     if bound_method == "interval":
         return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
     if bound_method == "mccormick":
-        if not objective_supports_certified_mccormick(sp_function, sp_symbols):
-            warnings.warn(
-                "Unresolved symbolic Piecewise prevents certified McCormick "
-                "bounds; falling back to interval lower bounds.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
-        hybrid_terms = _extract_hybrid_lower_bound_terms(sp_function, sp_symbols)
         return partial(
             compute_mc_lower_bounds,
             interval_cost=interval_cost,
             num_cut_points=mc_cut_points,
             mc_bundle_size=mc_bundle_size,
-            hybrid_terms=hybrid_terms,
-            sp_function=sp_function,
-            sp_symbols=sp_symbols,
         )
     raise ValueError(
         f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."

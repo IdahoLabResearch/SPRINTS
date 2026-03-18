@@ -4,11 +4,12 @@ import math
 from decimal import Decimal, getcontext
 
 import torch
-from interval_analysis.interval_tensor import IntervalTensor
+from interval_analysis.interval_tensor import IntervalBool, IntervalTensor
 from mccormick.mccormick import create_mc_tuple
 from mccormick.mccormick import McCormickTensor
 from optimizer.optimization_loop import optimize
 import sympy as sp
+import utils as utils_module
 from utils import (
     build_constraint_dependency_mask,
     build_lower_bound_fn,
@@ -16,7 +17,6 @@ from utils import (
     compute_mc_lower_bounds_with_cut_state,
     compute_interval_lower_bounds,
     evaluate_affine_lower_bounds,
-    objective_supports_certified_mccormick,
     rule_out_domains,
     stack_symbolic_outputs,
     split_boxes_multidim,
@@ -370,6 +370,21 @@ def test_log():
     assert(torch.allclose(W.upper, torch.tensor([float("inf"),4.6051702499389648])))
 
 
+def test_interval_log_matches_torch_log_and_tracks_entropy_source():
+    x = IntervalTensor(
+        torch.tensor([0.0, 0.2], dtype=torch.float64),
+        torch.tensor([0.5, 0.8], dtype=torch.float64),
+    )
+
+    direct = x.log()
+    dispatched = torch.log(x)
+
+    assert torch.equal(direct.lower, dispatched.lower)
+    assert torch.equal(direct.upper, dispatched.upper)
+    assert direct.entropy_source is x
+    assert dispatched.entropy_source is x
+
+
 def test_sqrt():
     # valid domain
     X = IntervalTensor(torch.tensor([0.0, 1.0]),
@@ -490,6 +505,35 @@ def test_mul():
     assert(torch.allclose(C.upper, torch.tensor([float("inf"),100.])))
     assert(torch.allclose(G.lower, torch.tensor([-1.])))
     assert(torch.allclose(G.upper, torch.tensor([1.])))
+
+
+def test_torch_mul_accepts_tensor_other_without_ambiguous_bool():
+    x = IntervalTensor(
+        torch.tensor([1.0, -2.0], dtype=torch.float64),
+        torch.tensor([2.0, 3.0], dtype=torch.float64),
+    )
+    other = torch.tensor([4.0, -5.0], dtype=torch.float64)
+
+    out = torch.mul(x, other)
+
+    assert torch.all(out.lower <= torch.tensor([4.0, -15.0], dtype=torch.float64))
+    assert torch.all(out.upper >= torch.tensor([8.0, 10.0], dtype=torch.float64))
+
+
+def test_torch_sub_accepts_scalar_tensor_alpha():
+    x = IntervalTensor(
+        torch.tensor([1.0, -2.0], dtype=torch.float64),
+        torch.tensor([2.0, 3.0], dtype=torch.float64),
+    )
+    y = IntervalTensor(
+        torch.tensor([0.5, -1.0], dtype=torch.float64),
+        torch.tensor([1.0, 2.0], dtype=torch.float64),
+    )
+
+    out = torch.sub(x, y, alpha=torch.tensor(2.0))
+
+    assert torch.all(out.lower <= torch.tensor([-1.0, -6.0], dtype=torch.float64))
+    assert torch.all(out.upper >= torch.tensor([1.0, 5.0], dtype=torch.float64))
 
 
 def test_true_divide():
@@ -663,6 +707,58 @@ def test_add():
     assert(torch.allclose(Y.upper,torch.tensor([2.,3.])))
     assert(torch.allclose(Z.lower,torch.tensor([0.,2.])))
     assert(torch.allclose(Z.upper,torch.tensor([2.,3.])))
+
+
+def test_negative_integer_power_orders_reciprocal_bounds_correctly():
+    x = IntervalTensor(
+        torch.tensor([2.0], dtype=torch.float64),
+        torch.tensor([4.0], dtype=torch.float64),
+    )
+
+    out = x ** -1
+
+    assert torch.all(out.lower <= torch.tensor([0.25], dtype=torch.float64))
+    assert torch.all(out.upper >= torch.tensor([0.5], dtype=torch.float64))
+    assert torch.all(out.lower <= out.upper)
+
+
+def test_comparisons_return_interval_bool_and_work_with_where():
+    x = IntervalTensor(
+        torch.tensor([-1.0], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+    )
+    y = IntervalTensor(
+        torch.tensor([2.0], dtype=torch.float64),
+        torch.tensor([3.0], dtype=torch.float64),
+    )
+
+    definite = torch.lt(x, y)
+    uncertain = torch.gt(x, 0.0)
+    out = torch.where(uncertain, x, -2.0)
+
+    assert isinstance(definite, IntervalBool)
+    assert definite.lower.dtype == torch.bool
+    assert definite.upper.dtype == torch.bool
+    assert torch.equal(definite.lower, torch.tensor([True]))
+    assert torch.equal(definite.upper, torch.tensor([True]))
+
+    assert isinstance(uncertain, IntervalBool)
+    assert torch.equal(uncertain.lower, torch.tensor([False]))
+    assert torch.equal(uncertain.upper, torch.tensor([True]))
+    assert torch.all(out.lower <= torch.tensor([-1.0], dtype=torch.float64))
+    assert torch.all(out.upper >= torch.tensor([1.0], dtype=torch.float64))
+
+
+def test_stack_raises_clear_error():
+    x = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+    )
+
+    with pytest.raises(NotImplementedError):
+        x.stack()
+
+
 def test_packed():
     X = IntervalTensor(torch.tensor([-1.0, 1.0]), torch.tensor([1.0, 2.0]))
     Y = X.packed()
@@ -1001,57 +1097,104 @@ def test_compute_mc_lower_bounds_piecewise_where_stays_below_sampled_values(devi
     assert torch.all(bounds[0] <= true_values + 1e-12)
 
 
-def test_piecewise_symbolic_objective_is_marked_mc_unsafe():
-    x0, x1 = sp.symbols("x0 x1", real=True)
-    piecewise_expr = sp.Piecewise((x0, x0 > 0), (x1, True))
+def test_mc_cut_points_expand_stateful_bundle_candidates():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+    tol = 100.0 * torch.finfo(lower.dtype).eps
 
-    assert not objective_supports_certified_mccormick(piecewise_expr, (x0, x1))
+    def interval_cost(values):
+        return torch.sin(values[0]) * values[1] + values[0]
+
+    one_point_lb, one_point_a, _, one_point_mask = compute_mc_lower_bounds_with_cut_state(
+        lower,
+        upper,
+        interval_cost,
+        num_cut_points=1,
+        mc_bundle_size=32,
+    )
+    many_point_lb, many_point_a, _, many_point_mask = compute_mc_lower_bounds_with_cut_state(
+        lower,
+        upper,
+        interval_cost,
+        num_cut_points=4,
+        mc_bundle_size=32,
+    )
+
+    assert one_point_a.shape[1] == int(one_point_mask.sum().item())
+    assert many_point_a.shape[1] == int(many_point_mask.sum().item())
+    assert many_point_a.shape[1] > one_point_a.shape[1]
+    assert torch.all(many_point_lb >= one_point_lb - tol)
 
 
-def test_piecewise_symbolic_objective_falls_back_to_interval_constant_bundle():
-    x0, x1 = sp.symbols("x0 x1", real=True)
-    piecewise_expr = sp.Piecewise((x0, x0 > 0), (x1, True))
+def test_piecewise_symbolic_objective_keeps_mc_cut_state_without_interval_fallback(monkeypatch):
     lower = torch.tensor([[-1.0, -1.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
 
     def interval_cost(values):
         return torch.where(torch.gt(values[0], 0), values[0], values[1])
 
-    interval_bounds = compute_interval_lower_bounds(lower, upper, interval_cost)
+    def fail_interval_lower_bounds(*_args, **_kwargs):
+        raise AssertionError("Piecewise objective should not fall back to interval bounds.")
+
+    monkeypatch.setattr(
+        utils_module,
+        "compute_interval_lower_bounds",
+        fail_interval_lower_bounds,
+    )
+
     bounds, cut_a, cut_b, cut_mask = compute_mc_lower_bounds_with_cut_state(
         lower,
         upper,
         interval_cost,
         num_cut_points=4,
         mc_bundle_size=4,
-        sp_function=piecewise_expr,
-        sp_symbols=(x0, x1),
     )
 
-    assert torch.allclose(bounds, interval_bounds)
-    assert torch.allclose(cut_a, torch.zeros_like(cut_a))
-    assert torch.allclose(cut_b.squeeze(1), interval_bounds)
+    assert bounds.shape == torch.Size([1])
+    assert torch.isfinite(bounds).all()
+    assert cut_a.shape[1] > 0
     assert torch.equal(cut_mask, torch.ones_like(cut_mask, dtype=torch.bool))
 
 
-def test_build_lower_bound_fn_piecewise_mccormick_request_falls_back_to_interval():
-    x0, x1 = sp.symbols("x0 x1", real=True)
-    piecewise_expr = sp.Piecewise((x0, x0 > 0), (x1, True))
+def test_build_lower_bound_fn_piecewise_mccormick_uses_mc_path(monkeypatch):
     lower = torch.tensor([[-1.0, -1.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
 
     def interval_cost(values):
         return torch.where(torch.gt(values[0], 0), values[0], values[1])
 
+    def fail_interval_lower_bounds(*_args, **_kwargs):
+        raise AssertionError("Piecewise objective should not fall back to interval bounds.")
+
+    def sentinel_mc_lower_bounds(
+        lower,
+        upper,
+        interval_cost,
+        num_cut_points=3,
+        mc_bundle_size=8,
+    ):
+        return torch.full((len(lower),), 7.0, dtype=lower.dtype, device=lower.device)
+
+    monkeypatch.setattr(
+        utils_module,
+        "compute_interval_lower_bounds",
+        fail_interval_lower_bounds,
+    )
+    monkeypatch.setattr(
+        utils_module,
+        "compute_mc_lower_bounds",
+        sentinel_mc_lower_bounds,
+    )
+
     lower_bound_fn = build_lower_bound_fn(
         interval_cost,
         bound_method="mccormick",
-        sp_function=piecewise_expr,
-        sp_symbols=(x0, x1),
     )
-    interval_bounds = compute_interval_lower_bounds(lower, upper, interval_cost)
 
-    assert torch.allclose(lower_bound_fn(lower, upper), interval_bounds)
+    assert torch.allclose(
+        lower_bound_fn(lower, upper),
+        torch.full((1,), 7.0, dtype=torch.float64),
+    )
 
 
 @pytest.mark.parametrize("device", _maybe_cpu_cuda_param())
@@ -1614,7 +1757,6 @@ def test_inherited_bundle_can_tighten_child_lower_bound():
         interval_cost,
         num_cut_points=4,
         mc_bundle_size=4,
-        use_inherited_cut_bundles=False,
     )
     inherited_lb, _, _, _ = compute_mc_lower_bounds_with_cut_state(
         child_lower,
@@ -1630,35 +1772,6 @@ def test_inherited_bundle_can_tighten_child_lower_bound():
     assert torch.all(inherited_lb >= local_lb)
     assert torch.any(inherited_lb > local_lb)
     assert torch.all(parent_lb[parent_index] <= inherited_lb)
-
-
-def test_gibbs_hybrid_bundle_dominates_generic_bundle_when_supported():
-    x0, x1 = sp.symbols("x0 x1", positive=True, real=True)
-    sp_function = x0 * sp.log(x0) + x0 * x1 + 0.5 * x1
-    lower = torch.tensor([[0.2, 0.1]], dtype=torch.float64)
-    upper = torch.tensor([[0.8, 0.9]], dtype=torch.float64)
-
-    def interval_cost(values):
-        return values[0] * torch.log(values[0]) + values[0] * values[1] + 0.5 * values[1]
-
-    generic_lb = compute_mc_lower_bounds(
-        lower,
-        upper,
-        interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
-    )
-    hybrid_lb = compute_mc_lower_bounds(
-        lower,
-        upper,
-        interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
-        sp_function=sp_function,
-        sp_symbols=(x0, x1),
-    )
-
-    assert torch.all(hybrid_lb >= generic_lb)
 
 
 def test_mccormick_lower_bound_trace_is_non_decreasing():

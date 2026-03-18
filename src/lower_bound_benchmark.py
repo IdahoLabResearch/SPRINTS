@@ -19,12 +19,10 @@ def benchmark_lower_bounds(
     max_constraint_violation: float = 0.0,
     num_cut_points: int = 3,
     mc_bundle_size: int = 8,
-    sp_function=None,
-    sp_symbols=None,
     npoints: int = 4096,
     point_chunk_size: int | None = None,
 ):
-    """Compare interval, legacy McCormick, bundle McCormick, and hybrid bounds."""
+    """Compare interval, legacy McCormick, and bundle McCormick bounds."""
     interval_bounds = compute_interval_lower_bounds(lower, upper, interval_cost)
     legacy_bounds, _, _ = compute_mc_lower_bounds_single_cut(
         lower,
@@ -39,18 +37,6 @@ def benchmark_lower_bounds(
         num_cut_points=num_cut_points,
         mc_bundle_size=mc_bundle_size,
     )
-
-    hybrid_bounds = None
-    if sp_function is not None and sp_symbols is not None:
-        hybrid_bounds = compute_mc_lower_bounds(
-            lower,
-            upper,
-            interval_cost,
-            num_cut_points=num_cut_points,
-            mc_bundle_size=mc_bundle_size,
-            sp_function=sp_function,
-            sp_symbols=sp_symbols,
-        )
 
     incumbent_point = feasibility_via_points(
         lower,
@@ -93,6 +79,4 @@ def benchmark_lower_bounds(
         "incumbent_point": incumbent_point,
         "incumbent_value": incumbent_value,
     }
-    if hybrid_bounds is not None:
-        results["hybrid_mccormick"] = _summarize(hybrid_bounds)
     return results
