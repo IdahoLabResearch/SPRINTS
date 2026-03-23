@@ -14,6 +14,7 @@ from tdb import CalphadGibbsProblem
 from utils import (
     build_constraint_bundle,
     build_constraint_dependency_mask,
+    propagate_constraint_boxes,
     sympy_grad_lambdas,
 )
 
@@ -32,7 +33,7 @@ COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2","LIQUID"]
 X_TARGET = {"CR": 0.2}
 
-T = 5000.0
+T = 1500.0
 P = 1.0
 N_TOTAL = 1.0
 
@@ -43,10 +44,10 @@ EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-11
 SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
-MC_CUT_POINTS = 2
+MC_CUT_POINTS = 10
 MC_BUNDLE_SIZE = 1
-TOP_K_BOXES = 20000
-NPOINTS = 100
+TOP_K_BOXES = 1000
+NPOINTS = 1000
 BOUND_METHOD = "mccormick"
 
 
@@ -131,6 +132,21 @@ def build_problem_setup(tdb_path: str):
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
     )
+    tightened_lower, tightened_upper, feasible_mask = propagate_constraint_boxes(
+        domain.lower.unsqueeze(0),
+        domain.upper.unsqueeze(0),
+        constraints,
+    )
+    if tightened_lower.numel() == 0 or not bool(
+        torch.as_tensor(feasible_mask).all().item()
+    ):
+        raise RuntimeError(
+            "Initial domain became infeasible after constraint propagation."
+        )
+    if tightened_lower.ndim == 2 and tightened_lower.shape[0] == 1:
+        tightened_lower = tightened_lower[0]
+        tightened_upper = tightened_upper[0]
+    domain = IntervalTensor(tightened_lower, tightened_upper)
     constraint_dependency_mask = build_constraint_dependency_mask(
         constraint_map,
         dim=len(sp_symbols),

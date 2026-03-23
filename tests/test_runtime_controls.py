@@ -7,7 +7,7 @@ from utils import feasibility_via_points, get_convergence_checker, rule_out_doma
 torch.set_default_dtype(torch.float64)
 
 
-def test_feasibility_via_points_chunked_matches_full_sampling():
+def test_feasibility_via_points_matches_vectorized_sampling():
     lower = torch.tensor([[0.0, 0.0], [0.2, 0.1]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0], [0.8, 0.9]], dtype=torch.float64)
 
@@ -15,26 +15,27 @@ def test_feasibility_via_points_chunked_matches_full_sampling():
         return values[0] + 0.5 * values[1]
 
     torch.manual_seed(0)
-    full = feasibility_via_points(
+    sampled = feasibility_via_points(
         lower,
         upper,
         constraints=None,
         interval_cost=interval_cost,
         npoints=16,
-        point_chunk_size=16,
     )
 
     torch.manual_seed(0)
-    chunked = feasibility_via_points(
-        lower,
-        upper,
-        constraints=None,
-        interval_cost=interval_cost,
-        npoints=16,
-        point_chunk_size=5,
+    total_samples = lower.shape[0] * 16
+    domain_idx = torch.div(
+        torch.arange(total_samples, dtype=torch.long),
+        16,
+        rounding_mode="floor",
     )
+    random_points = torch.rand((total_samples, lower.shape[1]), dtype=lower.dtype)
+    points = lower[domain_idx] + random_points * (upper - lower)[domain_idx]
+    costs = interval_cost(points.T)
+    expected = points[costs.argmin()]
 
-    assert torch.allclose(chunked, full)
+    assert torch.allclose(sampled, expected)
 
 
 def test_rule_out_domains_skips_gradient_work_when_constraints_prune_everything():

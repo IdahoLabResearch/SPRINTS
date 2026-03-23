@@ -7,13 +7,12 @@ from utils import (
     build_constraint_dependency_mask,
     build_domain_pruner,
     build_lower_bound_fn,
-    compute_mc_lower_bounds_with_cut_state,
     get_convergence_checker,
     point_is_feasible,
+    propagate_constraint_boxes,
     select_local_min_candidate,
     split_boxes_multidim,
     sympy_grad_lambdas,
-
 )
 
 
@@ -41,7 +40,6 @@ def optimize(
     top_k_boxes: int = 2000,
     npoints: int = 100,
     bound_method: str = "mccormick",
-    point_chunk_size: int | None = None,
     grad_fn=None,
     constraint_dependency_mask: torch.Tensor | None = None,
 ):
@@ -55,12 +53,8 @@ def optimize(
     requested convergence criterion.
     """
     check_convergence = get_convergence_checker(convergence_criterion, epsilon)
-    use_mc_state = bound_method == "mccormick"
-    if point_chunk_size is None:
-        point_chunk_size = 262144
     gub = torch.tensor(float("inf"), dtype=X.lower.dtype, device=X.lower.device)
 
-    mins, maxes = X.lower, X.upper
     if grad_fn is None:
         _, grad_fn = sympy_grad_lambdas(sp_function, sp_symbols)
     if constraint_dependency_mask is None:
@@ -74,6 +68,17 @@ def optimize(
             device=X.lower.device,
             dtype=torch.bool,
         )
+    mins, maxes = X.lower, X.upper
+
+    def _normalize_box_batch(lower: torch.Tensor, upper: torch.Tensor):
+        """Keep propagated boxes in the 2D batch layout expected by the loop."""
+        if lower.ndim == 1:
+            if lower.numel() == 0:
+                dim = int(mins.numel())
+                return lower.reshape(0, dim), upper.reshape(0, dim)
+            return lower.unsqueeze(0), upper.unsqueeze(0)
+        return lower, upper
+
     prune_domains = build_domain_pruner(
         grad_fn=grad_fn,
         constraints=constraints,
@@ -81,37 +86,38 @@ def optimize(
         maxes=maxes,
         constraint_dependency_mask=constraint_dependency_mask,
     )
-    prune_domains_with_mask = build_domain_pruner(
-        grad_fn=grad_fn,
-        constraints=constraints,
-        mins=mins,
-        maxes=maxes,
-        constraint_dependency_mask=constraint_dependency_mask,
-        return_keep_mask=True,
+    lower_bound_fn = build_lower_bound_fn(
+        interval_cost,
+        bound_method=bound_method,
+        mc_cut_points=mc_cut_points,
+        mc_bundle_size=mc_bundle_size,
     )
 
     A, B = split_boxes_multidim(
-        X.lower, X.upper, split_dimensions, split_points=10
+        mins, maxes, split_dimensions, split_points=1
     )
-    if use_mc_state:
-        A, B, _ = prune_domains_with_mask(A, B)
-        C, active_cut_a, active_cut_b, active_cut_mask = compute_mc_lower_bounds_with_cut_state(
-            A,
-            B,
-            interval_cost,
-            num_cut_points=mc_cut_points,
-            mc_bundle_size=mc_bundle_size,
-        )
-    
+    A, B, feasible_mask = propagate_constraint_boxes(
+        A,
+        B,
+        constraints,
+    )
+    A, B = _normalize_box_batch(A, B)
+    feasible_mask = torch.as_tensor(
+        feasible_mask,
+        dtype=torch.bool,
+        device=A.device,
+    )
+
+    if feasible_mask.ndim == 0:
+        if not bool(feasible_mask.item()):
+            A = A[:0]
+            B = B[:0]
     else:
-        lower_bound_fn = build_lower_bound_fn(
-            interval_cost,
-            bound_method=bound_method,
-            mc_cut_points=mc_cut_points,
-            mc_bundle_size=mc_bundle_size,
-        )
-        A, B = prune_domains(A, B)
-        C = lower_bound_fn(A, B)
+        A = A[feasible_mask]
+        B = B[feasible_mask]
+
+    A, B = prune_domains(A, B)
+    C = lower_bound_fn(A, B)
 
     if len(C) == 0:
         raise RuntimeError("No candidate boxes remain after the initial pruning pass.")
@@ -125,21 +131,22 @@ def optimize(
         selected_indices = torch.topk(C, k=k, largest=False).indices
         selected_lower = A[selected_indices]
         selected_upper = B[selected_indices]
-        if use_mc_state:
-            selected_cut_a = active_cut_a[selected_indices]
-            selected_cut_b = active_cut_b[selected_indices]
-            selected_cut_mask = active_cut_mask[selected_indices]
-            new_A, new_B, child_parent_index = split_boxes_multidim(
-                selected_lower,
-                selected_upper,
-                split_dimensions,
-                split_points,
-                return_parent_index=True,
-            )
-        else:
-            new_A, new_B = split_boxes_multidim(
-                selected_lower, selected_upper, split_dimensions, split_points
-            )
+        new_A, new_B = split_boxes_multidim(
+            selected_lower, selected_upper, split_dimensions, split_points
+        )
+        new_A, new_B, feasible_mask = propagate_constraint_boxes(
+            new_A,
+            new_B,
+            constraints,
+        )
+        new_A, new_B = _normalize_box_batch(new_A, new_B)
+        feasible_mask = torch.as_tensor(
+            feasible_mask,
+            dtype=torch.bool,
+            device=new_A.device,
+        )
+        new_A = new_A[feasible_mask]
+        new_B = new_B[feasible_mask]
 
         local_min = select_local_min_candidate(
             optimizer_rule=optimizer_rule,
@@ -149,7 +156,6 @@ def optimize(
             constraints=constraints,
             max_constraint_violation=max_constraint_violation,
             npoints=npoints,
-            point_chunk_size=point_chunk_size,
         )
 
         if not isinstance(local_min, int):
@@ -165,57 +171,16 @@ def optimize(
         A = A[keep_mask]
         B = B[keep_mask]
         C = C[keep_mask]
-        if use_mc_state:
-            active_cut_a = active_cut_a[keep_mask]
-            active_cut_b = active_cut_b[keep_mask]
-            active_cut_mask = active_cut_mask[keep_mask]
-
-        if use_mc_state:
-
-            dlf, dhf, prune_keep = prune_domains_with_mask(new_A, new_B)
-            child_parent_index = child_parent_index[prune_keep]
-            if len(dlf) > 0:
-                inherited_cut_a = selected_cut_a[child_parent_index]
-                inherited_cut_b = selected_cut_b[child_parent_index]
-                inherited_cut_mask = selected_cut_mask[child_parent_index]
-                child_bounds, child_cut_a, child_cut_b, child_cut_mask = (
-                    compute_mc_lower_bounds_with_cut_state(
-                        dlf,
-                        dhf,
-                        interval_cost,
-                        num_cut_points=mc_cut_points,
-                        mc_bundle_size=mc_bundle_size,
-                        inherited_cut_a=inherited_cut_a,
-                        inherited_cut_b=inherited_cut_b,
-                        inherited_cut_mask=inherited_cut_mask,
-                    )
-                )
-                child_keep = child_bounds <= gub
-                dlf = dlf[child_keep]
-                dhf = dhf[child_keep]
-                child_bounds = child_bounds[child_keep]
-                child_cut_a = child_cut_a[child_keep]
-                child_cut_b = child_cut_b[child_keep]
-                child_cut_mask = child_cut_mask[child_keep]
-
-                if len(dlf) > 0:
-                    A = torch.vstack((A, dlf))
-                    B = torch.vstack((B, dhf))
-                    C = torch.cat((C, child_bounds))
-                    active_cut_a = torch.cat((active_cut_a, child_cut_a), dim=0)
-                    active_cut_b = torch.cat((active_cut_b, child_cut_b), dim=0)
-                    active_cut_mask = torch.cat((active_cut_mask, child_cut_mask), dim=0)
-        else:
-            dlf, dhf = prune_domains(new_A, new_B)
-            A, B, C = append_pruned_boxes(
-                A,
-                B,
-                C,
-                dlf,
-                dhf,
-                lower_bound_fn,
-                gub,
-            )
+        dlf, dhf = prune_domains(new_A, new_B)
+        A, B, C = append_pruned_boxes(
+            A,
+            B,
+            C,
+            dlf,
+            dhf,
+            lower_bound_fn,
+            gub,
+        )
 
         current_lb = C.min() if len(C) > 0 else gub
         converged = len(A) == 0 or check_convergence(gub, current_lb, A, B)

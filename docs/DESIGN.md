@@ -2,129 +2,111 @@
 
 ## Purpose
 
-This repository currently implements a deterministic prototype for reduced CALPHAD Gibbs-energy optimization in PyTorch. The present codebase combines:
+This repository implements a deterministic prototype for reduced CALPHAD Gibbs-energy optimization in PyTorch. The current design combines:
 
-- symbolic model construction and equality elimination in [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py)
-- interval arithmetic in [`src/interval_analysis/interval_tensor.py`](/Users/kittan/optim/IntervalAnalysis/src/interval_analysis/interval_tensor.py)
-- McCormick relaxations in [`src/mccormick/mccormick.py`](/Users/kittan/optim/IntervalAnalysis/src/mccormick/mccormick.py)
-- a branch-and-bound loop in [`src/optimizer/optimization_loop.py`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py)
-- shared pruning, sampling, splitting, and local-search helpers in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py)
-- a single-run experiment entrypoint in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py)
-- a comparison entrypoint in [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py) that reuses the same setup and reports against a PyCalphad reference
+- symbolic model construction and equality elimination in [`../src/tdb.py`](../src/tdb.py)
+- interval arithmetic in [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
+- McCormick relaxations in [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
+- affine constraint propagation, pruning, splitting, and lower-bound helpers in [`../src/utils.py`](../src/utils.py)
+- a batched branch-and-bound loop in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
+- a single experiment-style entrypoint in [`../src/main.py`](../src/main.py)
 
-This document describes the current implementation and the next planned direction, not a larger future framework that has not yet been built.
+This document describes the code that exists today.
 
-## Current Execution Model
+## Execution Model
 
-The repository is presently organized around one configured optimization run plus a reference-comparison helper:
+The current run path is:
 
-1. [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) defines the thermodynamic state, components, phases, target composition, and optimizer settings.
-2. The entrypoint resolves the TDB path and builds a [`CalphadGibbsProblem`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py).
-3. [`src/tdb.py`](/Users/kittan/optim/IntervalAnalysis/src/tdb.py) generates reduced symbolic and torch-callable Gibbs expressions at fixed `T` and `P`.
-4. [`build_constraint_bundle(...)`](/Users/kittan/optim/IntervalAnalysis/src/utils.py) compiles deferred constraints into batched inequality callables.
-5. [`optimize(...)`](/Users/kittan/optim/IntervalAnalysis/src/optimizer/optimization_loop.py) runs the active-set branch-and-bound loop over lower corners `A`, upper corners `B`, and lower bounds `C`.
-6. [`src/comparison.py`](/Users/kittan/optim/IntervalAnalysis/src/comparison.py) can reuse the same setup, run the optimizer, evaluate the matching PyCalphad equilibrium, and print projection diagnostics for side-by-side inspection.
+1. [`build_problem_setup(...)`](../src/main.py) resolves the TDB path and builds a [`CalphadGibbsProblem`](../src/tdb.py).
+2. [`../src/tdb.py`](../src/tdb.py) freezes the thermodynamic state, eliminates solvable equalities symbolically, and returns a reduced symbolic Gibbs objective together with torch-callable evaluation functions.
+3. [`build_constraint_bundle(...)`](../src/utils.py) compiles deferred constraints into one batched inequality callable and records the affine subset as `constraints.affine_a` and `constraints.affine_b`.
+4. The initial unit box over the reduced variables is tightened once with [`propagate_constraint_boxes(...)`](../src/utils.py).
+5. [`optimize(...)`](../src/optimizer/optimization_loop.py) performs batched branch-and-bound over active lower corners `A`, upper corners `B`, and scalar lower bounds `C`.
 
 ## Current Solver Flow
 
 The optimization loop currently works like this:
 
-1. Start from the unit box over the reduced decision variables.
-2. Split the domain along the widest selected dimensions.
-3. Prune boxes using:
-   - interval derivative screening
-   - deferred-constraint infeasibility
-   - incumbent comparison against McCormick lower bounds
-4. In McCormick mode, keep one certified affine lower cut per active box and reuse it only on subset child boxes so the active-set guaranteed lower bound remains nondecreasing.
-5. Sample feasible candidates or use local optimization to improve the incumbent.
-6. Split promising boxes, refine the children, and append survivors back into the active set.
-7. Stop when either:
-   - no active domains remain, or
-   - the configured convergence rule is satisfied
+1. Start from the propagated reduced domain from [`build_problem_setup(...)`](../src/main.py).
+2. Split the active domain along the widest selected dimensions using [`split_boxes_multidim(...)`](../src/utils.py).
+3. Tighten the resulting box batch with affine constraint propagation.
+4. Prune boxes using:
+   - deferred-constraint infeasibility via interval evaluation
+   - derivative screening against global box bounds
+   - incumbent comparison through scalar lower bounds
+5. Build lower bounds with [`build_lower_bound_fn(...)`](../src/utils.py) using either:
+   - interval lower bounds, or
+   - McCormick bundle lower bounds
+6. Search for better incumbents by point sampling or local optimization via [`select_local_min_candidate(...)`](../src/utils.py).
+7. Split promising boxes, propagate and prune the children, then append survivors with [`append_pruned_boxes(...)`](../src/utils.py).
+8. Stop when no active boxes remain or the chosen convergence rule is met.
 
-## Current GPU-Oriented Choices
+## Constraint Design
 
-The codebase is not fully GPU-native end to end, but it already leans in that direction:
+Constraint handling is intentionally split into two layers:
 
-- interval and McCormick kernels are implemented with torch tensors and dispatch
-- the branch-and-bound loop batches boxes in tensor form
-- shared point samples for point-based incumbent search are generated once per optimization run and reused across domains
-- symbolic gradient lambdas are generated once per optimization run and reused during derivative pruning
-- numerical work is intended to remain in `torch.float64`
+- symbolic reduction in [`../src/tdb.py`](../src/tdb.py)
+- numerical enforcement and pruning in [`../src/utils.py`](../src/utils.py)
 
-Important limitations still remain:
+The current design choices are:
 
-- local optimization in [`src/utils.py`](/Users/kittan/optim/IntervalAnalysis/src/utils.py) is still Python-heavy and not a strong GPU path
-- some pruning orchestration still rebuilds Python tuples and iterates in Python
-- progress printing in the hot loop can force host synchronization if left enabled
+- deferred equalities are converted into paired inequalities using `CONSTRAINT_EPS`
+- the affine subset is extracted once and attached to the compiled constraint callable
+- affine rows are propagated by [`propagate_affine_box_domains(...)`](../src/utils.py)
+- nonlinear deferred constraints are not propagated symbolically; they are handled by interval infeasibility checks
+
+Propagation is applied:
+
+- once to the initial unit box in [`../src/main.py`](../src/main.py)
+- once to the initial split batch in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
+- once to every newly created child batch before pruning and lower-bound evaluation
+
+The propagation helper is chunked by default so the temporary `(num_boxes, num_constraints, dim)` working set does not always materialize in full.
+
+## Lower-Bound Design
+
+The codebase currently supports three related McCormick paths in [`../src/utils.py`](../src/utils.py):
+
+- `compute_mc_lower_bounds_single_cut(...)` for legacy single-cut comparisons
+- `compute_mc_lower_bounds_with_cut_state(...)` for diagnostics that need retained affine bundles
+- `compute_mc_lower_bounds(...)` for the scalar lower bounds used by the optimization loop
+
+The active branch-and-bound loop currently uses only scalar bounds through [`build_lower_bound_fn(...)`](../src/utils.py). It does not carry parent cut state forward in the active set.
+
+## GPU-Oriented Choices
+
+The present design tries to keep hot numerical work in torch:
+
+- interval and McCormick kernels are batched tensor operations
+- active boxes are stored in aligned tensors
+- affine propagation is vectorized across boxes and constraint chunks
+- symbolic setup is cached with `lru_cache` in [`../src/main.py`](../src/main.py)
+
+Important non-goals or limits of the current design:
+
+- the repository is not yet a full configuration-driven CLI
+- local optimization remains Python-heavy
+- some pruning logic still converts box batches into interval tuples
+- distributed propagation support exists only as an internal helper option and is not wired into the main entrypoint
 
 ## Current Configuration Surface
 
-The current run configuration lives mostly as constants in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py):
+The main configuration still lives mostly in constants in [`../src/main.py`](../src/main.py):
 
-- TDB path
-- components and phases
-- target composition
-- `T`, `P`, and `N_TOTAL`
-- `CONSTRAINT_EPS`
-- `OPTIMIZER_RULE`
-- `CONVERGENCE_CRITERION`
-- `EPSILON`
-- `MAX_CONSTRAINT_VIOLATION`
-- `SPLIT_DIMENSIONS`
-- `SPLIT_POINTS`
-- `MC_CUT_POINTS`
-- `TOP_K_BOXES`
-- `NPOINTS`
-
-At runtime, `--tdb-path` and the `TDB_PATH` environment variable can override the database path. The rest of the experiment configuration still lives in code.
-
-## Near-Term Design Goal
-
-The next planned feature is readable input-file compatibility for the full optimization model configuration.
-
-The desired outcome is:
-
-- `main.py` should be able to read all relevant optimization parameters from a human-readable config file
-- users should not need to edit Python source for ordinary experiment changes
-- the config format should map directly onto the current single-run experiment model
-- validation should fail early with readable errors when the input file is malformed or incomplete
-
-## Proposed Input-File Plan
-
-### Scope for the first version
-
-The first version should support one optimization run per file and mirror the current `main.py` settings closely.
-
-Suggested fields:
-
-- database path
-- components
-- phases
-- composition target
 - thermodynamic state
-- numerical tolerances
-- branching and splitting settings
-- McCormick cut settings
-- incumbent-sampling settings
+- components, phases, and target composition
+- feasibility tolerances
+- branching controls
+- lower-bound controls
+- incumbent-search controls
 
-### Suggested implementation path
+The runtime CLI currently exposes:
 
-1. Introduce a small config schema in [`src/main.py`](/Users/kittan/optim/IntervalAnalysis/src/main.py) or a nearby helper module.
-2. Add a `--config` argument for a readable external file.
-3. Merge values in this order:
-   - hard-coded defaults
-   - config file values
-   - explicit command-line overrides
-4. Validate types, required keys, and path-like fields before building the thermodynamic problem.
-5. Keep the solver internals unchanged at first; the config layer should adapt to the current API instead of reshaping the whole program.
-
-### Non-goals for the first version
-
-- multi-run sweeps
-- a full experiment database
-- refactoring the entire program into a large CLI framework
-- changing solver mathematics as part of configuration work
+- `--tdb-path`
+- `--bound-method`
+- `--convergence-criterion`
+- `--epsilon`
+- `--mc-bundle-size`
 
 ## Repository Layout Today
 
@@ -136,7 +118,7 @@ IntervalAnalysis/
     DESIGN.md
   src/
     main.py
-    comparison.py
+    lower_bound_benchmark.py
     tdb.py
     utils.py
     optimizer/
@@ -146,24 +128,20 @@ IntervalAnalysis/
     mccormick/
       mccormick.py
   tests/
+    test_interval_tensor.py
+    test_runtime_controls.py
 ```
 
 ## Validation Expectations
 
-After documentation or configuration updates:
+After documentation or structural updates:
 
 ```bash
-python -m py_compile src/main.py src/comparison.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/lower_bound_benchmark.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
-When numerical behavior changes:
+After numerical changes:
 
 ```bash
 pytest
 ```
-
-When config-file support lands, validation should also include:
-
-- a run using current defaults
-- a run using a config file only
-- a run where command-line overrides intentionally replace config values

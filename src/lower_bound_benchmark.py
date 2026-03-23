@@ -20,7 +20,6 @@ def benchmark_lower_bounds(
     num_cut_points: int = 3,
     mc_bundle_size: int = 8,
     npoints: int = 4096,
-    point_chunk_size: int | None = None,
 ):
     """Compare interval, legacy McCormick, and bundle McCormick bounds."""
     interval_bounds = compute_interval_lower_bounds(lower, upper, interval_cost)
@@ -45,7 +44,6 @@ def benchmark_lower_bounds(
         interval_cost,
         npoints=npoints,
         max_constraint_violation=max_constraint_violation,
-        point_chunk_size=point_chunk_size,
     )
     incumbent_value = None
     if not isinstance(incumbent_point, int):

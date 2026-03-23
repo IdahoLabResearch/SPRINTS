@@ -15,6 +15,7 @@ import math
 import random
 random.seed(15)
 import sympy as sp
+import torch.distributed as dist
 from interval_analysis import *
 be_verbose=False
 
@@ -939,6 +940,356 @@ def _extract_affine_constraint_data(
     )
 
 
+def _normalize_box_batch(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Convert a single box or a batch of boxes into a 2-D aligned representation."""
+    lower_t = lower if isinstance(lower, torch.Tensor) else torch.as_tensor(lower)
+    if not lower_t.is_floating_point():
+        lower_t = lower_t.to(dtype=torch.get_default_dtype())
+
+    upper_t = upper if isinstance(upper, torch.Tensor) else torch.as_tensor(upper)
+    upper_t = upper_t.to(dtype=lower_t.dtype, device=lower_t.device)
+
+    if lower_t.shape != upper_t.shape:
+        raise ValueError(
+            "lower and upper must have the same shape, "
+            f"got {tuple(lower_t.shape)} and {tuple(upper_t.shape)}"
+        )
+
+    squeeze_batch = False
+    if lower_t.ndim == 1:
+        lower_t = lower_t.unsqueeze(0)
+        upper_t = upper_t.unsqueeze(0)
+        squeeze_batch = True
+    elif lower_t.ndim != 2:
+        raise ValueError(
+            "lower and upper must be shape (dim,) or (num_boxes, dim), "
+            f"got {tuple(lower_t.shape)}"
+        )
+
+    return lower_t.clone(), upper_t.clone(), squeeze_batch
+
+
+def _default_constraint_chunk_size(
+    num_boxes: int,
+    dim: int,
+    num_constraints: int,
+    dtype: torch.dtype,
+    target_bytes: int = 16 * 1024 * 1024,
+) -> int:
+    """Pick a conservative chunk size when the caller leaves it unspecified."""
+    if num_constraints <= 0:
+        return 0
+
+    bytes_per_element = torch.empty((), dtype=dtype).element_size()
+    target_elements = max(1, target_bytes // bytes_per_element)
+    box_extent = max(int(num_boxes) * int(dim), 1)
+    chunk = max(1, target_elements // box_extent)
+    return min(int(num_constraints), chunk)
+
+
+def _shard_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    rank: int,
+    world_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+    """Split a batch of boxes evenly across ranks."""
+    batch = lower.shape[0]
+    base, rem = divmod(batch, world_size)
+    split_sizes = [base + (1 if r < rem else 0) for r in range(world_size)]
+    start = sum(split_sizes[:rank])
+    end = start + split_sizes[rank]
+    return lower[start:end], upper[start:end], split_sizes
+
+
+def _gather_boxes(
+    lower_shard: torch.Tensor,
+    upper_shard: torch.Tensor,
+    feasible_shard: torch.Tensor,
+    split_sizes: list[int],
+    *,
+    process_group=None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather variable-size shards back into the full batch on every rank."""
+    max_rows = max(split_sizes, default=0)
+    if max_rows == 0:
+        return lower_shard, upper_shard, feasible_shard
+
+    def _gather_tensor(t: torch.Tensor) -> torch.Tensor:
+        padded_shape = (max_rows, *t.shape[1:])
+        padded = torch.zeros(padded_shape, dtype=t.dtype, device=t.device)
+        if t.shape[0] > 0:
+            padded[: t.shape[0]] = t
+
+        gathered = [
+            torch.empty(padded_shape, dtype=t.dtype, device=t.device)
+            for _ in split_sizes
+        ]
+        dist.all_gather(gathered, padded, group=process_group)
+        return torch.cat(
+            [chunk[:rows] for chunk, rows in zip(gathered, split_sizes)],
+            dim=0,
+        )
+
+    return (
+        _gather_tensor(lower_shard),
+        _gather_tensor(upper_shard),
+        _gather_tensor(feasible_shard),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Core vectorized propagation
+# ---------------------------------------------------------------------------
+
+def _propagate_pass(
+    lower: torch.Tensor,     # (B, D)
+    upper: torch.Tensor,     # (B, D)
+    a: torch.Tensor,         # (C, D)  — full constraint matrix
+    b: torch.Tensor,         # (C,)
+    tol: torch.Tensor,       # scalar
+    feasible: torch.Tensor,  # (B,) bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run one conservative Jacobi-style tightening sweep for a constraint chunk."""
+    if lower.shape[0] == 0 or a.shape[0] == 0:
+        return lower, upper, feasible
+
+    B, _ = lower.shape
+    device = lower.device
+    dtype = lower.dtype
+
+    pos_mask = a > 0   # (C, D)
+    neg_mask = a < 0   # (C, D)
+    nonzero_mask = pos_mask | neg_mask
+    a_safe = torch.where(nonzero_mask, a, torch.ones_like(a))
+
+    a_exp = a.unsqueeze(0)
+    lo_exp = lower.unsqueeze(1)
+    hi_exp = upper.unsqueeze(1)
+
+    min_contrib = a_exp * torch.where(pos_mask.unsqueeze(0), lo_exp, hi_exp)
+    min_contrib = min_contrib * nonzero_mask.unsqueeze(0)
+    row_min = min_contrib.sum(dim=-1) + b.unsqueeze(0)  # (B, C)
+
+    row_feasible = row_min <= tol
+    new_feasible = feasible & row_feasible.all(dim=-1)  # (B,)
+
+    row_min_for_propagation = torch.minimum(row_min, torch.zeros_like(row_min))
+    others_min = row_min_for_propagation.unsqueeze(-1) - min_contrib
+    candidate = -others_min / a_safe.unsqueeze(0)
+    candidate = torch.where(nonzero_mask.unsqueeze(0), candidate, torch.zeros_like(candidate))
+
+    pos_inf = torch.full((), float("inf"), dtype=dtype, device=device)
+    neg_inf = torch.full((), float("-inf"), dtype=dtype, device=device)
+
+    upper_cands = torch.where(
+        pos_mask.unsqueeze(0) & new_feasible.view(B, 1, 1),
+        candidate,
+        pos_inf,
+    )
+    tightest_upper = upper_cands.min(dim=1).values
+
+    lower_cands = torch.where(
+        neg_mask.unsqueeze(0) & new_feasible.view(B, 1, 1),
+        candidate,
+        neg_inf,
+    )
+    tightest_lower = lower_cands.max(dim=1).values
+
+    new_upper = torch.minimum(upper, tightest_upper)
+    new_lower = torch.maximum(lower, tightest_lower)
+    new_feasible = new_feasible & (new_lower <= new_upper + tol).all(dim=-1)
+
+    return new_lower, new_upper, new_feasible
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def propagate_affine_box_domains(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    affine_a: torch.Tensor,
+    affine_b: torch.Tensor,
+    max_iter: int = 20,
+    tol: float | None = None,
+    chunk_size: int | None = None,
+    use_distributed: bool = False,
+    process_group=None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Tighten a box batch against affine constraints ``A x + b <= 0``.
+
+    Parameters
+    ----------
+    lower, upper : Tensor
+        Box bounds. Shape ``(D,)`` for a single box or ``(B, D)`` for a batch.
+    affine_a : Tensor
+        Constraint matrix of shape ``(C, D)`` or ``(D,)`` for a single constraint.
+    affine_b : Tensor
+        Constraint offsets, shape ``(C,)``.
+    max_iter : int
+        Maximum number of outer propagation sweeps.
+    tol : float, optional
+        Feasibility and convergence tolerance. Defaults to ``sqrt(eps)`` of the
+        tensor dtype, which is more robust than ``100*eps`` for accumulated
+        floating-point error.
+    chunk_size : int, optional
+        If set, constraints are processed in chunks of this size to cap the
+        ``(B, C, D)`` intermediate memory at ``B * chunk_size * D`` elements.
+        If ``None`` (default), a conservative memory-based heuristic is used.
+    use_distributed : bool
+        If True, split the box batch evenly across ``dist.get_world_size()``
+        ranks, propagate in parallel, and all_gather the result. Requires
+        ``torch.distributed`` to be initialized.
+    process_group : optional
+        Process group passed to distributed collectives. None = default group.
+
+    Returns
+    -------
+    lower, upper : Tensor
+        Tightened bounds (same shape as input).
+    feasible : Tensor
+        Boolean mask; ``True`` for boxes not proven infeasible. Same batch shape.
+    """
+    lower_t, upper_t, squeeze = _normalize_box_batch(lower, upper)
+    device = lower_t.device
+    dtype  = lower_t.dtype
+
+    if max_iter < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
+    if chunk_size is not None and int(chunk_size) < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    if tol is None:
+        tol = math.sqrt(torch.finfo(dtype).eps)
+    tol_t = torch.as_tensor(tol, dtype=dtype, device=device)
+
+    a_t = torch.as_tensor(affine_a, dtype=dtype, device=device)
+    b_t = torch.as_tensor(affine_b, dtype=dtype, device=device).reshape(-1)
+
+    # --- Validation ---
+    if a_t.numel() == 0:
+        if b_t.numel() != 0:
+            raise ValueError("affine_a is empty but affine_b is not.")
+        feasible = (lower_t <= upper_t + tol_t).all(dim=-1)
+        if squeeze:
+            return lower_t.squeeze(0), upper_t.squeeze(0), feasible.squeeze(0)
+        return lower_t, upper_t, feasible
+
+    if a_t.ndim == 1:
+        a_t = a_t.unsqueeze(0)
+    if a_t.ndim != 2:
+        raise ValueError(f"affine_a must be 2-D (C, D), got shape {tuple(a_t.shape)}")
+    if a_t.shape[1] != lower_t.shape[1]:
+        raise ValueError(
+            f"affine_a dim {a_t.shape[1]} != box dim {lower_t.shape[1]}"
+        )
+    if b_t.numel() != a_t.shape[0]:
+        raise ValueError(
+            f"affine_a has {a_t.shape[0]} rows but affine_b has {b_t.numel()} entries"
+        )
+
+    if lower_t.shape[0] == 0:
+        feasible = torch.empty(0, dtype=torch.bool, device=device)
+        if squeeze:
+            return lower_t.squeeze(0), upper_t.squeeze(0), feasible.squeeze(0)
+        return lower_t, upper_t, feasible
+
+    split_sizes: list[int] | None = None
+    if use_distributed:
+        if not dist.is_initialized():
+            raise RuntimeError(
+                "torch.distributed is not initialized; call dist.init_process_group first."
+            )
+        rank = dist.get_rank(process_group)
+        world_size = dist.get_world_size(process_group)
+        lower_t, upper_t, split_sizes = _shard_boxes(lower_t, upper_t, rank, world_size)
+
+    feasible = (lower_t <= upper_t + tol_t).all(dim=-1)
+
+    C = a_t.shape[0]
+    effective_chunk = (
+        int(chunk_size)
+        if chunk_size is not None
+        else _default_constraint_chunk_size(lower_t.shape[0], lower_t.shape[1], C, dtype)
+    )
+    effective_chunk = max(1, min(C, effective_chunk))
+
+    def _max_abs_delta(current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+        if current.numel() == 0:
+            return torch.zeros((), dtype=dtype, device=device)
+        return (current - previous).abs().max()
+
+    for _ in range(max_iter):
+        lo_prev = lower_t.clone()
+        hi_prev = upper_t.clone()
+
+        for c_start in range(0, C, effective_chunk):
+            c_end = min(c_start + effective_chunk, C)
+            a_chunk = a_t[c_start:c_end]
+            b_chunk = b_t[c_start:c_end]
+
+            lower_t, upper_t, feasible = _propagate_pass(
+                lower_t, upper_t, a_chunk, b_chunk, tol_t, feasible
+            )
+
+        delta = torch.maximum(
+            _max_abs_delta(lower_t, lo_prev),
+            _max_abs_delta(upper_t, hi_prev),
+        )
+        if delta <= tol_t or not bool(torch.any(feasible)):
+            break
+
+    if use_distributed and split_sizes is not None:
+        lower_t, upper_t, feasible = _gather_boxes(
+            lower_t,
+            upper_t,
+            feasible,
+            split_sizes,
+            process_group=process_group,
+        )
+
+    if squeeze:
+        return lower_t.squeeze(0), upper_t.squeeze(0), feasible.squeeze(0)
+    return lower_t, upper_t, feasible
+
+
+def propagate_constraint_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    constraints,
+    max_iter: int = 20,
+    tol: float | None = None,
+):
+    """Propagate a box batch using the cached affine constraint bundle if available."""
+    affine_a = getattr(constraints, "affine_a", None)
+    affine_b = getattr(constraints, "affine_b", None)
+    if affine_a is None or affine_b is None:
+        lower_t, upper_t, squeeze_batch = _normalize_box_batch(lower, upper)
+        if tol is None:
+            tol = 100.0 * torch.finfo(lower_t.dtype).eps
+        tol_t = torch.as_tensor(tol, dtype=lower_t.dtype, device=lower_t.device)
+        feasible_mask = torch.all(lower_t <= (upper_t + tol_t), dim=-1)
+        if squeeze_batch:
+            return lower_t.squeeze(0), upper_t.squeeze(0), feasible_mask.squeeze(0)
+        return lower_t, upper_t, feasible_mask
+
+    return propagate_affine_box_domains(
+        lower,
+        upper,
+        affine_a=affine_a,
+        affine_b=affine_b,
+        max_iter=max_iter,
+        tol=tol,
+    )
+
+
 def rule_out_domains(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -964,8 +1315,6 @@ def rule_out_domains(
     box_tuple = create_tensor_tuple(lower, upper)
 
     consts = constraints(box_tuple) if constraints is not None else None
-    if consts is not None and not isinstance(consts, IntervalTensor):
-        consts = stack_symbolic_outputs(consts, box_tuple)
     if consts is not None:
         keep &= torch.all(consts.lower <= 0, dim=0)
 
@@ -1057,7 +1406,6 @@ def split_boxes_multidim(
     upper_bounds,
     n: int,
     split_points: int = 1,
-    return_parent_index: bool = False,
 ):
     """
     Vectorized split of many boxes along up to `n` widest dimensions per box.
@@ -1073,10 +1421,6 @@ def split_boxes_multidim(
     split_points : int
         Number of uniform interior split points per selected dimension.
         `split_points=1` reproduces midpoint splitting.
-    return_parent_index : bool
-        When ``True``, also return a vector mapping each flattened child box
-        back to its parent row in the input batch.
-
     Returns
     -------
     sub_lower : torch.Tensor
@@ -1128,13 +1472,7 @@ def split_boxes_multidim(
 
     sub_lower = sub_lower.reshape(num_boxes * num_children, dim)
     sub_upper = sub_upper.reshape(num_boxes * num_children, dim)
-    if not return_parent_index:
-        return sub_lower, sub_upper
-
-    parent_index = torch.arange(num_boxes, device=lower.device).repeat_interleave(
-        num_children
-    )
-    return sub_lower, sub_upper, parent_index
+    return sub_lower, sub_upper
 
 def stack_constraint_values(constraints: Callable | None, x: torch.Tensor) -> torch.Tensor | None:
     """Evaluate a constraint callable and stack the scalar outputs.
@@ -1195,7 +1533,6 @@ def feasibility_via_points(
     interval_cost: Callable,
     npoints: int = 3000000,
     max_constraint_violation: float = 0.0,
-    point_chunk_size: int | None = None,
 ):
     """Sample candidate points in boxes and return the best feasible incumbent found."""
     if isinstance(lower, IntervalTensor):
@@ -1210,58 +1547,35 @@ def feasibility_via_points(
     if total_points < 1:
         raise ValueError(f"npoints must be >= 1, got {npoints}")
 
-    chunk_size = total_points if point_chunk_size is None else int(point_chunk_size)
-    if chunk_size < 1:
-        raise ValueError(
-            f"point_chunk_size must be >= 1 when provided, got {point_chunk_size}"
-        )
-
     widths = upper - lower
     samples_per_domain = total_points
     total_samples = num_domains * samples_per_domain
-    best_point = None
-    best_value = None
+    domain_idx = torch.arange(total_samples, device=lower.device)
+    domain_idx = torch.div(
+        domain_idx,
+        samples_per_domain,
+        rounding_mode="floor",
+    )
+    points = torch.rand(
+        (total_samples, dim),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    points_flat = lower[domain_idx] + points * widths[domain_idx]
 
-    for start in range(0, total_samples, chunk_size):
-        current_chunk = min(chunk_size, total_samples - start)
-        flat_indices = torch.arange(
-            start,
-            start + current_chunk,
-            device=lower.device,
-        )
-        domain_idx = torch.div(
-            flat_indices,
-            samples_per_domain,
-            rounding_mode="floor",
-        )
-        points = torch.rand(
-            (current_chunk, dim),
-            dtype=lower.dtype,
-            device=lower.device,
-        )
-        points_flat = lower[domain_idx] + points * widths[domain_idx]
-
-        costs = interval_cost(points_flat.T)
-        values = stack_constraint_values(constraints, points_flat.T)
-
-        tol = torch.as_tensor(
-            max_constraint_violation, dtype=values.dtype, device=values.device
-        )
-        feasible_mask = torch.all(values <= tol, dim=0)
-        if not bool(torch.any(feasible_mask)):
-            continue
-
-        feasible_costs = costs[feasible_mask]
-        feasible_points = points_flat[feasible_mask]
-        chunk_best_idx = feasible_costs.argmin(dim=0)
-        chunk_best_value = feasible_costs[chunk_best_idx]
-        if best_value is None or bool(chunk_best_value < best_value):
-            best_value = chunk_best_value
-            best_point = feasible_points[chunk_best_idx]
-
-    if best_point is None:
+    costs = interval_cost(points_flat.T)
+    values = stack_constraint_values(constraints, points_flat.T)
+    tol = torch.as_tensor(
+        max_constraint_violation, dtype=values.dtype, device=values.device
+    )
+    feasible_mask = torch.all(values <= tol, dim=0)
+    if not bool(torch.any(feasible_mask)):
         return -1
-    return best_point
+
+    feasible_costs = costs[feasible_mask]
+    feasible_points = points_flat[feasible_mask]
+    best_idx = feasible_costs.argmin(dim=0)
+    return feasible_points[best_idx]
 
 def evaluate_affine_lower_bounds(
     cut_a: torch.Tensor,
@@ -1346,59 +1660,6 @@ def _sanitize_mc_cut_candidates(
     safe_cut_b = torch.where(invalid_cut, fallback_b, cut_b)
     safe_cut_lb = torch.where(invalid_cut, fallback_lb, cut_lb)
     return safe_cut_a, safe_cut_b, safe_cut_lb
-
-
-def _normalize_cut_bundle(
-    cut_a: torch.Tensor | None,
-    cut_b: torch.Tensor | None,
-    cut_mask: torch.Tensor | None,
-    *,
-    batch_size: int,
-    dim: int,
-    dtype,
-    device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Normalize optional affine state into a `(N, K, d)` bundle layout."""
-    if cut_a is None or cut_b is None:
-        return (
-            torch.empty((batch_size, 0, dim), dtype=dtype, device=device),
-            torch.empty((batch_size, 0), dtype=dtype, device=device),
-            torch.empty((batch_size, 0), dtype=torch.bool, device=device),
-        )
-
-    if cut_a.ndim == 2:
-        cut_a = cut_a.unsqueeze(1)
-    if cut_b.ndim == 1:
-        cut_b = cut_b.unsqueeze(1)
-    if cut_a.ndim != 3 or cut_b.ndim != 2:
-        raise ValueError(
-            "Affine bundle state must have shapes `(N, K, d)` / `(N, K)` or "
-            f"`(N, d)` / `(N,)`, got {tuple(cut_a.shape)} and {tuple(cut_b.shape)}."
-        )
-    if cut_a.shape[0] != batch_size or cut_b.shape[0] != batch_size:
-        raise ValueError(
-            "Affine bundle state must align with the box batch size. Got "
-            f"{cut_a.shape[0]} and {cut_b.shape[0]} for batch size {batch_size}."
-        )
-    if cut_a.shape[-1] != dim:
-        raise ValueError(
-            f"Affine bundle dimension mismatch: expected {dim}, got {cut_a.shape[-1]}."
-        )
-
-    normalized_a = cut_a.to(device=device, dtype=dtype)
-    normalized_b = cut_b.to(device=device, dtype=dtype)
-    if cut_mask is None:
-        normalized_mask = torch.ones_like(normalized_b, dtype=torch.bool, device=device)
-    else:
-        if cut_mask.ndim == 1:
-            cut_mask = cut_mask.unsqueeze(1)
-        normalized_mask = cut_mask.to(device=device, dtype=torch.bool)
-        if normalized_mask.shape != normalized_b.shape:
-            raise ValueError(
-                "cut_mask must match cut_b after normalization. Got "
-                f"{tuple(normalized_mask.shape)} and {tuple(normalized_b.shape)}."
-            )
-    return normalized_a, normalized_b, normalized_mask
 
 
 def _constant_cut_bundle(
@@ -1519,56 +1780,6 @@ def _prune_cut_bundle(
     return bounds, best_a, best_b, best_mask
 
 
-def validate_child_subset(
-    child_lower: torch.Tensor,
-    child_upper: torch.Tensor,
-    parent_lower: torch.Tensor,
-    parent_upper: torch.Tensor,
-    tol: float,
-):
-    """Ensure each child box is contained in the parent box used for cut reuse."""
-    if len(child_lower) == 0:
-        return
-
-    violations = torch.any(
-        (child_lower < (parent_lower - tol)) | (child_upper > (parent_upper + tol)),
-        dim=1,
-    )
-    if bool(torch.any(violations)):
-        raise RuntimeError(
-            "Attempted to reuse a McCormick affine cut on a box that is not a subset "
-            "of the certified parent box."
-        )
-
-
-def validate_cut_state(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    bounds: torch.Tensor,
-    cut_a: torch.Tensor,
-    cut_b: torch.Tensor,
-    cut_mask: torch.Tensor,
-    tol: float,
-):
-    """Check that each stored affine cut certifies its aligned active-box bound."""
-    if len(lower) == 0:
-        return
-
-    certified_bounds = evaluate_affine_lower_bounds(
-        cut_a,
-        cut_b,
-        lower,
-        upper,
-        cut_mask=cut_mask,
-    )
-    if not torch.allclose(bounds, certified_bounds, atol=tol, rtol=0.0):
-        max_diff = torch.max(torch.abs(bounds - certified_bounds)).item()
-        raise RuntimeError(
-            "Stored McCormick affine cuts do not certify the aligned active-box "
-            f"lower bounds (max diff {max_diff})."
-        )
-
-
 def compute_mc_lower_bounds_single_cut(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1623,15 +1834,8 @@ def compute_mc_lower_bounds_with_cut_state(
     interval_cost: Callable,
     num_cut_points: int = 3,
     mc_bundle_size: int = 8,
-    inherited_cut_a: torch.Tensor | None = None,
-    inherited_cut_b: torch.Tensor | None = None,
-    inherited_cut_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return certified McCormick bounds and the retained affine bundle.
-
-    Any inherited cut bundle supplied by the caller is normalized, validated,
-    and appended to the candidate cut set before pruning.
-    """
+    """Return certified McCormick bounds and the retained local affine bundle."""
     if len(lower) == 0:
         dim = lower.shape[1] if lower.ndim > 1 else 0
         return (
@@ -1684,29 +1888,6 @@ def compute_mc_lower_bounds_with_cut_state(
         (candidate_mask, torch.ones_like(cut_lb, dtype=torch.bool, device=lower.device)),
         dim=1,
     )
-
-    inherited_a, inherited_b, inherited_mask = _normalize_cut_bundle(
-        inherited_cut_a,
-        inherited_cut_b,
-        inherited_cut_mask,
-        batch_size=len(lower),
-        dim=dim,
-        dtype=lower.dtype,
-        device=lower.device,
-    )
-    if inherited_a.shape[1] > 0:
-        inherited_lb = evaluate_affine_cut_candidates(
-            inherited_a,
-            inherited_b,
-            lower,
-            upper,
-        )
-        inherited_mask = inherited_mask & torch.isfinite(inherited_lb)
-        inherited_mask = inherited_mask & torch.isfinite(inherited_b)
-        inherited_mask = inherited_mask & torch.all(torch.isfinite(inherited_a), dim=-1)
-        candidate_a = torch.cat((candidate_a, inherited_a), dim=1)
-        candidate_b = torch.cat((candidate_b, inherited_b), dim=1)
-        candidate_mask = torch.cat((candidate_mask, inherited_mask), dim=1)
 
     return _prune_cut_bundle(
         lower,
@@ -1863,7 +2044,6 @@ def select_local_min_candidate(
     constraints: Callable | None,
     max_constraint_violation: float,
     npoints: int = 100,
-    point_chunk_size: int | None = None,
 ):
     """Return the best incumbent candidate found inside the selected boxes."""
     if optimizer_rule == "points":
@@ -1874,7 +2054,6 @@ def select_local_min_candidate(
             interval_cost,
             npoints=npoints,
             max_constraint_violation=max_constraint_violation,
-            point_chunk_size=point_chunk_size,
         )
 
     local_best = -1
