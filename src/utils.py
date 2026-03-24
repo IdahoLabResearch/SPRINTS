@@ -778,6 +778,19 @@ def rule_out_domains_constraints(lower:torch.tensor,upper:torch.tensor,constrain
 
 def stack_symbolic_outputs(values, x):
     """Stack lambdified symbolic outputs into tensors or ``IntervalTensor`` objects."""
+    first_arg = x[0]
+    if isinstance(first_arg, IntervalTensor) and isinstance(values, IntervalTensor):
+        if (
+            values.lower.ndim == first_arg.lower.ndim + 1
+            and values.lower.shape[1:] == first_arg.lower.shape
+        ):
+            return values
+
+    if not isinstance(first_arg, IntervalTensor) and isinstance(values, torch.Tensor):
+        like = first_arg if isinstance(first_arg, torch.Tensor) else torch.as_tensor(first_arg)
+        if values.ndim == like.ndim + 1 and values.shape[1:] == like.shape:
+            return values
+
     if isinstance(values, tuple):
         outputs = values
     elif isinstance(values, list):
@@ -788,7 +801,6 @@ def stack_symbolic_outputs(values, x):
     if len(outputs) == 0:
         return None
 
-    first_arg = x[0]
     if isinstance(first_arg, IntervalTensor):
         like = first_arg.lower
         interval_mask = torch.as_tensor(
@@ -1116,14 +1128,14 @@ def propagate_affine_box_domains(
     *,
     affine_a: torch.Tensor,
     affine_b: torch.Tensor,
-    max_iter: int = 20,
+    max_iter: int = 1,
     tol: float | None = None,
     chunk_size: int | None = None,
     use_distributed: bool = False,
     process_group=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Tighten a box batch against affine constraints ``A x + b <= 0``.
+    Contract a box batch against affine constraints ``A x + b <= 0``.
 
     Parameters
     ----------
@@ -1153,7 +1165,7 @@ def propagate_affine_box_domains(
     Returns
     -------
     lower, upper : Tensor
-        Tightened bounds (same shape as input).
+        Contracted bounds (same shape as input).
     feasible : Tensor
         Boolean mask; ``True`` for boxes not proven infeasible. Same batch shape.
     """
@@ -1254,9 +1266,9 @@ def propagate_affine_box_domains(
             split_sizes,
             process_group=process_group,
         )
-
     if squeeze:
         return lower_t.squeeze(0), upper_t.squeeze(0), feasible.squeeze(0)
+
     return lower_t, upper_t, feasible
 
 
@@ -1264,8 +1276,11 @@ def propagate_constraint_boxes(
     lower: torch.Tensor,
     upper: torch.Tensor,
     constraints,
-    max_iter: int = 20,
+    max_iter: int = 100,
     tol: float | None = None,
+    chunk_size: int | None = None,
+    use_distributed: bool = False,
+    process_group=None,
 ):
     """Propagate a box batch using the cached affine constraint bundle if available."""
     affine_a = getattr(constraints, "affine_a", None)
@@ -1287,7 +1302,34 @@ def propagate_constraint_boxes(
         affine_b=affine_b,
         max_iter=max_iter,
         tol=tol,
+        chunk_size=chunk_size,
+        use_distributed=use_distributed,
+        process_group=process_group,
     )
+
+
+def tighten_boxes_via_constraints(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    constraints,
+    passes: int = 100,
+    tol: float | None = None,
+    chunk_size: int | None = None,
+    use_distributed: bool = False,
+    process_group=None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Backward-compatible wrapper that returns only the contracted box bounds."""
+    contracted_lower, contracted_upper, _ = propagate_constraint_boxes(
+        lower,
+        upper,
+        constraints,
+        max_iter=passes,
+        tol=tol,
+        chunk_size=chunk_size,
+        use_distributed=use_distributed,
+        process_group=process_group,
+    )
+    return contracted_lower, contracted_upper
 
 
 def rule_out_domains(
@@ -1314,7 +1356,11 @@ def rule_out_domains(
 
     box_tuple = create_tensor_tuple(lower, upper)
 
-    consts = constraints(box_tuple) if constraints is not None else None
+    consts = (
+        stack_symbolic_outputs(constraints(box_tuple), box_tuple)
+        if constraints is not None
+        else None
+    )
     if consts is not None:
         keep &= torch.all(consts.lower <= 0, dim=0)
 
@@ -1377,15 +1423,24 @@ def build_domain_pruner(
         return_keep_mask=return_keep_mask,
     )
 
+
+def max_box_widths(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """Return the maximum side length of each active box."""
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=upper.dtype, device=upper.device)
+
+    widths = upper - lower
+
+    if widths.ndim == 1:
+        widths = widths.unsqueeze(0)
+    return widths.max(dim=1).values
+
+
 def convergence_width(A, B, epsilon):
-    """Check convergence via the global active-set width of each variable."""
+    """Check convergence via the maximum side length of each active box."""
     if len(A) == 0:
         return True
-    min_per_var = torch.min(A, dim=0).values
-    max_per_var = torch.max(B, dim=0).values
-    widths = torch.abs(max_per_var - min_per_var)
-    print(widths)
-    return bool(torch.all(widths <= epsilon))
+    return bool(torch.all(max_box_widths(A, B) <= epsilon))
 
 
 def convergence_diameter(A, B, epsilon):
@@ -2075,25 +2130,40 @@ def select_local_min_candidate(
     return local_best
 
 
-def get_convergence_checker(convergence_criterion: str, epsilon: float):
-    """Return a convergence predicate selected once before the optimization loop.
-       Function is GPU-safe since it is called once at the start of the program
+def get_convergence_checker(*args, epsilon: float | None = None):
+    """Return a convergence predicate that accepts either gap or width convergence.
+
+    The legacy ``(criterion, epsilon=...)`` call shape is still accepted for
+    compatibility, but the criterion is ignored and the returned checker always
+    uses ``GUB OR width`` semantics.
     """
+    if epsilon is None:
+        if len(args) == 1:
+            epsilon = float(args[0])
+        elif len(args) == 2:
+            epsilon = float(args[1])
+        else:
+            raise TypeError(
+                "get_convergence_checker expects either (epsilon) or "
+                "(legacy_criterion, epsilon)."
+            )
+    elif len(args) > 1:
+        raise TypeError(
+            "get_convergence_checker expects either (epsilon) or "
+            "(legacy_criterion, epsilon=...)."
+        )
 
-    if convergence_criterion == "GUB":
-        def check_convergence(current_gub, current_lb, current_lower, current_upper):
-            return torch.abs(current_gub - current_lb) / torch.abs(current_gub) < epsilon
+    def check_convergence(current_gub, current_lb, current_lower, current_upper):
+        finite_gap = torch.isfinite(current_gub) and torch.isfinite(current_lb)
+        if finite_gap:
+            scale = torch.maximum(torch.abs(current_gub), torch.ones_like(current_gub))
+            gap_converged = bool(torch.abs(current_gub - current_lb) / scale < epsilon)
+        else:
+            gap_converged = False
+        width_converged = convergence_width(current_lower, current_upper, epsilon)
+        return gap_converged or width_converged
 
-        return check_convergence
-    if convergence_criterion in {"width", "diameter"}:
-        def check_convergence(current_gub, current_lb, current_lower, current_upper):
-            return convergence_width(current_lower, current_upper, epsilon)
-
-        return check_convergence
-    raise ValueError(
-        f"Unsupported convergence_criterion {convergence_criterion!r}. "
-        "Expected 'GUB', 'width', or 'diameter'."
-    )
+    return check_convergence
 
 
 def build_constraint_bundle(problem, symbols, constraint_eps: float):

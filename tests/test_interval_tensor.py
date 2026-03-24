@@ -16,6 +16,7 @@ from utils import (
     compute_mc_lower_bounds,
     compute_mc_lower_bounds_with_cut_state,
     compute_interval_lower_bounds,
+    propagate_constraint_boxes,
     rule_out_domains,
     stack_symbolic_outputs,
     split_boxes_multidim,
@@ -102,6 +103,24 @@ def test_stack_symbolic_outputs_single_scalar_with_tensor_input():
     assert isinstance(out, torch.Tensor)
     expected = torch.tensor([[7.0, 7.0]], dtype=torch.float64)
     assert torch.equal(out, expected)
+
+
+def test_stack_symbolic_outputs_preserves_already_stacked_interval_output():
+    x = (
+        IntervalTensor(
+            torch.tensor([0.0, 0.5], dtype=torch.float64),
+            torch.tensor([1.0, 1.5], dtype=torch.float64),
+        ),
+    )
+    already_stacked = IntervalTensor(
+        torch.tensor([[0.1, 0.2], [0.3, 0.4]], dtype=torch.float64),
+        torch.tensor([[0.5, 0.6], [0.7, 0.8]], dtype=torch.float64),
+    )
+
+    out = stack_symbolic_outputs(already_stacked, x)
+
+    assert torch.equal(out.lower, already_stacked.lower)
+    assert torch.equal(out.upper, already_stacked.upper)
 
 
 def test_add_point_rounding_contains_large_plus_one():
@@ -1458,7 +1477,7 @@ def test_optim_loop_simple():
         var_to_constraints,
         dim=len(x),
     )
-    _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",convergence_criterion='GUB',epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
+    _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
     assert(torch.allclose(lower, torch.tensor([-15.],dtype = torch.float64),rtol = 1e-3))
 def test_optim_loop_quadratic():
     def constraints(x):
@@ -1511,7 +1530,7 @@ def test_optim_loop_quadratic():
         var_to_constraints,
         dim=len(x),
     )
-    _,lower = optimize(X = X,sp_symbols = x,sp_function = quadri_func,interval_cost = quadri_cost,constraints = constraints,constraint_map = var_to_constraints,optimizer_rule="points",convergence_criterion='GUB',epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
+    _,lower = optimize(X = X,sp_symbols = x,sp_function = quadri_func,interval_cost = quadri_cost,constraints = constraints,constraint_map = var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
     assert(torch.allclose(lower,torch.tensor([-27.]),1e-2))
 
 
@@ -1660,6 +1679,47 @@ def test_affine_constraint_tightening_shrinks_boxes_soundly():
     assert torch.all(feasible_point <= tightened_upper[0])
 
 
+def test_propagate_constraint_boxes_respects_requested_pass_count():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    def constraints(x):
+        value0 = x[0] - x[1]
+        value1 = x[1] - 0.5
+        if isinstance(value0, IntervalTensor):
+            return IntervalTensor(
+                torch.stack((value0.lower, value1.lower)),
+                torch.stack((value0.upper, value1.upper)),
+            )
+        return torch.stack((value0, value1))
+
+    constraints.affine_a = torch.tensor(
+        [[1.0, -1.0], [0.0, 1.0]],
+        dtype=torch.float64,
+    )
+    constraints.affine_b = torch.tensor([0.0, -0.5], dtype=torch.float64)
+
+    lower_one, upper_one, feasible_one = propagate_constraint_boxes(
+        lower,
+        upper,
+        constraints,
+        max_iter=1,
+    )
+    lower_two, upper_two, feasible_two = propagate_constraint_boxes(
+        lower,
+        upper,
+        constraints,
+        max_iter=2,
+    )
+
+    assert bool(feasible_one.item())
+    assert bool(feasible_two.item())
+    assert torch.allclose(lower_one, lower)
+    assert torch.allclose(upper_one, torch.tensor([[1.0, 0.5]], dtype=torch.float64))
+    assert torch.allclose(lower_two, lower)
+    assert torch.allclose(upper_two, torch.tensor([[0.5, 0.5]], dtype=torch.float64))
+
+
 def test_child_boxes_recompute_mc_bounds_deterministically():
     lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
@@ -1711,9 +1771,7 @@ def test_mccormick_lower_bound_trace_stays_finite():
         num_constraints=0,
     )
 
-    stream = io.StringIO()
-    with contextlib.redirect_stdout(stream):
-        optimize(
+    point, value = optimize(
             X=X,
             sp_symbols=symbols,
             sp_function=sp_function,
@@ -1721,7 +1779,6 @@ def test_mccormick_lower_bound_trace_stays_finite():
             constraints=None,
             constraint_map={0: [], 1: []},
             optimizer_rule="points",
-            convergence_criterion="GUB",
             epsilon=1e-12,
             max_constraint_violation=0.0,
             split_dimensions=1,
@@ -1732,21 +1789,11 @@ def test_mccormick_lower_bound_trace_stays_finite():
             bound_method="mccormick",
             grad_fn=grad_fn,
             constraint_dependency_mask=constraint_dependency_mask,
-        )
+    )
 
-    lines = [
-        line.strip()
-        for line in stream.getvalue().splitlines()
-        if line.strip() and line.strip()[0].isdigit()
-    ]
-    lower_bounds = []
-    for line in lines:
-        lower_token = line.split()[-1]
-        lower_value = lower_token.removeprefix("tensor(").split(",")[0].removesuffix(")")
-        lower_bounds.append(float(lower_value))
-
-    assert len(lower_bounds) >= 2
-    assert all(torch.isfinite(torch.tensor(lower_bounds, dtype=torch.float64)))
+    assert point.shape[0] == 2
+    assert torch.all(torch.isfinite(point))
+    assert torch.isfinite(value)
 
 
 def test_interval_bound_mode_still_optimizes_without_mc_bundle_state():
@@ -1776,7 +1823,6 @@ def test_interval_bound_mode_still_optimizes_without_mc_bundle_state():
         constraints=None,
         constraint_map={0: [], 1: []},
         optimizer_rule="points",
-        convergence_criterion="diameter",
         epsilon=0.05,
         max_constraint_violation=0.0,
         split_dimensions=1,

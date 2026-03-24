@@ -25,7 +25,7 @@ torch.set_default_dtype(torch.float64)
 torch.set_printoptions(precision=16)
 torch.backends.cudnn.deterministic = False
 torch.backends.cudnn.benchmark = True
-#torch.set_default_device('cuda:0')
+torch.set_default_device('cuda:0')
 
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
@@ -33,22 +33,25 @@ COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2","LIQUID"]
 X_TARGET = {"CR": 0.2}
 
-T = 1500.0
+T = 1800.0
 P = 1.0
 N_TOTAL = 1.0
 
 CONSTRAINT_EPS = 5e-11
 OPTIMIZER_RULE = "points"
-CONVERGENCE_CRITERION = "GUB"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-11
 SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 MC_CUT_POINTS = 10
 MC_BUNDLE_SIZE = 1
-TOP_K_BOXES = 1000
+TOP_K_BOXES = 10000
 NPOINTS = 1000
 BOUND_METHOD = "mccormick"
+CONSTRAINT_PROPAGATION_PASSES = 1
+CONSTRAINT_PROPAGATION_TOL = None
+CONSTRAINT_CHUNK_SIZE = None
+USE_DISTRIBUTED_PROPAGATION = False
 
 
 @lru_cache(maxsize=8)
@@ -127,15 +130,33 @@ def build_problem_setup(tdb_path: str):
     constraints = artifacts["constraints"]
     constraint_exprs = artifacts["constraint_exprs"]
     constraint_map = artifacts["constraint_map"]
+    propagation_kwargs = {
+        "max_iter": CONSTRAINT_PROPAGATION_PASSES,
+        "tol": CONSTRAINT_PROPAGATION_TOL,
+        "chunk_size": CONSTRAINT_CHUNK_SIZE,
+        "use_distributed": USE_DISTRIBUTED_PROPAGATION,
+    }
 
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
     )
+    affine_a = getattr(constraints, "affine_a", None)
+    affine_b = getattr(constraints, "affine_b", None)
+    if affine_a is not None and affine_b is not None:
+        constraints.affine_a = affine_a.to(
+            device=domain.lower.device,
+            dtype=domain.lower.dtype,
+        )
+        constraints.affine_b = affine_b.to(
+            device=domain.lower.device,
+            dtype=domain.lower.dtype,
+        )
     tightened_lower, tightened_upper, feasible_mask = propagate_constraint_boxes(
         domain.lower.unsqueeze(0),
         domain.upper.unsqueeze(0),
         constraints,
+        **propagation_kwargs,
     )
     if tightened_lower.numel() == 0 or not bool(
         torch.as_tensor(feasible_mask).all().item()
@@ -191,21 +212,10 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--convergence-criterion",
-        choices=("GUB", "width", "diameter"),
-        default=os.environ.get("CONVERGENCE_CRITERION", CONVERGENCE_CRITERION),
-        help=(
-            "Stopping rule for branch-and-bound. "
-            "Use 'GUB' for incumbent/lower-bound gap convergence or "
-            "'width' for per-box variable-width convergence. "
-            "'diameter' is kept as a compatibility alias for 'width'."
-        ),
-    )
-    parser.add_argument(
         "--epsilon",
         type=float,
         default=float(os.environ.get("EPSILON", EPSILON)),
-        help="Tolerance used by the selected convergence criterion.",
+        help="Tolerance used by the combined GUB-or-width convergence rule.",
     )
     parser.add_argument(
         "--mc-bundle-size",
@@ -235,7 +245,6 @@ def main():
         grad_fn=setup["grad_fn"],
         constraint_dependency_mask=setup["constraint_dependency_mask"],
         optimizer_rule=OPTIMIZER_RULE,
-        convergence_criterion=args.convergence_criterion,
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
         split_dimensions=SPLIT_DIMENSIONS,
@@ -245,6 +254,10 @@ def main():
         top_k_boxes=TOP_K_BOXES,
         npoints=NPOINTS,
         bound_method=args.bound_method,
+        constraint_propagation_passes=CONSTRAINT_PROPAGATION_PASSES,
+        constraint_propagation_tol=CONSTRAINT_PROPAGATION_TOL,
+        constraint_chunk_size=CONSTRAINT_CHUNK_SIZE,
+        use_distributed_propagation=USE_DISTRIBUTED_PROPAGATION,
     )
     optimize_elapsed = time.time() - optimize_start
     total_elapsed = time.time() - total_start
@@ -252,7 +265,6 @@ def main():
     print("symbols:", setup["symbol_order"])
     print("point:", point)
     print("objective:", value)
-    print(f"convergence_criterion: {args.convergence_criterion}")
     print(f"epsilon: {args.epsilon}")
     print(f"mc_bundle_size: {args.mc_bundle_size}")
     print(f"setup_time_s: {setup_elapsed:.6f}")

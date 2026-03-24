@@ -30,7 +30,6 @@ def optimize(
     constraints,
     constraint_map,
     optimizer_rule="points",
-    convergence_criterion="GUB",
     epsilon=1e-4,
     max_constraint_violation=0,
     split_dimensions: int = 5,
@@ -42,6 +41,11 @@ def optimize(
     bound_method: str = "mccormick",
     grad_fn=None,
     constraint_dependency_mask: torch.Tensor | None = None,
+    constraint_propagation_passes: int = 100,
+    constraint_propagation_tol: float | None = None,
+    constraint_chunk_size: int | None = None,
+    use_distributed_propagation: bool = False,
+    propagation_process_group=None,
 ):
     """Run the branch-and-bound search on the reduced Gibbs minimization problem.
 
@@ -50,9 +54,9 @@ def optimize(
     stores the corresponding valid lower bounds. Each iteration selects the
     most promising boxes, samples a feasible incumbent candidate, splits the
     selected boxes, prunes infeasible or dominated children, and checks the
-    requested convergence criterion.
+    combined ``GUB OR width`` convergence rule.
     """
-    check_convergence = get_convergence_checker(convergence_criterion, epsilon)
+    check_convergence = get_convergence_checker(epsilon)
     gub = torch.tensor(float("inf"), dtype=X.lower.dtype, device=X.lower.device)
 
     if grad_fn is None:
@@ -92,15 +96,25 @@ def optimize(
         mc_cut_points=mc_cut_points,
         mc_bundle_size=mc_bundle_size,
     )
+    propagation_kwargs = {
+        "max_iter": constraint_propagation_passes,
+        "tol": constraint_propagation_tol,
+        "chunk_size": constraint_chunk_size,
+        "use_distributed": use_distributed_propagation,
+        "process_group": propagation_process_group,
+    }
 
     A, B = split_boxes_multidim(
-        mins, maxes, split_dimensions, split_points=1
+        mins, maxes, split_dimensions=split_dimensions, split_points=10
     )
+
     A, B, feasible_mask = propagate_constraint_boxes(
         A,
         B,
         constraints,
+        **propagation_kwargs,
     )
+
     A, B = _normalize_box_batch(A, B)
     feasible_mask = torch.as_tensor(
         feasible_mask,
@@ -108,13 +122,8 @@ def optimize(
         device=A.device,
     )
 
-    if feasible_mask.ndim == 0:
-        if not bool(feasible_mask.item()):
-            A = A[:0]
-            B = B[:0]
-    else:
-        A = A[feasible_mask]
-        B = B[feasible_mask]
+    A = A[feasible_mask]
+    B = B[feasible_mask]
 
     A, B = prune_domains(A, B)
     C = lower_bound_fn(A, B)
@@ -134,12 +143,13 @@ def optimize(
         new_A, new_B = split_boxes_multidim(
             selected_lower, selected_upper, split_dimensions, split_points
         )
+
         new_A, new_B, feasible_mask = propagate_constraint_boxes(
             new_A,
             new_B,
             constraints,
+            **propagation_kwargs,
         )
-        new_A, new_B = _normalize_box_batch(new_A, new_B)
         feasible_mask = torch.as_tensor(
             feasible_mask,
             dtype=torch.bool,
@@ -183,7 +193,7 @@ def optimize(
         )
 
         current_lb = C.min() if len(C) > 0 else gub
+        print(iteration,len(A),n,current_lb,gub)
         converged = len(A) == 0 or check_convergence(gub, current_lb, A, B)
         iteration += 1
-        print(iteration,len(A),n,gub,current_lb)
     return current_place, interval_cost(current_place)
