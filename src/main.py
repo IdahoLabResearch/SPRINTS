@@ -25,15 +25,15 @@ torch.set_default_dtype(torch.float64)
 torch.set_printoptions(precision=16)
 torch.backends.cudnn.deterministic = False
 torch.backends.cudnn.benchmark = True
-torch.set_default_device('cuda:0')
+#torch.set_default_device('cuda:0')
 
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2","LIQUID"]
+PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
 X_TARGET = {"CR": 0.2}
 
-T = 1800.0
+T = 800.0
 P = 1.0
 N_TOTAL = 1.0
 
@@ -97,7 +97,7 @@ def _build_cached_problem_artifacts(
         "constraint_map": constraint_map,
         "grad_fn": grad_fn,
     }
-
+print(1)
 
 def resolve_tdb_path(tdb_path: str) -> Path:
     """Resolve relative TDB paths from this file so runtime overrides stay flexible."""
@@ -136,7 +136,7 @@ def build_problem_setup(tdb_path: str):
         "chunk_size": CONSTRAINT_CHUNK_SIZE,
         "use_distributed": USE_DISTRIBUTED_PROPAGATION,
     }
-
+    print(1)
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),

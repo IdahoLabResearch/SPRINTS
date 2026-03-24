@@ -200,6 +200,17 @@ class PhaseExpressions:
     internal_cons_exprs_se: List[Any]           # SymEngine exprs
 
 
+@dataclass(frozen=True)
+class EliminationLimits:
+    """Complexity limits for conservative symbolic elimination."""
+    max_rhs_ops: int = 30
+    max_rhs_symbols: int = 4
+    mass_balance_max_rhs_ops: int = 20
+    mass_balance_max_rhs_symbols: int = 3
+    max_affine_system_size: int = 3
+    allow_mass_balance_elimination: bool = False
+
+
 # ============================================================
 # Main class
 # ============================================================
@@ -207,14 +218,15 @@ class PhaseExpressions:
 class CalphadGibbsProblem:
     """
     Builds fixed-(T,P) Gibbs energy from a TDB via PyCalphad.
-    Equality constraints (mass balance + internal constraints) are solved
-    symbolically and substituted into Gibbs to eliminate design variables.
+    Equality constraints are reduced conservatively: only cheap, structurally
+    safe substitutions are applied symbolically, and the remaining equalities
+    stay explicit for the optimizer to enforce.
 
-    Key implementation changes vs prior version:
-      - NO sp.simplify anywhere in build path (avoids hangs)
+    Key implementation choices:
       - Freeze T,P,R numerically and collapse Piecewise to the active branch
+      - Prefer direct affine eliminations for internal normalizations
+      - Defer large or coupled symbolic equalities to optimizer constraints
       - lambdify uses provided symbol ordering
-      - explicit constraint callables are removed from the optimization path
     """
 
     def __init__(
@@ -246,6 +258,7 @@ class CalphadGibbsProblem:
         self.deferred_constraint_names: List[str] = []
         self.deferred_constraint_senses: List[str] = []
         self._deferred_constraint_targets: List[str] = []
+        self.elimination_report: List[Dict[str, str]] = []
 
     # ------------------------------------------------------------
     # Components/phase setup
@@ -502,7 +515,6 @@ class CalphadGibbsProblem:
 
         if not ordered_symbols:
             return [], {}
-
         symbol_freq: Dict[sp.Symbol, int] = {s: 0 for s in ordered_symbols}
         for eq in eq_exprs:
             for s in eq.free_symbols:
@@ -542,7 +554,6 @@ class CalphadGibbsProblem:
 
         for eq_idx in eq_order:
             _try_match(eq_idx, set())
-
         # Build targets in equation order so solve(eq_exprs, targets) stays deterministic.
         eq_to_sym: Dict[int, sp.Symbol] = {eq_idx: s for s, eq_idx in match_sym_to_eq.items()}
         targets = [eq_to_sym[i] for i in range(len(eq_exprs)) if i in eq_to_sym]
@@ -565,63 +576,167 @@ class CalphadGibbsProblem:
             return den == 0
         return not den.free_symbols.isdisjoint(symbol_set)
 
-    def _collect_safe_linear_single_eq_subs(
+    def _resolve_elimination_limits(
+        self,
+        elimination_policy: str,
+        elimination_limits: Optional[Any],
+    ) -> EliminationLimits:
+        """Normalize elimination settings to the conservative dataclass form."""
+        if elimination_policy != "conservative":
+            raise ValueError(
+                f"Unsupported elimination_policy {elimination_policy!r}. "
+                "Only 'conservative' is implemented."
+            )
+        if elimination_limits is None:
+            return EliminationLimits()
+        if isinstance(elimination_limits, EliminationLimits):
+            return elimination_limits
+        if isinstance(elimination_limits, dict):
+            return EliminationLimits(**elimination_limits)
+        raise TypeError(
+            "elimination_limits must be None, an EliminationLimits instance, or a dict."
+        )
+
+    def _record_elimination_decision(
+        self,
+        eq_name: str,
+        target: Optional[sp.Symbol],
+        pass_name: str,
+        status: str,
+        reason: str,
+    ) -> None:
+        """Append a stable elimination diagnostic entry for debugging and tests."""
+        self.elimination_report.append(
+            {
+                "eq_name": eq_name,
+                "target": "" if target is None else _sanitize_name(str(target)),
+                "pass_name": pass_name,
+                "status": status,
+                "reason": reason,
+            }
+        )
+
+    def _is_internal_constraint_name(self, eq_name: str) -> bool:
+        """Return True for per-phase internal normalization constraints."""
+        return ":internal_constraint:" in eq_name
+
+    def _is_total_amount_name(self, eq_name: str) -> bool:
+        """Return True for the total-moles equality."""
+        return eq_name == "system_amount:N"
+
+    def _is_mass_balance_name(self, eq_name: str) -> bool:
+        """Return True for component mass-balance equalities."""
+        return eq_name.startswith("mass_balance:")
+
+    def _reduced_constraint_expr(
+        self,
+        eq_expr: sp.Expr,
+        sub_map: Dict[sp.Symbol, sp.Expr],
+    ) -> sp.Expr:
+        """Apply current substitutions to a constraint expression."""
+        if sub_map:
+            eq_expr = eq_expr.subs(sub_map, simultaneous=True)
+        return sp.simplify(eq_expr)
+
+    def _is_affine_in_symbols(
+        self,
+        expr: sp.Expr,
+        symbols: Sequence[sp.Symbol],
+    ) -> bool:
+        """Return True when expr is affine in the provided symbols."""
+        active_symbols = [s for s in symbols if s in expr.free_symbols]
+        if not active_symbols:
+            return True
+        try:
+            poly = sp.Poly(sp.expand(expr), *active_symbols, domain="EX")
+        except sp.PolynomialError:
+            return False
+        return poly.total_degree() <= 1
+
+    def _choose_internal_constraint_target(
+        self,
+        eq_expr: sp.Expr,
+    ) -> Optional[sp.Symbol]:
+        """Pick the deterministic site-fraction target for an internal sum-to-one constraint."""
+        candidates = sorted(eq_expr.free_symbols, key=lambda s: _sanitize_name(str(s)))
+        if not candidates:
+            return None
+
+        if self.dependent_component is not None:
+            dependent_matches = [
+                s for s in candidates
+                if _sanitize_name(str(s)).endswith(self.dependent_component)
+            ]
+            if dependent_matches:
+                return dependent_matches[0]
+
+        return candidates[-1]
+
+    def _solve_affine_target(
+        self,
+        eq_expr: sp.Expr,
+        target: sp.Symbol,
+        symbol_set: set[sp.Symbol],
+    ) -> Tuple[Optional[sp.Expr], Optional[str]]:
+        """Solve a single affine equality for a chosen target without global solve."""
+        expr = sp.expand(sp.simplify(eq_expr))
+        if target not in expr.free_symbols:
+            return None, "deferred_non_affine_rhs"
+
+        coeff = sp.simplify(expr.coeff(target))
+        if coeff == 0 or coeff.free_symbols:
+            return None, "deferred_non_affine_rhs"
+
+        residual = sp.simplify(expr - coeff * target)
+        if target in residual.free_symbols:
+            return None, "deferred_non_affine_rhs"
+
+        rhs = sp.simplify(-residual / coeff)
+        if self._has_symbolic_denominator(rhs, symbol_set - {target}):
+            return None, "deferred_symbolic_denominator"
+
+        return rhs, None
+
+    def _rhs_acceptance_reason(
+        self,
+        rhs: sp.Expr,
+        symbols: Sequence[sp.Symbol],
+        max_ops: int,
+        max_symbols: int,
+    ) -> Optional[str]:
+        """Validate denominator, affine structure, and expression-size budgets."""
+        symbol_set = set(symbols)
+        if self._has_symbolic_denominator(rhs, symbol_set):
+            return "deferred_symbolic_denominator"
+        if not self._is_affine_in_symbols(rhs, symbols):
+            return "deferred_non_affine_rhs"
+        if sp.count_ops(rhs) > max_ops or len(rhs.free_symbols) > max_symbols:
+            return "deferred_rhs_too_large"
+        return None
+
+    def _remaining_constraint_system(
         self,
         eq_exprs: List[sp.Expr],
-        symbols: List[sp.Symbol],
-        allowed_targets: Optional[set[sp.Symbol]] = None,
-        excluded: Optional[set[sp.Symbol]] = None,
-    ) -> Tuple[Dict[sp.Symbol, sp.Expr], Dict[sp.Symbol, int]]:
-        """
-        Collect safe substitutions from single affine equations eq=0.
-        Useful fallback when multi-equation solve skips an otherwise valid
-        elimination (e.g. n1 + n2 - 1 = 0 -> n1 = 1 - n2).
-        """
-        excluded = excluded or set()
-        allowed_targets = allowed_targets or set(symbols)
-        symbol_set = set(symbols)
-        sub_map: Dict[sp.Symbol, sp.Expr] = {}
-        source_eq_idx: Dict[sp.Symbol, int] = {}
+        eq_names: List[str],
+        used_eq_indices: set[int],
+        sub_map: Dict[sp.Symbol, sp.Expr],
+    ) -> Tuple[List[int], List[sp.Expr], List[str]]:
+        """Return the non-eliminated constraints after applying current substitutions."""
+        active_indices: List[int] = []
+        active_exprs: List[sp.Expr] = []
+        active_names: List[str] = []
 
-        for eq_idx, eq in enumerate(eq_exprs):
-            expr = sp.expand(sp.simplify(eq))
-            if expr == 0:
+        for idx, (eq_expr, eq_name) in enumerate(zip(eq_exprs, eq_names)):
+            if idx in used_eq_indices:
                 continue
-
-            try:
-                poly = sp.Poly(expr, *symbols, domain="EX")
-            except sp.PolynomialError:
+            reduced = self._reduced_constraint_expr(eq_expr, sub_map)
+            if reduced == 0:
                 continue
-            if poly.total_degree() != 1:
-                continue
+            active_indices.append(idx)
+            active_exprs.append(reduced)
+            active_names.append(eq_name)
 
-            coeffs = {s: sp.simplify(expr.coeff(s)) for s in symbols if sp.simplify(expr.coeff(s)) != 0}
-            if not coeffs:
-                continue
-
-            const_term = sp.simplify(expr - sum(coeffs[s] * s for s in coeffs))
-            if any(sym in const_term.free_symbols for sym in coeffs):
-                continue
-
-            candidates = sorted(
-                [s for s in coeffs.keys() if s in allowed_targets],
-                key=lambda s: (0 if coeffs[s] in (1, -1) else 1, str(s)),
-            )
-            for target in candidates:
-                if target in excluded or target in sub_map:
-                    continue
-                rhs = -const_term
-                for s, c in coeffs.items():
-                    if s != target:
-                        rhs -= c * s
-                rhs = sp.simplify(rhs / coeffs[target])
-                if self._has_symbolic_denominator(rhs, symbol_set):
-                    continue
-                sub_map[target] = rhs
-                source_eq_idx[target] = eq_idx
-                break
-
-        return sub_map, source_eq_idx
+        return active_indices, active_exprs, active_names
 
     def _constraint_substitutions_fixedTP(
         self,
@@ -630,8 +745,10 @@ class CalphadGibbsProblem:
         X_target: Dict[str, float],
         N_total: float = 1.0,
         include_total_amount: bool = True,
+        elimination_policy: str = "conservative",
+        elimination_limits: Optional[Any] = None,
     ) -> Tuple[Dict[sp.Symbol, sp.Expr], List[sp.Symbol], List[sp.Symbol], List[str]]:
-        """Solve and collect safe symbolic substitutions for fixed-state equalities."""
+        """Collect conservative symbolic substitutions for fixed-state equalities."""
         eq_exprs, symbols, eq_names, n_mb = self._build_equality_constraints_sympy_fixedTP(
             T_value,
             P_value,
@@ -639,62 +756,222 @@ class CalphadGibbsProblem:
             N_total=N_total,
             include_total_amount=include_total_amount,
         )
-        targets, target_to_eq_idx = self._choose_elimination_targets(eq_exprs, symbols, n_mb)
-        if not targets:
-            return {}, symbols, [], eq_names
-        solutions = sp.solve(
-            eq_exprs,
-            targets,
-            dict=True,
-            simplify=True,
-            rational=False,
-        )
-        if not solutions:
-            raise ValueError("Unable to solve equality constraints for variable elimination.")
+        limits = self._resolve_elimination_limits(elimination_policy, elimination_limits)
+        self.elimination_report = []
 
         symbol_set = set(symbols)
-        sol0 = solutions[0]
         sub_map: Dict[sp.Symbol, sp.Expr] = {}
-        deferred_symbols: List[sp.Symbol] = []
         used_eq_indices: set[int] = set()
-        for s in targets:
-            if s not in sol0:
-                deferred_symbols.append(s)
-                continue
-            rhs = sp.simplify(sol0[s])
-            if self._has_symbolic_denominator(rhs, symbol_set):
-                deferred_symbols.append(s)
-                continue
-            sub_map[s] = rhs
-            eq_idx = target_to_eq_idx.get(s)
-            if eq_idx is not None and 0 <= eq_idx < len(eq_names):
-                used_eq_indices.add(eq_idx)
-        # Fallback: recover safe single-equation linear eliminations that can be
-        # missed by coupled solve outputs (e.g. n_a + n_b = 1).
-        deferred_set = set(deferred_symbols)
-        linear_fallback, fallback_eq_idx = self._collect_safe_linear_single_eq_subs(
-            eq_exprs=eq_exprs,
-            symbols=symbols,
-            allowed_targets=deferred_set,
-            excluded=set(sub_map.keys()),
-        )
-        for s, rhs in linear_fallback.items():
-            if s in sub_map:
-                continue
-            sub_map[s] = rhs
-            eq_idx = fallback_eq_idx.get(s)
-            if eq_idx is not None and 0 <= eq_idx < len(eq_names):
-                used_eq_indices.add(eq_idx)
-            if s in deferred_symbols:
-                deferred_symbols.remove(s)
 
-        eliminated = [s for s in targets if s in sub_map]
-        deferred_indices = [i for i in range(len(eq_names)) if i not in used_eq_indices]
-        deferred_names = [eq_names[i] for i in deferred_indices]
-        deferred_exprs = [
-            sp.simplify(eq_exprs[i].subs(sub_map, simultaneous=True))
-            for i in deferred_indices
-        ]
+        for eq_idx in range(n_mb, len(eq_exprs)):
+            eq_name = eq_names[eq_idx]
+            if not self._is_internal_constraint_name(eq_name):
+                continue
+
+            reduced_eq = self._reduced_constraint_expr(eq_exprs[eq_idx], sub_map)
+            if reduced_eq == 0:
+                used_eq_indices.add(eq_idx)
+                continue
+
+            target = self._choose_internal_constraint_target(reduced_eq)
+            if target is None:
+                self._record_elimination_decision(
+                    eq_name,
+                    None,
+                    "internal_normalization",
+                    "deferred",
+                    "deferred_non_affine_rhs",
+                )
+                continue
+
+            rhs, reason = self._solve_affine_target(reduced_eq, target, symbol_set)
+            if reason is not None:
+                self._record_elimination_decision(
+                    eq_name,
+                    target,
+                    "internal_normalization",
+                    "deferred",
+                    reason,
+                )
+                continue
+
+            sub_map[target] = rhs
+            used_eq_indices.add(eq_idx)
+            self._record_elimination_decision(
+                eq_name,
+                target,
+                "internal_normalization",
+                "accepted",
+                "accepted_internal_affine",
+            )
+
+        total_amount_target = sp.Symbol(f"n_{self.phases[-1]}") if self.phases else None
+        for eq_idx, eq_name in enumerate(eq_names):
+            if not self._is_total_amount_name(eq_name):
+                continue
+
+            reduced_eq = self._reduced_constraint_expr(eq_exprs[eq_idx], sub_map)
+            if reduced_eq == 0:
+                used_eq_indices.add(eq_idx)
+                break
+
+            reason: Optional[str] = None
+            if total_amount_target is None:
+                reason = "deferred_solver_budget"
+            else:
+                rhs, reason = self._solve_affine_target(
+                    reduced_eq,
+                    total_amount_target,
+                    symbol_set,
+                )
+                if reason is None:
+                    remaining_symbols = [s for s in symbols if s != total_amount_target]
+                    reason = self._rhs_acceptance_reason(
+                        rhs,
+                        remaining_symbols,
+                        limits.max_rhs_ops,
+                        limits.max_rhs_symbols,
+                    )
+
+            if reason is not None:
+                self._record_elimination_decision(
+                    eq_name,
+                    total_amount_target,
+                    "total_amount",
+                    "deferred",
+                    reason,
+                )
+                break
+
+            sub_map[total_amount_target] = rhs
+            used_eq_indices.add(eq_idx)
+            self._record_elimination_decision(
+                eq_name,
+                total_amount_target,
+                "total_amount",
+                "accepted",
+                "accepted_total_amount",
+            )
+            break
+
+        active_indices, active_eq_exprs, active_names = self._remaining_constraint_system(
+            eq_exprs,
+            eq_names,
+            used_eq_indices,
+            sub_map,
+        )
+
+        if not limits.allow_mass_balance_elimination:
+            for eq_name in active_names:
+                if self._is_mass_balance_name(eq_name):
+                    self._record_elimination_decision(
+                        eq_name,
+                        None,
+                        "mass_balance_policy",
+                        "deferred",
+                        "deferred_mass_balance_policy",
+                    )
+        elif active_eq_exprs:
+            fallback_pass = "small_affine_system"
+            can_attempt = True
+            n_mass_balance_active = sum(
+                1 for name in active_names
+                if self._is_mass_balance_name(name) or self._is_total_amount_name(name)
+            )
+            targets: List[sp.Symbol] = []
+            target_to_active_eq_idx: Dict[sp.Symbol, int] = {}
+
+            if len(active_eq_exprs) > limits.max_affine_system_size:
+                can_attempt = False
+            elif not all(
+                self._is_affine_in_symbols(eq_expr, symbols)
+                for eq_expr in active_eq_exprs
+            ):
+                can_attempt = False
+            else:
+                targets, target_to_active_eq_idx = self._choose_elimination_targets(
+                    active_eq_exprs,
+                    symbols,
+                    n_mass_balance_active,
+                )
+                if not targets or len(targets) > limits.max_affine_system_size:
+                    can_attempt = False
+
+            if not can_attempt:
+                for eq_name in active_names:
+                    self._record_elimination_decision(
+                        eq_name,
+                        None,
+                        fallback_pass,
+                        "deferred",
+                        "deferred_solver_budget",
+                    )
+            else:
+                fallback_subs: Dict[sp.Symbol, sp.Expr] = {}
+                fallback_reason: Optional[str] = None
+                try:
+                    matrix, vector = sp.linear_eq_to_matrix(active_eq_exprs, targets)
+                    solutions = sp.linsolve((matrix, vector), targets)
+                except (sp.PolynomialError, ValueError):
+                    solutions = sp.EmptySet
+
+                if not solutions or len(solutions) != 1:
+                    fallback_reason = "deferred_solver_budget"
+                else:
+                    solution = next(iter(solutions))
+                    extra_params = set()
+                    for rhs in solution:
+                        extra_params.update(rhs.free_symbols.difference(symbol_set))
+                    if extra_params:
+                        fallback_reason = "deferred_solver_budget"
+                    else:
+                        target_set = set(targets)
+                        remaining_symbols = [s for s in symbols if s not in target_set]
+                        for target, rhs in zip(targets, solution):
+                            rhs = sp.simplify(rhs)
+                            if target_set.intersection(rhs.free_symbols):
+                                fallback_reason = "deferred_solver_budget"
+                                break
+                            reason = self._rhs_acceptance_reason(
+                                rhs,
+                                remaining_symbols,
+                                limits.mass_balance_max_rhs_ops,
+                                limits.mass_balance_max_rhs_symbols,
+                            )
+                            if reason is not None:
+                                fallback_reason = reason
+                                break
+                            fallback_subs[target] = rhs
+
+                if fallback_reason is not None:
+                    for target, active_eq_idx in target_to_active_eq_idx.items():
+                        eq_name = active_names[active_eq_idx]
+                        self._record_elimination_decision(
+                            eq_name,
+                            target,
+                            fallback_pass,
+                            "deferred",
+                            fallback_reason,
+                        )
+                else:
+                    for target, rhs in fallback_subs.items():
+                        sub_map[target] = rhs
+                        active_eq_idx = target_to_active_eq_idx[target]
+                        used_eq_indices.add(active_indices[active_eq_idx])
+                        self._record_elimination_decision(
+                            active_names[active_eq_idx],
+                            target,
+                            fallback_pass,
+                            "accepted",
+                            "accepted_small_affine_system",
+                        )
+
+        _active_indices, deferred_exprs, deferred_names = self._remaining_constraint_system(
+            eq_exprs,
+            eq_names,
+            used_eq_indices,
+            sub_map,
+        )
 
         self.deferred_constraints = deferred_exprs
         self.deferred_constraint_names = deferred_names
@@ -704,6 +981,7 @@ class CalphadGibbsProblem:
         # For eliminated phase amounts, preserve only the induced nonnegativity
         # constraint in reduced coordinates. For example, eliminating
         # n_BCC = 1 - n_FCC - n_LIQUID adds n_FCC + n_LIQUID - 1 <= 0.
+        eliminated = [s for s in symbols if s in sub_map]
         for s in eliminated:
             if not str(s).startswith("n_"):
                 continue
@@ -761,16 +1039,16 @@ class CalphadGibbsProblem:
         N_total: float = 1.0,
         include_total_amount: bool = True,
         eliminate_constraints: bool = True,
+        elimination_policy: str = "conservative",
+        elimination_limits: Optional[Any] = None,
     ) -> Tuple[sp.Expr, List[sp.Symbol], List[str]]:
         """Build the reduced symbolic Gibbs objective at fixed ``T`` and ``P``."""
         n_syms, y_syms_by_phase, symbols, order_names = self._decision_symbols()
-
         G_total = sp.Integer(0)
 
         for ph in self.phases:
             pe = self.phase_exprs[ph]
             GM_sym = _sympy_from_symengine(pe.GM_expr_se)
-
             # Substitute site fraction symbols (keep them symbolic)
             sub_map: Dict[sp.Expr, Any] = {}
             for yv, ys in zip(pe.y_vars, y_syms_by_phase[ph]):
@@ -789,9 +1067,11 @@ class CalphadGibbsProblem:
                 X_target,
                 N_total=N_total,
                 include_total_amount=include_total_amount,
+                elimination_policy=elimination_policy,
+                elimination_limits=elimination_limits,
             )
             if sub_map:
-                G_total = G_total.subs(sub_map)
+                G_total = G_total.subs(sub_map, simultaneous=True)
                 eliminated_names = {_sanitize_name(str(s)) for s in eliminated}
                 remaining, remaining_names = self._ordered_symbols_from_free(
                     G_total.free_symbols,
@@ -800,7 +1080,6 @@ class CalphadGibbsProblem:
                     excluded=eliminated_names,
                 )
                 return G_total, remaining, remaining_names
-
         remaining, remaining_names = self._ordered_symbols_from_free(
             G_total.free_symbols, symbols, order_names
         )
@@ -814,6 +1093,8 @@ class CalphadGibbsProblem:
         N_total: float = 1.0,
         include_total_amount: bool = True,
         eliminate_constraints: bool = True,
+        elimination_policy: str = "conservative",
+        elimination_limits: Optional[Any] = None,
         modules=None,
     ) -> Tuple[Callable[[Any], Any], sp.Expr, List[str]]:
         """Compile the fixed-state Gibbs objective into a torch-callable function.
@@ -828,6 +1109,8 @@ class CalphadGibbsProblem:
             N_total=N_total,
             include_total_amount=include_total_amount,
             eliminate_constraints=eliminate_constraints,
+            elimination_policy=elimination_policy,
+            elimination_limits=elimination_limits,
         )
         G_fn = self._compile_scalar_from_sympy(G_sym, symbols, modules=modules)
         return G_fn, G_sym, order_names
