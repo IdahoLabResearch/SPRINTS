@@ -105,7 +105,7 @@ def optimize(
     }
 
     A, B = split_boxes_multidim(
-        mins, maxes, n=split_dimensions, split_points=1
+        mins, maxes, n=split_dimensions, split_points=8
     )
 
     A, B, feasible_mask = propagate_constraint_boxes(

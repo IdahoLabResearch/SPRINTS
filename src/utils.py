@@ -1424,27 +1424,30 @@ def build_domain_pruner(
     )
 
 
-def max_box_widths(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
-    """Return the maximum side length of each active box."""
+def active_variable_diameters(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """Return the span of each variable across all active boxes."""
     if len(lower) == 0:
         return torch.empty((0,), dtype=upper.dtype, device=upper.device)
 
-    widths = upper - lower
+    return upper.max(dim=0).values - lower.min(dim=0).values
 
-    if widths.ndim == 1:
-        widths = widths.unsqueeze(0)
-    return widths.max(dim=1).values
+
+def max_box_widths(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """Backward-compatible alias for the active-variable diameter calculation."""
+
+    return active_variable_diameters(lower, upper)
 
 
 def convergence_width(A, B, epsilon):
-    """Check convergence via the maximum side length of each active box."""
+    """Check convergence via the active-variable diameter across all boxes."""
     if len(A) == 0:
         return True
-    return bool(torch.all(max_box_widths(A, B) <= epsilon))
+    print(active_variable_diameters(A,B))
+    return bool(torch.all(active_variable_diameters(A, B) <= epsilon))
 
 
 def convergence_diameter(A, B, epsilon):
-    """Backward-compatible alias for width-based convergence."""
+    """Backward-compatible alias for active-variable diameter convergence."""
     return convergence_width(A, B, epsilon)
 
 def convergence_eps(GUB,M,epsilon):
