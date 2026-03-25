@@ -2175,14 +2175,25 @@ def test_optimize_honors_initial_split_points(monkeypatch):
     assert recorded_split_points[0] == 3
 
 
-def test_optimize_dispatches_to_golden_splitter(monkeypatch):
-    recorded_calls = []
+def test_optimize_uses_uniform_initial_split_and_golden_loop_split(monkeypatch):
+    uniform_calls = []
+    golden_calls = []
+    original_uniform = optimization_loop_module.split_boxes_multidim
     original_golden = optimization_loop_module.split_boxes_multidim_golden
 
+    def tracking_uniform(lower, upper, n, split_points=1):
+        uniform_calls.append((int(n), int(split_points)))
+        return original_uniform(lower, upper, n, split_points=split_points)
+
     def tracking_golden(lower, upper, n, split_points=1):
-        recorded_calls.append((int(n), int(split_points)))
+        golden_calls.append((int(n), int(split_points)))
         return original_golden(lower, upper, n, split_points=split_points)
 
+    monkeypatch.setattr(
+        optimization_loop_module,
+        "split_boxes_multidim",
+        tracking_uniform,
+    )
     monkeypatch.setattr(
         optimization_loop_module,
         "split_boxes_multidim_golden",
@@ -2218,6 +2229,8 @@ def test_optimize_dispatches_to_golden_splitter(monkeypatch):
         split_dimensions=1,
         split_points=1,
         initial_split_points=1,
+        initial_split_strategy="uniform",
+        split_strategy="golden",
         top_k_boxes=1,
         npoints=8,
         bound_method="interval",
@@ -2225,7 +2238,10 @@ def test_optimize_dispatches_to_golden_splitter(monkeypatch):
         constraint_dependency_mask=dependency_mask,
     )
 
-    assert recorded_calls
+    assert uniform_calls
+    assert golden_calls
+    assert uniform_calls[0] == (1, 1)
+    assert golden_calls[0] == (1, 1)
 
 
 def test_build_problem_setup_uses_shared_constraint_tightening(monkeypatch):

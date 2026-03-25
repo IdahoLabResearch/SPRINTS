@@ -43,6 +43,7 @@ def optimize(
     split_dimensions: int = 5,
     split_points: int = 1,
     initial_split_points: int | None = None,
+    initial_split_strategy: str = "uniform",
     split_strategy: str = "golden",
     top_k_boxes: int = 2000,
     npoints: int = 100,
@@ -84,33 +85,34 @@ def optimize(
         interval_cost,
         bound_method=bound_method,
     )
-    if split_strategy == "uniform":
-        split_boxes = split_boxes_multidim
-    elif split_strategy == "golden":
-        split_boxes = split_boxes_multidim_golden
-    else:
+    def _resolve_splitter(strategy: str):
+        if strategy == "uniform":
+            return split_boxes_multidim
+        if strategy == "golden":
+            return split_boxes_multidim_golden
         raise ValueError(
-            f"Unsupported split_strategy {split_strategy!r}. Expected 'golden' or 'uniform'."
+            f"Unsupported split strategy {strategy!r}. Expected 'golden' or 'uniform'."
         )
+
+    root_split_boxes = _resolve_splitter(initial_split_strategy)
+    split_boxes = _resolve_splitter(split_strategy)
 
     root_split_points = (
         split_points if initial_split_points is None else initial_split_points
     )
 
-    A, B = split_boxes(
+    A, B = root_split_boxes(
         mins,
         maxes,
         n=split_dimensions,
         split_points=root_split_points,
     )
-    print(B-A)
     A, B, feasible_mask = propagate_constraint_boxes(
         A,
         B,
         constraints,
         max_iter=constraint_propagation_passes,
     )
-    print(B-A)
     A, B = _normalize_box_batch(A, B, dim=dim)
     feasible_mask = torch.as_tensor(
         feasible_mask,
@@ -214,7 +216,6 @@ def optimize(
 
         current_lb = C.min() if len(C) > 0 else gub
         converged = len(A) == 0 or check_convergence(gub, current_lb, A, B)
-        print(gub,current_lb,len(A))
     value = interval_cost(current_place)
     if return_lower_bound:
         return current_place, value, current_lb

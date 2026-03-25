@@ -37,6 +37,7 @@ SPLIT_POINTS = 1
 TOP_K_BOXES = 1000
 NPOINTS = 1000
 BOUND_METHOD = "mccormick"
+INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "golden"
 CONSTRAINT_PROPAGATION_PASSES = 3
 INITIAL_SPLIT_POINTS = 1
@@ -228,10 +229,16 @@ def parse_args():
         help="Tolerance used by the combined GUB-or-width convergence rule.",
     )
     parser.add_argument(
+        "--initial-split-strategy",
+        choices=("golden", "uniform"),
+        default=os.environ.get("INITIAL_SPLIT_STRATEGY", INITIAL_SPLIT_STRATEGY),
+        help="Box splitting strategy used only for the initial/root split.",
+    )
+    parser.add_argument(
         "--split-strategy",
         choices=("golden", "uniform"),
         default=os.environ.get("SPLIT_STRATEGY", SPLIT_STRATEGY),
-        help="Box splitting strategy used inside branch-and-bound.",
+        help="Box splitting strategy used after the initial/root split.",
     )
     parser.add_argument(
         "--linear-tightening-max-iters",
@@ -296,6 +303,7 @@ def main():
         split_dimensions=SPLIT_DIMENSIONS,
         split_points=SPLIT_POINTS,
         initial_split_points=INITIAL_SPLIT_POINTS,
+        initial_split_strategy=args.initial_split_strategy,
         split_strategy=args.split_strategy,
         top_k_boxes=TOP_K_BOXES,
         npoints=NPOINTS,
