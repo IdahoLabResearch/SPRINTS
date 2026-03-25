@@ -103,14 +103,14 @@ def optimize(
         n=split_dimensions,
         split_points=root_split_points,
     )
-    print(len(A))
+    print(B-A)
     A, B, feasible_mask = propagate_constraint_boxes(
         A,
         B,
         constraints,
         max_iter=constraint_propagation_passes,
     )
-    print(len(A))
+    print(B-A)
     A, B = _normalize_box_batch(A, B, dim=dim)
     feasible_mask = torch.as_tensor(
         feasible_mask,

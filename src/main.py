@@ -14,8 +14,8 @@ from tdb import CalphadGibbsProblem
 from utils import (
     build_constraint_bundle,
     build_constraint_dependency_mask,
+    propagate_constraint_boxes,
     sympy_grad_lambdas,
-    tighten_linear_boxes_via_lp,
 )
 
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
@@ -124,7 +124,8 @@ def build_problem_setup(
     This entrypoint freezes the thermodynamic state, eliminates solvable
     equality constraints symbolically, compiles the remaining objective and
     deferred constraints, and returns the pieces needed by the branch-and-bound
-    optimizer.
+    optimizer. The current root linear pass contracts the initial box to the
+    tightest axis-aligned box found by the Torch LP relaxations.
     """
     artifacts = _build_cached_problem_artifacts(
         str(resolve_tdb_path(tdb_path)),
@@ -162,17 +163,12 @@ def build_problem_setup(
             value.to(device=domain.lower.device, dtype=domain.lower.dtype),
         )
 
-    tightened_lower, tightened_upper, feasible_mask = tighten_linear_boxes_via_lp(
+    tightened_lower, tightened_upper, feasible_mask = propagate_constraint_boxes(
         domain.lower.unsqueeze(0),
         domain.upper.unsqueeze(0),
-        linear_a_ub=getattr(constraints, "linear_a_ub", None),
-        linear_b_ub=getattr(constraints, "linear_b_ub", None),
-        linear_a_eq=getattr(constraints, "linear_a_eq", None),
-        linear_b_eq=getattr(constraints, "linear_b_eq", None),
-        max_iters=linear_tightening_max_iters,
+        constraints,
+        max_iter=linear_tightening_max_iters,
         feas_tol=linear_tightening_feas_tol,
-        bound_tol=linear_tightening_bound_tol,
-        objective_chunk_size=linear_tightening_objective_chunk_size,
     )
     if tightened_lower.numel() == 0 or not torch.as_tensor(feasible_mask).all().item():
         raise RuntimeError(

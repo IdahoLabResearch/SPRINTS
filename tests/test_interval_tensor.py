@@ -1868,6 +1868,37 @@ def test_tighten_linear_boxes_via_lp_only_accepts_converged_bounds():
     assert torch.allclose(tightened_lower, lower)
     assert torch.allclose(tightened_upper, upper)
 
+
+def test_propagate_constraint_boxes_prefers_linear_lp_tightening_metadata():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+
+    def constraints(_x):
+        return torch.zeros((1,), dtype=torch.float64)
+
+    constraints.linear_a_ub = torch.tensor([[1.0]], dtype=torch.float64)
+    constraints.linear_b_ub = torch.tensor([0.2], dtype=torch.float64)
+    constraints.linear_a_eq = torch.empty((0, 1), dtype=torch.float64)
+    constraints.linear_b_eq = torch.empty((0,), dtype=torch.float64)
+    constraints.affine_a = torch.tensor([[1.0]], dtype=torch.float64)
+    constraints.affine_b = torch.tensor([-0.2], dtype=torch.float64)
+
+    tightened_lower, tightened_upper, feasible = propagate_constraint_boxes(
+        lower,
+        upper,
+        constraints,
+        max_iter=1000,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(
+        tightened_upper,
+        torch.tensor([[0.2]], dtype=torch.float64),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
 def test_affine_constraint_tightening_shrinks_boxes_soundly():
     lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
@@ -2197,15 +2228,15 @@ def test_optimize_dispatches_to_golden_splitter(monkeypatch):
     assert recorded_calls
 
 
-def test_build_problem_setup_uses_linear_lp_tightening(monkeypatch):
+def test_build_problem_setup_uses_shared_constraint_tightening(monkeypatch):
     recorded = {"called": False}
 
-    def tracking_tightener(lower, upper, **kwargs):
+    def tracking_screen(lower, upper, constraints, **kwargs):
         recorded["called"] = True
         feasible = torch.ones((lower.shape[0],), dtype=torch.bool, device=lower.device)
         return lower.clone(), upper.clone(), feasible
 
-    monkeypatch.setattr(main_module, "tighten_linear_boxes_via_lp", tracking_tightener)
+    monkeypatch.setattr(main_module, "propagate_constraint_boxes", tracking_screen)
 
     tdb_path = Path(__file__).resolve().parents[1] / "src" / "CrFe_Jacob.tdb"
     setup = main_module.build_problem_setup(str(tdb_path))

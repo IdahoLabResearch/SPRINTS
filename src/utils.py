@@ -1197,8 +1197,25 @@ def propagate_constraint_boxes(
     upper: torch.Tensor,
     constraints,
     max_iter: int = 100,
+    feas_tol: float = 1e-8,
 ):
-    """Propagate a box batch using the cached affine constraint bundle if available."""
+    """Contract a box batch using cached linear metadata when available."""
+    linear_metadata = any(
+        getattr(constraints, name, None) is not None
+        for name in ("linear_a_ub", "linear_b_ub", "linear_a_eq", "linear_b_eq")
+    )
+    if linear_metadata:
+        return tighten_linear_boxes_via_lp(
+            lower,
+            upper,
+            linear_a_ub=getattr(constraints, "linear_a_ub", None),
+            linear_b_ub=getattr(constraints, "linear_b_ub", None),
+            linear_a_eq=getattr(constraints, "linear_a_eq", None),
+            linear_b_eq=getattr(constraints, "linear_b_eq", None),
+            max_iters=max_iter,
+            feas_tol=feas_tol,
+        )
+
     affine_a = getattr(constraints, "affine_a", None)
     affine_b = getattr(constraints, "affine_b", None)
     if affine_a is None or affine_b is None:
@@ -1497,7 +1514,7 @@ def tighten_linear_boxes_via_lp(
     bound_tol: float = 1e-7,
     objective_chunk_size: int = 16,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Tighten box bounds by LP-based linear feasibility and bound optimization."""
+    """Tighten box bounds to the box hull of the linear feasible region."""
     lower_t, upper_t, squeeze = _normalize_box_batch(lower, upper)
     device = lower_t.device
     dtype = lower_t.dtype
