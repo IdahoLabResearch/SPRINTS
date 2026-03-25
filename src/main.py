@@ -14,14 +14,14 @@ from tdb import CalphadGibbsProblem
 from utils import (
     build_constraint_bundle,
     build_constraint_dependency_mask,
-    propagate_constraint_boxes,
     sympy_grad_lambdas,
+    tighten_linear_boxes_via_lp,
 )
 
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2",]
+PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
 X_TARGET = {"CR": 0.2}
 
 T = 800.0
@@ -32,13 +32,18 @@ CONSTRAINT_EPS = 5e-11
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-11
-SPLIT_DIMENSIONS = 3
+SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
-TOP_K_BOXES = 20000
-NPOINTS = 100
+TOP_K_BOXES = 1000
+NPOINTS = 1000
 BOUND_METHOD = "mccormick"
+SPLIT_STRATEGY = "golden"
 CONSTRAINT_PROPAGATION_PASSES = 3
-INITIAL_SPLIT_POINTS = 5
+INITIAL_SPLIT_POINTS = 1
+LINEAR_TIGHTENING_MAX_ITERS = 1000
+LINEAR_TIGHTENING_FEAS_TOL = 1e-8
+LINEAR_TIGHTENING_BOUND_TOL = 1e-7
+LINEAR_TIGHTENING_OBJECTIVE_CHUNK_SIZE = 16
 
 
 def configure_runtime():
@@ -51,6 +56,8 @@ def configure_runtime():
     torch.backends.cudnn.benchmark = True
     if torch.cuda.is_available():
         torch.set_default_device("cuda:0")
+
+
 @lru_cache(maxsize=8)
 def _build_cached_problem_artifacts(
     resolved_tdb_path: str,
@@ -104,7 +111,14 @@ def resolve_tdb_path(tdb_path: str) -> Path:
     return Path(__file__).resolve().parent / path
 
 
-def build_problem_setup(tdb_path: str):
+def build_problem_setup(
+    tdb_path: str,
+    *,
+    linear_tightening_max_iters: int = LINEAR_TIGHTENING_MAX_ITERS,
+    linear_tightening_feas_tol: float = LINEAR_TIGHTENING_FEAS_TOL,
+    linear_tightening_bound_tol: float = LINEAR_TIGHTENING_BOUND_TOL,
+    linear_tightening_objective_chunk_size: int = LINEAR_TIGHTENING_OBJECTIVE_CHUNK_SIZE,
+):
     """Build the CALPHAD problem, reduced objective, and optimizer metadata.
 
     This entrypoint freezes the thermodynamic state, eliminates solvable
@@ -131,26 +145,38 @@ def build_problem_setup(tdb_path: str):
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
     )
-    affine_a = getattr(constraints, "affine_a", None)
-    affine_b = getattr(constraints, "affine_b", None)
-    if affine_a is not None and affine_b is not None:
-        constraints.affine_a = affine_a.to(
-            device=domain.lower.device,
-            dtype=domain.lower.dtype,
+    for name in (
+        "affine_a",
+        "affine_b",
+        "linear_a_ub",
+        "linear_b_ub",
+        "linear_a_eq",
+        "linear_b_eq",
+    ):
+        value = getattr(constraints, name, None)
+        if value is None:
+            continue
+        setattr(
+            constraints,
+            name,
+            value.to(device=domain.lower.device, dtype=domain.lower.dtype),
         )
-        constraints.affine_b = affine_b.to(
-            device=domain.lower.device,
-            dtype=domain.lower.dtype,
-        )
-    tightened_lower, tightened_upper, feasible_mask = propagate_constraint_boxes(
+
+    tightened_lower, tightened_upper, feasible_mask = tighten_linear_boxes_via_lp(
         domain.lower.unsqueeze(0),
         domain.upper.unsqueeze(0),
-        constraints,
-        max_iter=CONSTRAINT_PROPAGATION_PASSES,
+        linear_a_ub=getattr(constraints, "linear_a_ub", None),
+        linear_b_ub=getattr(constraints, "linear_b_ub", None),
+        linear_a_eq=getattr(constraints, "linear_a_eq", None),
+        linear_b_eq=getattr(constraints, "linear_b_eq", None),
+        max_iters=linear_tightening_max_iters,
+        feas_tol=linear_tightening_feas_tol,
+        bound_tol=linear_tightening_bound_tol,
+        objective_chunk_size=linear_tightening_objective_chunk_size,
     )
     if tightened_lower.numel() == 0 or not torch.as_tensor(feasible_mask).all().item():
         raise RuntimeError(
-            "Initial domain became infeasible after constraint propagation."
+            "Initial domain became infeasible after linear LP tightening."
         )
     if tightened_lower.ndim == 2 and tightened_lower.shape[0] == 1:
         tightened_lower = tightened_lower[0]
@@ -205,6 +231,41 @@ def parse_args():
         default=float(os.environ.get("EPSILON", EPSILON)),
         help="Tolerance used by the combined GUB-or-width convergence rule.",
     )
+    parser.add_argument(
+        "--split-strategy",
+        choices=("golden", "uniform"),
+        default=os.environ.get("SPLIT_STRATEGY", SPLIT_STRATEGY),
+        help="Box splitting strategy used inside branch-and-bound.",
+    )
+    parser.add_argument(
+        "--linear-tightening-max-iters",
+        type=int,
+        default=int(os.environ.get("LINEAR_TIGHTENING_MAX_ITERS", LINEAR_TIGHTENING_MAX_ITERS)),
+        help="Maximum PDHG iterations for root linear LP tightening.",
+    )
+    parser.add_argument(
+        "--linear-tightening-feas-tol",
+        type=float,
+        default=float(os.environ.get("LINEAR_TIGHTENING_FEAS_TOL", LINEAR_TIGHTENING_FEAS_TOL)),
+        help="Feasibility tolerance for root linear LP tightening.",
+    )
+    parser.add_argument(
+        "--linear-tightening-bound-tol",
+        type=float,
+        default=float(os.environ.get("LINEAR_TIGHTENING_BOUND_TOL", LINEAR_TIGHTENING_BOUND_TOL)),
+        help="Accepted bound slack for root linear LP tightening.",
+    )
+    parser.add_argument(
+        "--linear-tightening-objective-chunk-size",
+        type=int,
+        default=int(
+            os.environ.get(
+                "LINEAR_TIGHTENING_OBJECTIVE_CHUNK_SIZE",
+                LINEAR_TIGHTENING_OBJECTIVE_CHUNK_SIZE,
+            )
+        ),
+        help="Number of LP objectives solved together in each root tightening chunk.",
+    )
     return parser.parse_args()
 
 
@@ -214,7 +275,13 @@ def main():
     args = parse_args()
     total_start = time.perf_counter()
     setup_start = time.perf_counter()
-    setup = build_problem_setup(args.tdb_path)
+    setup = build_problem_setup(
+        args.tdb_path,
+        linear_tightening_max_iters=args.linear_tightening_max_iters,
+        linear_tightening_feas_tol=args.linear_tightening_feas_tol,
+        linear_tightening_bound_tol=args.linear_tightening_bound_tol,
+        linear_tightening_objective_chunk_size=args.linear_tightening_objective_chunk_size,
+    )
     setup_elapsed = time.perf_counter() - setup_start
 
     optimize_start = time.perf_counter()
@@ -233,6 +300,7 @@ def main():
         split_dimensions=SPLIT_DIMENSIONS,
         split_points=SPLIT_POINTS,
         initial_split_points=INITIAL_SPLIT_POINTS,
+        split_strategy=args.split_strategy,
         top_k_boxes=TOP_K_BOXES,
         npoints=NPOINTS,
         bound_method=args.bound_method,

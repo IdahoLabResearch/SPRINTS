@@ -11,6 +11,7 @@ from utils import (
     propagate_constraint_boxes,
     select_local_min_candidate,
     split_boxes_multidim,
+    split_boxes_multidim_golden,
     sympy_grad_lambdas,
 )
 
@@ -42,6 +43,7 @@ def optimize(
     split_dimensions: int = 5,
     split_points: int = 1,
     initial_split_points: int | None = None,
+    split_strategy: str = "golden",
     top_k_boxes: int = 2000,
     npoints: int = 100,
     bound_method: str = "mccormick",
@@ -82,25 +84,33 @@ def optimize(
         interval_cost,
         bound_method=bound_method,
     )
+    if split_strategy == "uniform":
+        split_boxes = split_boxes_multidim
+    elif split_strategy == "golden":
+        split_boxes = split_boxes_multidim_golden
+    else:
+        raise ValueError(
+            f"Unsupported split_strategy {split_strategy!r}. Expected 'golden' or 'uniform'."
+        )
 
     root_split_points = (
         split_points if initial_split_points is None else initial_split_points
     )
 
-    A, B = split_boxes_multidim(
+    A, B = split_boxes(
         mins,
         maxes,
         n=split_dimensions,
         split_points=root_split_points,
     )
-
+    print(len(A))
     A, B, feasible_mask = propagate_constraint_boxes(
         A,
         B,
         constraints,
         max_iter=constraint_propagation_passes,
     )
-
+    print(len(A))
     A, B = _normalize_box_batch(A, B, dim=dim)
     feasible_mask = torch.as_tensor(
         feasible_mask,
@@ -155,7 +165,7 @@ def optimize(
         kept_upper = B[keep_mask]
         kept_bounds = C[keep_mask]
 
-        new_A, new_B = split_boxes_multidim(
+        new_A, new_B = split_boxes(
             selected_lower,
             selected_upper,
             split_dimensions,
@@ -204,7 +214,7 @@ def optimize(
 
         current_lb = C.min() if len(C) > 0 else gub
         converged = len(A) == 0 or check_convergence(gub, current_lb, A, B)
-
+        print(gub,current_lb,len(A))
     value = interval_cost(current_place)
     if return_lower_bound:
         return current_place, value, current_lb

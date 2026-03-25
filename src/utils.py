@@ -868,28 +868,12 @@ def _extract_affine_constraint_data(
     rows = []
     biases = []
     for expr in constraint_exprs:
-        try:
-            poly = sp.Poly(sp.expand(expr), *symbols)
-        except sp.PolynomialError:
+        extracted = _extract_linear_row(expr, symbols)
+        if extracted is None:
             continue
-        if poly.total_degree() > 1:
-            continue
-
-        coeff_row = []
-        for symbol in symbols:
-            coeff = sp.simplify(poly.coeff_monomial(symbol))
-            if coeff.free_symbols:
-                coeff_row = []
-                break
-            coeff_row.append(float(sp.N(coeff)))
-        if not coeff_row:
-            continue
-
-        bias = sp.simplify(poly.coeff_monomial(1))
-        if bias.free_symbols:
-            continue
+        coeff_row, bias = extracted
         rows.append(coeff_row)
-        biases.append(float(sp.N(bias)))
+        biases.append(bias)
 
     if not rows:
         return (
@@ -900,6 +884,79 @@ def _extract_affine_constraint_data(
         torch.tensor(rows, dtype=torch.float64),
         torch.tensor(biases, dtype=torch.float64),
     )
+
+
+def _extract_linear_row(
+    expr,
+    symbols,
+) -> tuple[list[float], float] | None:
+    """Extract numeric coefficients for a linear SymPy expression."""
+    try:
+        poly = sp.Poly(sp.expand(expr), *symbols)
+    except sp.PolynomialError:
+        return None
+    if poly.total_degree() > 1:
+        return None
+
+    rows = []
+    for symbol in symbols:
+        coeff = sp.simplify(poly.coeff_monomial(symbol))
+        if coeff.free_symbols:
+            return None
+        rows.append(float(sp.N(coeff)))
+
+    bias = sp.simplify(poly.coeff_monomial(1))
+    if bias.free_symbols:
+        return None
+    return rows, float(sp.N(bias))
+
+
+def _extract_linear_constraint_data(
+    constraint_exprs,
+    senses,
+    symbols,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract linear constraints in standard LP form by original sense."""
+    ub_rows = []
+    ub_rhs = []
+    eq_rows = []
+    eq_rhs = []
+
+    for expr, sense in zip(constraint_exprs, senses):
+        extracted = _extract_linear_row(expr, symbols)
+        if extracted is None:
+            continue
+        coeff_row, bias = extracted
+        rhs = -bias
+        if sense == "le":
+            ub_rows.append(coeff_row)
+            ub_rhs.append(rhs)
+        else:
+            eq_rows.append(coeff_row)
+            eq_rhs.append(rhs)
+
+    width = len(symbols)
+    linear_a_ub = (
+        torch.tensor(ub_rows, dtype=torch.float64)
+        if ub_rows
+        else torch.empty((0, width), dtype=torch.float64)
+    )
+    linear_b_ub = (
+        torch.tensor(ub_rhs, dtype=torch.float64)
+        if ub_rhs
+        else torch.empty((0,), dtype=torch.float64)
+    )
+    linear_a_eq = (
+        torch.tensor(eq_rows, dtype=torch.float64)
+        if eq_rows
+        else torch.empty((0, width), dtype=torch.float64)
+    )
+    linear_b_eq = (
+        torch.tensor(eq_rhs, dtype=torch.float64)
+        if eq_rhs
+        else torch.empty((0,), dtype=torch.float64)
+    )
+    return linear_a_ub, linear_b_ub, linear_a_eq, linear_b_eq
 
 
 def _normalize_box_batch(
@@ -1166,6 +1223,464 @@ def propagate_constraint_boxes(
     )
 
 
+def _as_linear_matrix(
+    values,
+    *,
+    dim: int,
+    dtype: torch.dtype,
+    device,
+) -> torch.Tensor:
+    if values is None:
+        return torch.empty((0, dim), dtype=dtype, device=device)
+    tensor = torch.as_tensor(values, dtype=dtype, device=device)
+    if tensor.numel() == 0:
+        return torch.empty((0, dim), dtype=dtype, device=device)
+    if tensor.ndim == 1:
+        tensor = tensor.unsqueeze(0)
+    if tensor.ndim != 2:
+        raise ValueError(
+            f"Expected a rank-2 linear constraint matrix, got shape {tuple(tensor.shape)}"
+        )
+    if tensor.shape[1] != dim:
+        raise ValueError(
+            f"Linear constraint matrix width {tensor.shape[1]} != box dim {dim}"
+        )
+    return tensor
+
+
+def _as_linear_vector(
+    values,
+    *,
+    length: int,
+    dtype: torch.dtype,
+    device,
+) -> torch.Tensor:
+    if values is None:
+        return torch.empty((0,), dtype=dtype, device=device)
+    tensor = torch.as_tensor(values, dtype=dtype, device=device).reshape(-1)
+    if tensor.numel() == 0:
+        return torch.empty((0,), dtype=dtype, device=device)
+    if tensor.numel() != length:
+        raise ValueError(
+            f"Linear constraint vector has {tensor.numel()} entries, expected {length}"
+        )
+    return tensor
+
+
+def _filter_constant_linear_rows(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    equality: bool,
+    tol: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Drop zero rows and detect constant infeasibility."""
+    if a.shape[0] == 0:
+        return a, b, False
+
+    zero_mask = torch.all(a.abs() <= tol, dim=1)
+    if equality:
+        infeasible = bool(torch.any(zero_mask & (b.abs() > tol)).item())
+    else:
+        infeasible = bool(torch.any(zero_mask & (b < -tol)).item())
+    keep_mask = ~zero_mask
+    return a[keep_mask], b[keep_mask], infeasible
+
+
+def _scale_linear_rows(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize linear rows to improve first-order LP stability."""
+    if a.shape[0] == 0:
+        return a, b
+    scales = torch.linalg.vector_norm(a, ord=2, dim=1)
+    scales = torch.where(scales > 0, scales, torch.ones_like(scales))
+    return a / scales.unsqueeze(1), b / scales
+
+
+def _linear_max_over_box(
+    a: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> torch.Tensor:
+    if a.shape[0] == 0:
+        return torch.empty((lower.shape[0], 0), dtype=lower.dtype, device=lower.device)
+    x_star = torch.where(a.unsqueeze(0) >= 0, upper.unsqueeze(1), lower.unsqueeze(1))
+    return (a.unsqueeze(0) * x_star).sum(dim=-1)
+
+
+def _linear_min_over_box(
+    a: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> torch.Tensor:
+    if a.shape[0] == 0:
+        return torch.empty((lower.shape[0], 0), dtype=lower.dtype, device=lower.device)
+    x_star = torch.where(a.unsqueeze(0) >= 0, lower.unsqueeze(1), upper.unsqueeze(1))
+    return (a.unsqueeze(0) * x_star).sum(dim=-1)
+
+
+def _build_combined_linear_inequalities(
+    linear_a_ub: torch.Tensor,
+    linear_b_ub: torch.Tensor,
+    linear_a_eq: torch.Tensor,
+    linear_b_eq: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert separate linear senses into one inequality system."""
+    blocks_a = []
+    blocks_b = []
+    if linear_a_ub.shape[0] > 0:
+        blocks_a.append(linear_a_ub)
+        blocks_b.append(linear_b_ub)
+    if linear_a_eq.shape[0] > 0:
+        blocks_a.append(linear_a_eq)
+        blocks_b.append(linear_b_eq)
+        blocks_a.append(-linear_a_eq)
+        blocks_b.append(-linear_b_eq)
+    if not blocks_a:
+        dim = linear_a_ub.shape[1] if linear_a_ub.ndim == 2 else linear_a_eq.shape[1]
+        device = linear_a_ub.device if linear_a_ub.numel() > 0 else linear_a_eq.device
+        dtype = linear_a_ub.dtype if linear_a_ub.numel() > 0 else linear_a_eq.dtype
+        return (
+            torch.empty((0, dim), dtype=dtype, device=device),
+            torch.empty((0,), dtype=dtype, device=device),
+        )
+    return torch.cat(blocks_a, dim=0), torch.cat(blocks_b, dim=0)
+
+
+def _solve_inequality_box_lp_pdhg(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    a_ub: torch.Tensor,
+    b_ub: torch.Tensor,
+    objective: torch.Tensor,
+    max_iters: int,
+    tol: float,
+    initial_x: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Solve batched box-constrained LPs with inequality rows using PDHG."""
+    if max_iters < 1:
+        raise ValueError(f"max_iters must be >= 1, got {max_iters}")
+
+    lower_t, upper_t, _ = _normalize_box_batch(lower, upper)
+    batch_size, dim = lower_t.shape
+    device = lower_t.device
+    dtype = lower_t.dtype
+
+    objective_t = torch.as_tensor(objective, dtype=dtype, device=device)
+    if objective_t.ndim == 1:
+        objective_t = objective_t.unsqueeze(0)
+    if objective_t.ndim != 2 or objective_t.shape[1] != dim:
+        raise ValueError(
+            f"objective must have shape (k, {dim}), got {tuple(objective_t.shape)}"
+        )
+    num_objectives = objective_t.shape[0]
+
+    if a_ub.shape[0] == 0:
+        x_star = torch.where(
+            objective_t.unsqueeze(0) >= 0,
+            lower_t.unsqueeze(1),
+            upper_t.unsqueeze(1),
+        )
+        zeros = torch.zeros(
+            (batch_size, num_objectives),
+            dtype=dtype,
+            device=device,
+        )
+        converged = torch.ones(
+            (batch_size, num_objectives),
+            dtype=torch.bool,
+            device=device,
+        )
+        return x_star, converged, zeros, zeros
+
+    a_scaled, b_scaled = _scale_linear_rows(a_ub, b_ub)
+    operator_bound = torch.linalg.vector_norm(a_scaled.reshape(-1), ord=2)
+    step_scale = max(float(operator_bound.item()), 1.0)
+    tau = torch.full((), 0.99 / step_scale, dtype=dtype, device=device)
+    sigma = tau.clone()
+    theta = torch.ones((), dtype=dtype, device=device)
+    tol_t = torch.as_tensor(tol, dtype=dtype, device=device)
+
+    if initial_x is None:
+        x_seed = (lower_t + upper_t) / 2
+    else:
+        x_seed = torch.as_tensor(initial_x, dtype=dtype, device=device)
+        if x_seed.ndim == 1:
+            x_seed = x_seed.unsqueeze(0)
+        if x_seed.shape != lower_t.shape:
+            raise ValueError(
+                f"initial_x must have shape {tuple(lower_t.shape)}, got {tuple(x_seed.shape)}"
+            )
+        x_seed = torch.minimum(torch.maximum(x_seed, lower_t), upper_t)
+
+    x = x_seed.unsqueeze(1).expand(batch_size, num_objectives, dim).clone()
+    x_bar = x.clone()
+    dual = torch.zeros(
+        (batch_size, num_objectives, a_scaled.shape[0]),
+        dtype=dtype,
+        device=device,
+    )
+    objective_batch = objective_t.unsqueeze(0).expand(batch_size, -1, -1)
+    lower_batch = lower_t.unsqueeze(1)
+    upper_batch = upper_t.unsqueeze(1)
+
+    residual = torch.full(
+        (batch_size, num_objectives),
+        float("inf"),
+        dtype=dtype,
+        device=device,
+    )
+    change = residual.clone()
+
+    for _ in range(max_iters):
+        dual = torch.relu(
+            dual
+            + sigma
+            * (torch.matmul(x_bar, a_scaled.transpose(0, 1)) - b_scaled.view(1, 1, -1))
+        )
+
+        x_prev = x
+        gradient = objective_batch + torch.matmul(dual, a_scaled)
+        x = torch.minimum(
+            torch.maximum(x - tau * gradient, lower_batch),
+            upper_batch,
+        )
+        x_bar = x + theta * (x - x_prev)
+
+        residual = torch.relu(
+            torch.matmul(x, a_scaled.transpose(0, 1)) - b_scaled.view(1, 1, -1)
+        ).amax(dim=-1)
+        change = (x - x_prev).abs().amax(dim=-1)
+        if bool(torch.all((residual <= tol_t) & (change <= tol_t)).item()):
+            break
+
+    converged = (residual <= tol_t) & (change <= tol_t)
+    return x, converged, residual, change
+
+
+def _phase_one_slack_upper_bound(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    linear_a_ub: torch.Tensor,
+    linear_b_ub: torch.Tensor,
+    linear_a_eq: torch.Tensor,
+    linear_b_eq: torch.Tensor,
+) -> torch.Tensor:
+    """Compute a safe box-wise upper bound for the phase-I slack variable."""
+    device = lower.device
+    dtype = lower.dtype
+    max_violation = torch.zeros((lower.shape[0],), dtype=dtype, device=device)
+
+    if linear_a_ub.shape[0] > 0:
+        ub_violation = _linear_max_over_box(linear_a_ub, lower, upper) - linear_b_ub.view(1, -1)
+        max_violation = torch.maximum(max_violation, ub_violation.amax(dim=1))
+    if linear_a_eq.shape[0] > 0:
+        eq_min = _linear_min_over_box(linear_a_eq, lower, upper) - linear_b_eq.view(1, -1)
+        eq_max = _linear_max_over_box(linear_a_eq, lower, upper) - linear_b_eq.view(1, -1)
+        eq_violation = torch.maximum(eq_min.abs(), eq_max.abs()).amax(dim=1)
+        max_violation = torch.maximum(max_violation, eq_violation)
+
+    return torch.clamp(max_violation, min=1.0)
+
+
+def tighten_linear_boxes_via_lp(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    linear_a_ub: torch.Tensor | None,
+    linear_b_ub: torch.Tensor | None,
+    linear_a_eq: torch.Tensor | None,
+    linear_b_eq: torch.Tensor | None,
+    max_iters: int = 1000,
+    feas_tol: float = 1e-8,
+    bound_tol: float = 1e-7,
+    objective_chunk_size: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tighten box bounds by LP-based linear feasibility and bound optimization."""
+    lower_t, upper_t, squeeze = _normalize_box_batch(lower, upper)
+    device = lower_t.device
+    dtype = lower_t.dtype
+    batch_size, dim = lower_t.shape
+
+    feas_tol_t = torch.as_tensor(feas_tol, dtype=dtype, device=device)
+    bound_tol_t = torch.as_tensor(bound_tol, dtype=dtype, device=device)
+    feasible_mask = torch.all(lower_t <= (upper_t + feas_tol_t), dim=-1)
+
+    if batch_size == 0:
+        empty = torch.empty((0,), dtype=torch.bool, device=device)
+        if squeeze:
+            return lower_t.squeeze(0), upper_t.squeeze(0), empty.squeeze(0)
+        return lower_t, upper_t, empty
+
+    linear_a_ub_t = _as_linear_matrix(
+        linear_a_ub,
+        dim=dim,
+        dtype=dtype,
+        device=device,
+    )
+    linear_b_ub_t = _as_linear_vector(
+        linear_b_ub,
+        length=linear_a_ub_t.shape[0],
+        dtype=dtype,
+        device=device,
+    )
+    linear_a_eq_t = _as_linear_matrix(
+        linear_a_eq,
+        dim=dim,
+        dtype=dtype,
+        device=device,
+    )
+    linear_b_eq_t = _as_linear_vector(
+        linear_b_eq,
+        length=linear_a_eq_t.shape[0],
+        dtype=dtype,
+        device=device,
+    )
+
+    linear_a_ub_t, linear_b_ub_t, ub_constant_infeasible = _filter_constant_linear_rows(
+        linear_a_ub_t,
+        linear_b_ub_t,
+        equality=False,
+        tol=feas_tol_t,
+    )
+    linear_a_eq_t, linear_b_eq_t, eq_constant_infeasible = _filter_constant_linear_rows(
+        linear_a_eq_t,
+        linear_b_eq_t,
+        equality=True,
+        tol=feas_tol_t,
+    )
+    if ub_constant_infeasible or eq_constant_infeasible:
+        feasible_mask = torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        if squeeze:
+            return lower_t.squeeze(0), upper_t.squeeze(0), feasible_mask.squeeze(0)
+        return lower_t, upper_t, feasible_mask
+
+    if linear_a_ub_t.shape[0] == 0 and linear_a_eq_t.shape[0] == 0:
+        if squeeze:
+            return lower_t.squeeze(0), upper_t.squeeze(0), feasible_mask.squeeze(0)
+        return lower_t, upper_t, feasible_mask
+
+    phase_slack_upper = _phase_one_slack_upper_bound(
+        lower_t,
+        upper_t,
+        linear_a_ub=linear_a_ub_t,
+        linear_b_ub=linear_b_ub_t,
+        linear_a_eq=linear_a_eq_t,
+        linear_b_eq=linear_b_eq_t,
+    )
+    phase_lower = torch.cat(
+        (lower_t, torch.zeros((batch_size, 1), dtype=dtype, device=device)),
+        dim=1,
+    )
+    phase_upper = torch.cat((upper_t, phase_slack_upper.unsqueeze(1)), dim=1)
+    phase_objective = torch.zeros((1, dim + 1), dtype=dtype, device=device)
+    phase_objective[0, -1] = 1.0
+
+    phase_rows = []
+    phase_rhs = []
+    if linear_a_ub_t.shape[0] > 0:
+        phase_rows.append(
+            torch.cat(
+                (
+                    linear_a_ub_t,
+                    -torch.ones((linear_a_ub_t.shape[0], 1), dtype=dtype, device=device),
+                ),
+                dim=1,
+            )
+        )
+        phase_rhs.append(linear_b_ub_t)
+    if linear_a_eq_t.shape[0] > 0:
+        slack_column = -torch.ones((linear_a_eq_t.shape[0], 1), dtype=dtype, device=device)
+        phase_rows.append(torch.cat((linear_a_eq_t, slack_column), dim=1))
+        phase_rhs.append(linear_b_eq_t)
+        phase_rows.append(torch.cat((-linear_a_eq_t, slack_column), dim=1))
+        phase_rhs.append(-linear_b_eq_t)
+
+    phase_a = torch.cat(phase_rows, dim=0)
+    phase_b = torch.cat(phase_rhs, dim=0)
+    phase_solution, phase_converged, phase_residual, _phase_change = _solve_inequality_box_lp_pdhg(
+        phase_lower,
+        phase_upper,
+        a_ub=phase_a,
+        b_ub=phase_b,
+        objective=phase_objective,
+        max_iters=max_iters,
+        tol=feas_tol,
+        initial_x=torch.cat(
+            (
+                (lower_t + upper_t) / 2,
+                phase_slack_upper.unsqueeze(1),
+            ),
+            dim=1,
+        ),
+    )
+    phase_solution = phase_solution[:, 0, :]
+    phase_converged = phase_converged[:, 0]
+    phase_residual = phase_residual[:, 0]
+    slack_value = phase_solution[:, -1]
+    known_feasible = phase_converged & (phase_residual <= feas_tol_t) & (slack_value <= feas_tol_t)
+    known_infeasible = phase_converged & (phase_residual <= feas_tol_t) & (slack_value > feas_tol_t)
+    feasible_mask = feasible_mask & ~known_infeasible
+
+    tightened_lower = lower_t.clone()
+    tightened_upper = upper_t.clone()
+    active_indices = torch.nonzero(known_feasible, as_tuple=False).flatten()
+    if active_indices.numel() > 0:
+        combined_a, combined_b = _build_combined_linear_inequalities(
+            linear_a_ub_t,
+            linear_b_ub_t,
+            linear_a_eq_t,
+            linear_b_eq_t,
+        )
+        identity = torch.eye(dim, dtype=dtype, device=device)
+        objectives = torch.cat((identity, -identity), dim=0)
+        chunk_size = 2 * dim if objective_chunk_size is None else max(int(objective_chunk_size), 1)
+        feasible_seed = phase_solution[active_indices, :-1]
+        active_lower = lower_t[active_indices]
+        active_upper = upper_t[active_indices]
+
+        for start in range(0, 2 * dim, chunk_size):
+            end = min(start + chunk_size, 2 * dim)
+            objective_chunk = objectives[start:end]
+            solution_chunk, converged_chunk, residual_chunk, change_chunk = _solve_inequality_box_lp_pdhg(
+                active_lower,
+                active_upper,
+                a_ub=combined_a,
+                b_ub=combined_b,
+                objective=objective_chunk,
+                max_iters=max_iters,
+                tol=feas_tol,
+                initial_x=feasible_seed,
+            )
+            success_mask = converged_chunk & (residual_chunk <= feas_tol_t) & (change_chunk <= bound_tol_t)
+            for local_idx, objective_idx in enumerate(range(start, end)):
+                variable_idx = objective_idx % dim
+                successful_boxes = torch.nonzero(success_mask[:, local_idx], as_tuple=False).flatten()
+                if successful_boxes.numel() == 0:
+                    continue
+                global_indices = active_indices[successful_boxes]
+                candidate_values = solution_chunk[successful_boxes, local_idx, variable_idx]
+                if objective_idx < dim:
+                    tightened_lower[global_indices, variable_idx] = torch.maximum(
+                        tightened_lower[global_indices, variable_idx],
+                        candidate_values - bound_tol_t,
+                    )
+                else:
+                    tightened_upper[global_indices, variable_idx] = torch.minimum(
+                        tightened_upper[global_indices, variable_idx],
+                        candidate_values + bound_tol_t,
+                    )
+
+        invalid_mask = torch.any(tightened_lower > (tightened_upper + bound_tol_t), dim=-1) & feasible_mask
+        tightened_lower[invalid_mask] = lower_t[invalid_mask]
+        tightened_upper[invalid_mask] = upper_t[invalid_mask]
+
+    if squeeze:
+        return tightened_lower.squeeze(0), tightened_upper.squeeze(0), feasible_mask.squeeze(0)
+    return tightened_lower, tightened_upper, feasible_mask
+
+
 def rule_out_domains(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1347,6 +1862,60 @@ def split_boxes_multidim(
         row_idx = torch.arange(sub_lower.shape[0], device=lower.device)
         sub_lower[row_idx, repeated_dim_idx] = split_l + child_code * segment_width
         sub_upper[row_idx, repeated_dim_idx] = split_l + (child_code + 1.0) * segment_width
+
+    return sub_lower, sub_upper
+
+
+def split_boxes_multidim_golden(
+    lower_bounds,
+    upper_bounds,
+    n: int,
+    split_points: int = 1,
+):
+    """Split boxes with one golden-section cut per selected dimension."""
+    if int(split_points) != 1:
+        raise ValueError(
+            "split_boxes_multidim_golden requires split_points == 1."
+        )
+
+    lower = lower_bounds if isinstance(lower_bounds, torch.Tensor) else torch.as_tensor(lower_bounds)
+    if not lower.is_floating_point():
+        lower = lower.to(dtype=torch.get_default_dtype())
+    lower = torch.atleast_2d(lower)
+    upper = upper_bounds if isinstance(upper_bounds, torch.Tensor) else torch.as_tensor(upper_bounds)
+    upper = torch.atleast_2d(upper.to(dtype=lower.dtype, device=lower.device))
+
+    num_boxes, dim = lower.shape
+    k = min(max(int(n), 0), dim)
+    if num_boxes == 0 or k == 0:
+        return lower.clone(), upper.clone()
+
+    segments = 2
+    num_children = segments ** k
+    tau = torch.tensor(
+        (math.sqrt(5.0) - 1.0) / 2.0,
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+
+    widths = upper - lower
+    split_dims = torch.topk(widths, k=k, dim=1).indices
+    split_codes = _cached_child_indices(k, segments).to(device=lower.device)
+
+    sub_lower = lower.repeat_interleave(num_children, dim=0)
+    sub_upper = upper.repeat_interleave(num_children, dim=0)
+    repeated_codes = split_codes.repeat(num_boxes, 1)
+
+    for rank in range(k):
+        dim_idx = split_dims[:, rank]
+        repeated_dim_idx = dim_idx.repeat_interleave(num_children)
+        split_l = lower.gather(1, dim_idx.unsqueeze(1)).repeat_interleave(num_children, dim=0).squeeze(1)
+        split_u = upper.gather(1, dim_idx.unsqueeze(1)).repeat_interleave(num_children, dim=0).squeeze(1)
+        cut = split_l + tau * (split_u - split_l)
+        child_code = repeated_codes[:, rank].to(dtype=torch.long)
+        row_idx = torch.arange(sub_lower.shape[0], device=lower.device)
+        sub_lower[row_idx, repeated_dim_idx] = torch.where(child_code == 0, split_l, cut)
+        sub_upper[row_idx, repeated_dim_idx] = torch.where(child_code == 0, cut, split_u)
 
     return sub_lower, sub_upper
 
@@ -1766,6 +2335,11 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
         "deferred_constraint_senses",
         ["eq"] * len(problem.deferred_constraints),
     )
+    linear_a_ub, linear_b_ub, linear_a_eq, linear_b_eq = _extract_linear_constraint_data(
+        problem.deferred_constraints,
+        senses,
+        symbols,
+    )
     for constraint, sense in zip(problem.deferred_constraints, senses):
         if sense == "le":
             constraint_exprs.append(sp.simplify(constraint))
@@ -1798,5 +2372,9 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
     constraints.constraint_symbols = tuple(symbols)
     constraints.affine_a = affine_a
     constraints.affine_b = affine_b
+    constraints.linear_a_ub = linear_a_ub
+    constraints.linear_b_ub = linear_b_ub
+    constraints.linear_a_eq = linear_a_eq
+    constraints.linear_b_eq = linear_b_eq
 
     return constraints, constraint_exprs, constraint_map

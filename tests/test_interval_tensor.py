@@ -2,7 +2,10 @@ import contextlib
 import io
 import math
 from decimal import Decimal, getcontext
+from pathlib import Path
 
+import main as main_module
+import pytest
 import torch
 from interval_analysis.interval_tensor import IntervalBool, IntervalTensor
 from mccormick.mccormick import create_mc_tuple
@@ -20,6 +23,8 @@ from utils import (
     rule_out_domains,
     stack_symbolic_outputs,
     split_boxes_multidim,
+    split_boxes_multidim_golden,
+    tighten_linear_boxes_via_lp,
     sympy_grad_lambdas,
 )
 torch.set_default_dtype(torch.float64)
@@ -1460,7 +1465,7 @@ def test_optim_loop_simple():
         var_to_constraints,
         dim=len(x),
     )
-    _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
+    _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask,split_strategy="uniform")
     assert(torch.allclose(lower, torch.tensor([-15.],dtype = torch.float64),rtol = 1e-3))
 def test_optim_loop_quadratic():
     def constraints(x):
@@ -1513,7 +1518,7 @@ def test_optim_loop_quadratic():
         var_to_constraints,
         dim=len(x),
     )
-    _,lower = optimize(X = X,sp_symbols = x,sp_function = quadri_func,interval_cost = quadri_cost,constraints = constraints,constraint_map = var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
+    _,lower = optimize(X = X,sp_symbols = x,sp_function = quadri_func,interval_cost = quadri_cost,constraints = constraints,constraint_map = var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask,split_strategy="uniform")
     assert(torch.allclose(lower,torch.tensor([-27.]),1e-2))
 
 
@@ -1667,6 +1672,201 @@ def test_child_boxes_recompute_mc_bounds_independently():
     )
 
     assert torch.allclose(child_lb, repeated_lb)
+
+
+def test_split_boxes_multidim_golden_one_dim_returns_two_golden_children():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+    tau = (math.sqrt(5.0) - 1.0) / 2.0
+
+    child_lower, child_upper = split_boxes_multidim_golden(
+        lower,
+        upper,
+        n=1,
+        split_points=1,
+    )
+
+    expected_lower = torch.tensor([[0.0], [tau]], dtype=torch.float64)
+    expected_upper = torch.tensor([[tau], [1.0]], dtype=torch.float64)
+    assert torch.allclose(child_lower, expected_lower)
+    assert torch.allclose(child_upper, expected_upper)
+
+
+def test_split_boxes_multidim_golden_multidim_returns_2_pow_k_children():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 2.0]], dtype=torch.float64)
+
+    child_lower, child_upper = split_boxes_multidim_golden(
+        lower,
+        upper,
+        n=2,
+        split_points=1,
+    )
+
+    assert child_lower.shape == (4, 2)
+    assert child_upper.shape == (4, 2)
+
+
+def test_split_boxes_multidim_golden_preserves_unsplit_dimensions():
+    lower = torch.tensor([[0.0, 0.1, 0.2]], dtype=torch.float64)
+    upper = torch.tensor([[0.5, 1.1, 0.6]], dtype=torch.float64)
+
+    child_lower, child_upper = split_boxes_multidim_golden(
+        lower,
+        upper,
+        n=1,
+        split_points=1,
+    )
+
+    assert torch.allclose(child_lower[:, 0], torch.tensor([0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(child_upper[:, 0], torch.tensor([0.5, 0.5], dtype=torch.float64))
+    assert torch.allclose(child_lower[:, 2], torch.tensor([0.2, 0.2], dtype=torch.float64))
+    assert torch.allclose(child_upper[:, 2], torch.tensor([0.6, 0.6], dtype=torch.float64))
+
+
+def test_split_boxes_multidim_golden_uses_widest_dimensions():
+    lower = torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[0.2, 1.0, 0.4]], dtype=torch.float64)
+
+    child_lower, child_upper = split_boxes_multidim_golden(
+        lower,
+        upper,
+        n=1,
+        split_points=1,
+    )
+
+    assert torch.allclose(child_lower[:, 0], torch.tensor([0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(child_upper[:, 0], torch.tensor([0.2, 0.2], dtype=torch.float64))
+    assert torch.allclose(child_lower[:, 2], torch.tensor([0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(child_upper[:, 2], torch.tensor([0.4, 0.4], dtype=torch.float64))
+    assert not torch.allclose(child_upper[:, 1], torch.tensor([1.0, 1.0], dtype=torch.float64))
+
+
+def test_split_boxes_multidim_golden_requires_split_points_eq_1():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+
+    with pytest.raises(ValueError):
+        split_boxes_multidim_golden(
+            lower,
+            upper,
+            n=1,
+            split_points=2,
+        )
+
+
+def test_tighten_linear_boxes_via_lp_shrinks_feasible_boxes():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    tightened_lower, tightened_upper, feasible = tighten_linear_boxes_via_lp(
+        lower,
+        upper,
+        linear_a_ub=torch.tensor([[1.0, 1.0]], dtype=torch.float64),
+        linear_b_ub=torch.tensor([0.5], dtype=torch.float64),
+        linear_a_eq=torch.empty((0, 2), dtype=torch.float64),
+        linear_b_eq=torch.empty((0,), dtype=torch.float64),
+        max_iters=1000,
+        feas_tol=1e-8,
+        bound_tol=1e-7,
+        objective_chunk_size=2,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(
+        tightened_upper,
+        torch.tensor([[0.5, 0.5]], dtype=torch.float64),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+def test_tighten_linear_boxes_via_lp_detects_infeasible_boxes():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+
+    _tightened_lower, _tightened_upper, feasible = tighten_linear_boxes_via_lp(
+        lower,
+        upper,
+        linear_a_ub=torch.tensor([[1.0], [-1.0]], dtype=torch.float64),
+        linear_b_ub=torch.tensor([0.2, -0.8], dtype=torch.float64),
+        linear_a_eq=torch.empty((0, 1), dtype=torch.float64),
+        linear_b_eq=torch.empty((0,), dtype=torch.float64),
+        max_iters=1500,
+        feas_tol=1e-8,
+        bound_tol=1e-7,
+        objective_chunk_size=2,
+    )
+
+    assert not bool(feasible.item())
+
+
+def test_tighten_linear_boxes_via_lp_handles_equalities():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    tightened_lower, tightened_upper, feasible = tighten_linear_boxes_via_lp(
+        lower,
+        upper,
+        linear_a_ub=torch.empty((0, 2), dtype=torch.float64),
+        linear_b_ub=torch.empty((0,), dtype=torch.float64),
+        linear_a_eq=torch.tensor([[1.0, 1.0]], dtype=torch.float64),
+        linear_b_eq=torch.tensor([0.5], dtype=torch.float64),
+        max_iters=1000,
+        feas_tol=1e-8,
+        bound_tol=1e-7,
+        objective_chunk_size=2,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(
+        tightened_upper,
+        torch.tensor([[0.5, 0.5]], dtype=torch.float64),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+def test_tighten_linear_boxes_via_lp_no_linear_constraints_is_noop():
+    lower = torch.tensor([[0.1, 0.2]], dtype=torch.float64)
+    upper = torch.tensor([[0.7, 0.9]], dtype=torch.float64)
+
+    tightened_lower, tightened_upper, feasible = tighten_linear_boxes_via_lp(
+        lower,
+        upper,
+        linear_a_ub=None,
+        linear_b_ub=None,
+        linear_a_eq=None,
+        linear_b_eq=None,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(tightened_upper, upper)
+
+
+def test_tighten_linear_boxes_via_lp_only_accepts_converged_bounds():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    tightened_lower, tightened_upper, feasible = tighten_linear_boxes_via_lp(
+        lower,
+        upper,
+        linear_a_ub=torch.tensor([[1.0, 1.0]], dtype=torch.float64),
+        linear_b_ub=torch.tensor([0.5], dtype=torch.float64),
+        linear_a_eq=torch.empty((0, 2), dtype=torch.float64),
+        linear_b_eq=torch.empty((0,), dtype=torch.float64),
+        max_iters=1,
+        feas_tol=1e-20,
+        bound_tol=1e-20,
+        objective_chunk_size=2,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(tightened_upper, upper)
 
 def test_affine_constraint_tightening_shrinks_boxes_soundly():
     lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
@@ -1843,6 +2043,7 @@ def test_mccormick_lower_bound_trace_stays_finite():
         bound_method="mccormick",
         grad_fn=grad_fn,
         constraint_dependency_mask=constraint_dependency_mask,
+        split_strategy="uniform",
     )
 
     assert point.shape[0] == 2
@@ -1886,6 +2087,7 @@ def test_interval_bound_mode_still_optimizes_without_mc_state():
         bound_method="interval",
         grad_fn=grad_fn,
         constraint_dependency_mask=constraint_dependency_mask,
+        split_strategy="uniform",
     )
 
     assert point.shape[0] == 2
@@ -1936,6 +2138,78 @@ def test_optimize_honors_initial_split_points(monkeypatch):
         bound_method="interval",
         grad_fn=grad_fn,
         constraint_dependency_mask=dependency_mask,
+        split_strategy="uniform",
     )
 
     assert recorded_split_points[0] == 3
+
+
+def test_optimize_dispatches_to_golden_splitter(monkeypatch):
+    recorded_calls = []
+    original_golden = optimization_loop_module.split_boxes_multidim_golden
+
+    def tracking_golden(lower, upper, n, split_points=1):
+        recorded_calls.append((int(n), int(split_points)))
+        return original_golden(lower, upper, n, split_points=split_points)
+
+    monkeypatch.setattr(
+        optimization_loop_module,
+        "split_boxes_multidim_golden",
+        tracking_golden,
+    )
+
+    x0, x1 = sp.symbols("x0 x1", real=True)
+    symbols = (x0, x1)
+
+    def interval_cost(values):
+        return values[0] + values[1]
+
+    X = IntervalTensor(
+        torch.zeros(2, dtype=torch.float64),
+        torch.ones(2, dtype=torch.float64),
+    )
+    _, grad_fn = sympy_grad_lambdas(x0 + x1, symbols)
+    dependency_mask = build_constraint_dependency_mask(
+        {0: [], 1: []},
+        dim=2,
+        num_constraints=0,
+    )
+
+    optimize(
+        X=X,
+        sp_symbols=symbols,
+        sp_function=x0 + x1,
+        interval_cost=interval_cost,
+        constraints=None,
+        constraint_map={0: [], 1: []},
+        optimizer_rule="points",
+        epsilon=0.5,
+        split_dimensions=1,
+        split_points=1,
+        initial_split_points=1,
+        top_k_boxes=1,
+        npoints=8,
+        bound_method="interval",
+        grad_fn=grad_fn,
+        constraint_dependency_mask=dependency_mask,
+    )
+
+    assert recorded_calls
+
+
+def test_build_problem_setup_uses_linear_lp_tightening(monkeypatch):
+    recorded = {"called": False}
+
+    def tracking_tightener(lower, upper, **kwargs):
+        recorded["called"] = True
+        feasible = torch.ones((lower.shape[0],), dtype=torch.bool, device=lower.device)
+        return lower.clone(), upper.clone(), feasible
+
+    monkeypatch.setattr(main_module, "tighten_linear_boxes_via_lp", tracking_tightener)
+
+    tdb_path = Path(__file__).resolve().parents[1] / "src" / "CrFe_Jacob.tdb"
+    setup = main_module.build_problem_setup(str(tdb_path))
+
+    assert recorded["called"]
+    widths = setup["domain"].upper - setup["domain"].lower
+    assert torch.all(widths <= 1.0 + 1e-12)
