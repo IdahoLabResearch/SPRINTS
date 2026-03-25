@@ -36,10 +36,10 @@ The optimization loop currently works like this:
    - incumbent comparison through scalar lower bounds
 5. Build lower bounds with [`build_lower_bound_fn(...)`](../src/utils.py) using either:
    - interval lower bounds, or
-   - McCormick bundle lower bounds
-6. Search for better incumbents by point sampling or local optimization via [`select_local_min_candidate(...)`](../src/utils.py).
-7. Split promising boxes, propagate and prune the children, then append survivors with [`append_pruned_boxes(...)`](../src/utils.py).
-8. Stop when no active boxes remain or the chosen convergence rule is met.
+   - scalar McCormick lower bounds evaluated from one midpoint anchor
+6. Search for better incumbents by point sampling or local optimization via [`select_local_min_candidate(...)`](../src/utils.py), streaming point samples in internal batches when needed.
+7. Split promising boxes, propagate and prune the children, then concatenate surviving children back into the active set once per iteration.
+8. Stop when no active boxes remain or the combined incumbent-gap-or-width rule is met.
 
 ## Constraint Design
 
@@ -61,17 +61,15 @@ Propagation is applied:
 - once to the initial split batch in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
 - once to every newly created child batch before pruning and lower-bound evaluation
 
-The propagation helper is chunked by default so the temporary `(num_boxes, num_constraints, dim)` working set does not always materialize in full.
+The propagation helper is internally chunked by constraint row so the temporary `(num_boxes, num_constraints, dim)` working set does not always materialize in full.
 
 ## Lower-Bound Design
 
-The codebase currently supports three related McCormick paths in [`../src/utils.py`](../src/utils.py):
+The codebase now uses one McCormick path in [`../src/utils.py`](../src/utils.py):
 
-- `compute_mc_lower_bounds_single_cut(...)` for legacy single-cut comparisons
-- `compute_mc_lower_bounds_with_cut_state(...)` for diagnostics that need retained affine bundles
-- `compute_mc_lower_bounds(...)` for the scalar lower bounds used by the optimization loop
+- `compute_mc_lower_bounds(...)` for scalar certified lower bounds built from one midpoint anchor
 
-The active branch-and-bound loop currently uses only scalar bounds through [`build_lower_bound_fn(...)`](../src/utils.py). It does not carry parent cut state forward in the active set.
+The active branch-and-bound loop uses only scalar bounds through [`build_lower_bound_fn(...)`](../src/utils.py). It does not carry parent cut state forward in the active set.
 
 ## GPU-Oriented Choices
 
@@ -87,7 +85,6 @@ Important non-goals or limits of the current design:
 - the repository is not yet a full configuration-driven CLI
 - local optimization remains Python-heavy
 - some pruning logic still converts box batches into interval tuples
-- distributed propagation support exists only as an internal helper option and is not wired into the main entrypoint
 
 ## Current Configuration Surface
 
@@ -104,9 +101,7 @@ The runtime CLI currently exposes:
 
 - `--tdb-path`
 - `--bound-method`
-- `--convergence-criterion`
 - `--epsilon`
-- `--mc-bundle-size`
 
 ## Repository Layout Today
 
@@ -118,7 +113,6 @@ IntervalAnalysis/
     DESIGN.md
   src/
     main.py
-    lower_bound_benchmark.py
     tdb.py
     utils.py
     optimizer/
@@ -137,7 +131,7 @@ IntervalAnalysis/
 After documentation or structural updates:
 
 ```bash
-python -m py_compile src/main.py src/lower_bound_benchmark.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
 After numerical changes:

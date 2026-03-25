@@ -11,7 +11,6 @@ The current codebase is organized around one experiment-style optimization entry
 - McCormick relaxations in [`src/mccormick/mccormick.py`](src/mccormick/mccormick.py)
 - branch-and-bound search in [`src/optimizer/optimization_loop.py`](src/optimizer/optimization_loop.py)
 - shared pruning, propagation, splitting, incumbent search, and lower-bound helpers in [`src/utils.py`](src/utils.py)
-- lower-bound comparison helpers in [`src/lower_bound_benchmark.py`](src/lower_bound_benchmark.py)
 
 This is still an experiment-oriented solver. Most run settings remain Python constants in `src/main.py`, with a small CLI for the most common runtime overrides.
 
@@ -22,13 +21,13 @@ This is still an experiment-oriented solver. Most run settings remain Python con
 3. [`build_constraint_bundle(...)`](src/utils.py) converts deferred equalities into paired inequalities using `CONSTRAINT_EPS`, compiles a batched constraint callable, and extracts the affine subset as `constraints.affine_a` and `constraints.affine_b`.
 4. The initial unit box is tightened once by [`propagate_constraint_boxes(...)`](src/utils.py) before optimization starts.
 5. [`optimize(...)`](src/optimizer/optimization_loop.py) runs a batched branch-and-bound loop:
-   - split boxes along wide dimensions
+   - split selected boxes
    - tighten new boxes with affine constraint propagation
    - prune infeasible or derivative-inconsistent boxes
-   - compute interval or McCormick lower bounds
-   - sample feasible incumbents
-   - keep boxes whose lower bound does not exceed the current incumbent
-6. The loop stops when no active boxes remain or the selected convergence rule is satisfied.
+   - compute scalar interval or scalar McCormick lower bounds
+   - sample feasible incumbents in batches
+   - keep boxes whose certified lower bound does not exceed the current incumbent
+6. The loop stops when no active boxes remain or the combined incumbent-gap-or-width rule is satisfied.
 
 ## Constraint Handling
 
@@ -45,16 +44,16 @@ Constraint propagation currently runs:
 - on the first split batch in [`optimize(...)`](src/optimizer/optimization_loop.py)
 - on every newly generated child batch before pruning and lower-bound evaluation
 
-The propagation helper is vectorized over box batches and constraints within each chunk, and it automatically chooses a conservative chunk size when the caller does not provide one.
+The propagation helper is vectorized over box batches and internally chunks affine constraints to keep temporary memory bounded.
 
 ## Lower Bounds
 
 The solver supports two lower-bound modes:
 
 - `interval`: plain interval lower bounds
-- `mccormick`: bundle McCormick lower bounds built from multiple anchors and pruned to `MC_BUNDLE_SIZE`
+- `mccormick`: scalar certified McCormick lower bounds built from one midpoint anchor
 
-The optimization loop currently uses [`build_lower_bound_fn(...)`](src/utils.py) to evaluate scalar lower bounds for active and child boxes. The codebase still contains helpers that expose retained affine cut bundles for diagnostics and benchmarking, but the active branch-and-bound loop does not currently carry cut state from parent boxes to children.
+The optimization loop uses [`build_lower_bound_fn(...)`](src/utils.py) for scalar interval or scalar McCormick bounds only. The codebase no longer retains affine cut state in the active set.
 
 ## Running The Entrypoint
 
@@ -76,18 +75,14 @@ Useful runtime overrides:
 python src/main.py \
   --tdb-path /path/to/file.tdb \
   --bound-method mccormick \
-  --convergence-criterion GUB \
-  --epsilon 1e-4 \
-  --mc-bundle-size 4
+  --epsilon 1e-4
 ```
 
 Environment variables are also supported for the same runtime-facing settings:
 
 - `TDB_PATH`
 - `BOUND_METHOD`
-- `CONVERGENCE_CRITERION`
 - `EPSILON`
-- `MC_BUNDLE_SIZE`
 
 Relative TDB paths are resolved from the `src/` directory.
 
@@ -98,10 +93,11 @@ Most experiment settings still live as constants in [`src/main.py`](src/main.py)
 - thermodynamic inputs: `T`, `P`, `N_TOTAL`
 - system definition: `COMPONENTS`, `PHASES`, `X_TARGET`
 - feasibility tolerances: `CONSTRAINT_EPS`, `MAX_CONSTRAINT_VIOLATION`
-- optimizer behavior: `OPTIMIZER_RULE`, `CONVERGENCE_CRITERION`, `EPSILON`
+- optimizer behavior: `OPTIMIZER_RULE`, `EPSILON`
 - branching settings: `SPLIT_DIMENSIONS`, `SPLIT_POINTS`, `TOP_K_BOXES`
-- lower-bound settings: `BOUND_METHOD`, `MC_CUT_POINTS`, `MC_BUNDLE_SIZE`
+- lower-bound settings: `BOUND_METHOD` with McCormick fixed to one midpoint anchor
 - incumbent search settings: `NPOINTS`
+- initial split control: `INITIAL_SPLIT_POINTS`
 
 Only a subset of these are exposed through the CLI today.
 
@@ -111,23 +107,21 @@ The code is not fully GPU-native end to end, but the hot numerical paths lean th
 
 - interval and McCormick kernels operate on torch tensors
 - active boxes are stored in batched tensor form
-- affine constraint propagation is vectorized and chunked for memory safety
+- affine constraint propagation is vectorized and internally constraint-chunked for memory safety
 - symbolic setup is cached in [`_build_cached_problem_artifacts(...)`](src/main.py)
-- derivative pruning and lower-bound evaluation operate over batches
+- derivative pruning, point sampling, and lower-bound evaluation operate over batches
 
 Important limitations remain:
 
 - local optimization in [`src/utils.py`](src/utils.py) is still Python-heavy
 - nonlinear constraint handling still builds interval tuples on the host side
-- the optimization loop still prints every iteration
-- the documented propagation distributed mode is an internal helper path, not part of the current main entrypoint
 
 ## Validation
 
 Syntax-check the main modules:
 
 ```bash
-python -m py_compile src/main.py src/lower_bound_benchmark.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
 Run the test suite:

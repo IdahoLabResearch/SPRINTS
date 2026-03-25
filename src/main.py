@@ -18,19 +18,10 @@ from utils import (
     sympy_grad_lambdas,
 )
 
-
-torch.use_deterministic_algorithms(False)
-torch.manual_seed(0)
-torch.set_default_dtype(torch.float64)
-torch.set_printoptions(precision=16)
-torch.backends.cudnn.deterministic = False
-torch.backends.cudnn.benchmark = True
-torch.set_default_device('cuda:0')
-
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
+PHASES = ["FCC_A1", "BCC_A2",]
 X_TARGET = {"CR": 0.2}
 
 T = 800.0
@@ -41,19 +32,25 @@ CONSTRAINT_EPS = 5e-11
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-11
-SPLIT_DIMENSIONS = 7
+SPLIT_DIMENSIONS = 3
 SPLIT_POINTS = 1
-MC_CUT_POINTS = 1
-MC_BUNDLE_SIZE = 1
 TOP_K_BOXES = 20000
 NPOINTS = 100
 BOUND_METHOD = "mccormick"
-CONSTRAINT_PROPAGATION_PASSES = 1
-CONSTRAINT_PROPAGATION_TOL = None
-CONSTRAINT_CHUNK_SIZE = None
-USE_DISTRIBUTED_PROPAGATION = False
+CONSTRAINT_PROPAGATION_PASSES = 3
+INITIAL_SPLIT_POINTS = 5
 
 
+def configure_runtime():
+    """Apply the solver's runtime configuration in one entrypoint-owned place."""
+    torch.use_deterministic_algorithms(False)
+    torch.manual_seed(0)
+    torch.set_default_dtype(torch.float64)
+    torch.set_printoptions(precision=16)
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
+    if torch.cuda.is_available():
+        torch.set_default_device("cuda:0")
 @lru_cache(maxsize=8)
 def _build_cached_problem_artifacts(
     resolved_tdb_path: str,
@@ -130,12 +127,6 @@ def build_problem_setup(tdb_path: str):
     constraints = artifacts["constraints"]
     constraint_exprs = artifacts["constraint_exprs"]
     constraint_map = artifacts["constraint_map"]
-    propagation_kwargs = {
-        "max_iter": CONSTRAINT_PROPAGATION_PASSES,
-        "tol": CONSTRAINT_PROPAGATION_TOL,
-        "chunk_size": CONSTRAINT_CHUNK_SIZE,
-        "use_distributed": USE_DISTRIBUTED_PROPAGATION,
-    }
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
@@ -155,11 +146,9 @@ def build_problem_setup(tdb_path: str):
         domain.lower.unsqueeze(0),
         domain.upper.unsqueeze(0),
         constraints,
-        **propagation_kwargs,
+        max_iter=CONSTRAINT_PROPAGATION_PASSES,
     )
-    if tightened_lower.numel() == 0 or not bool(
-        torch.as_tensor(feasible_mask).all().item()
-    ):
+    if tightened_lower.numel() == 0 or not torch.as_tensor(feasible_mask).all().item():
         raise RuntimeError(
             "Initial domain became infeasible after constraint propagation."
         )
@@ -216,25 +205,20 @@ def parse_args():
         default=float(os.environ.get("EPSILON", EPSILON)),
         help="Tolerance used by the combined GUB-or-width convergence rule.",
     )
-    parser.add_argument(
-        "--mc-bundle-size",
-        type=int,
-        default=int(os.environ.get("MC_BUNDLE_SIZE", MC_BUNDLE_SIZE)),
-        help="Maximum number of certified McCormick affine cuts retained per box.",
-    )
     return parser.parse_args()
 
 
 def main():
     """Execute the configured optimization run and print the final solution."""
+    configure_runtime()
     args = parse_args()
-    total_start = time.time()
-    setup_start = time.time()
+    total_start = time.perf_counter()
+    setup_start = time.perf_counter()
     setup = build_problem_setup(args.tdb_path)
-    setup_elapsed = time.time() - setup_start
+    setup_elapsed = time.perf_counter() - setup_start
 
-    optimize_start = time.time()
-    point, value = optimize(
+    optimize_start = time.perf_counter()
+    point, value, current_lb = optimize(
         X=setup["domain"],
         sp_symbols=setup["sp_symbols"],
         sp_function=setup["sp_function"],
@@ -248,24 +232,21 @@ def main():
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
         split_dimensions=SPLIT_DIMENSIONS,
         split_points=SPLIT_POINTS,
-        mc_cut_points=MC_CUT_POINTS,
-        mc_bundle_size=args.mc_bundle_size,
+        initial_split_points=INITIAL_SPLIT_POINTS,
         top_k_boxes=TOP_K_BOXES,
         npoints=NPOINTS,
         bound_method=args.bound_method,
         constraint_propagation_passes=CONSTRAINT_PROPAGATION_PASSES,
-        constraint_propagation_tol=CONSTRAINT_PROPAGATION_TOL,
-        constraint_chunk_size=CONSTRAINT_CHUNK_SIZE,
-        use_distributed_propagation=USE_DISTRIBUTED_PROPAGATION,
+        return_lower_bound=True,
     )
-    optimize_elapsed = time.time() - optimize_start
-    total_elapsed = time.time() - total_start
+    optimize_elapsed = time.perf_counter() - optimize_start
+    total_elapsed = time.perf_counter() - total_start
 
     print("symbols:", setup["symbol_order"])
     print("point:", point)
     print("objective:", value)
+    print("current_lb:", current_lb)
     print(f"epsilon: {args.epsilon}")
-    print(f"mc_bundle_size: {args.mc_bundle_size}")
     print(f"setup_time_s: {setup_elapsed:.6f}")
     print(f"optimize_time_s: {optimize_elapsed:.6f}")
     print(f"total_time_s: {total_elapsed:.6f}")

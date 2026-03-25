@@ -12,7 +12,6 @@ This repository is a reduced CALPHAD Gibbs-energy optimization prototype in PyTo
 - shared propagation, pruning, splitting, incumbent search, and lower-bound helpers in [`../src/utils.py`](../src/utils.py)
 - branch-and-bound orchestration in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
 - one experiment-style entrypoint in [`../src/main.py`](../src/main.py)
-- lower-bound comparison helpers in [`../src/lower_bound_benchmark.py`](../src/lower_bound_benchmark.py)
 
 Do not document files or workflows that are absent from `src/`.
 
@@ -53,9 +52,6 @@ Do not document files or workflows that are absent from `src/`.
 - [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
   Implements McCormick convex and concave relaxations.
 
-- [`../src/lower_bound_benchmark.py`](../src/lower_bound_benchmark.py)
-  Compares interval, legacy single-cut McCormick, and bundle McCormick lower bounds.
-
 - [`../tests`](../tests)
   Holds the current regression tests.
 
@@ -73,17 +69,17 @@ Do not document files or workflows that are absent from `src/`.
    - splits the selected boxes
    - propagates and prunes the children
    - computes scalar lower bounds
-   - appends surviving children back into the active set
+   - concatenates surviving children back into the active set once per iteration
 
 ## What Is True Right Now
 
 - The main entrypoint is `src/main.py`.
-- Runtime overrides currently include `--tdb-path`, `--bound-method`, `--convergence-criterion`, `--epsilon`, and `--mc-bundle-size`.
+- Runtime overrides currently include `--tdb-path`, `--bound-method`, and `--epsilon`.
 - Deferred equalities are enforced as paired inequalities with tolerance.
 - Affine constraint propagation only uses the affine subset of deferred constraints.
 - Nonlinear deferred constraints are still handled by interval pruning, not symbolic propagation.
-- The active optimization loop currently uses scalar interval or McCormick lower bounds. It does not carry affine cut state from parent boxes to children.
-- The propagation helper internally supports chunking and an optional distributed path, but the main entrypoint runs it in local mode.
+- The active optimization loop currently uses scalar interval or scalar McCormick lower bounds. It does not carry affine cut state from parent boxes to children.
+- The propagation helper internally chunks affine rows for memory safety and runs in local mode.
 
 ## File-Specific Guidance
 
@@ -141,7 +137,7 @@ Do not document files or workflows that are absent from `src/`.
 ## Suggested Validation After Changes
 
 ```bash
-python -m py_compile src/main.py src/lower_bound_benchmark.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
 ```
 
 When numerical behavior changes:

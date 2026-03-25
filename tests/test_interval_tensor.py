@@ -7,6 +7,7 @@ import torch
 from interval_analysis.interval_tensor import IntervalBool, IntervalTensor
 from mccormick.mccormick import create_mc_tuple
 from mccormick.mccormick import McCormickTensor
+import optimizer.optimization_loop as optimization_loop_module
 from optimizer.optimization_loop import optimize
 import sympy as sp
 import utils as utils_module
@@ -14,14 +15,12 @@ from utils import (
     build_constraint_dependency_mask,
     build_lower_bound_fn,
     compute_mc_lower_bounds,
-    compute_mc_lower_bounds_with_cut_state,
     compute_interval_lower_bounds,
     propagate_constraint_boxes,
     rule_out_domains,
     stack_symbolic_outputs,
     split_boxes_multidim,
     sympy_grad_lambdas,
-    tighten_boxes_via_constraints,
 )
 torch.set_default_dtype(torch.float64)
 # High precision so Decimal arithmetic on exact float values is reliable.
@@ -1096,8 +1095,6 @@ def test_compute_mc_lower_bounds_piecewise_where_stays_below_sampled_values(devi
         lower,
         upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
     )
 
     samples = torch.tensor(
@@ -1115,36 +1112,28 @@ def test_compute_mc_lower_bounds_piecewise_where_stays_below_sampled_values(devi
     assert torch.all(bounds[0] <= true_values + 1e-12)
 
 
-def test_mc_cut_points_expand_stateful_bundle_candidates():
-    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
-    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
-    tol = 100.0 * torch.finfo(lower.dtype).eps
+def test_compute_mc_lower_bounds_is_deterministic():
+    lower = torch.tensor([[0.0, 0.0], [0.1, 0.2]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0], [0.8, 0.9]], dtype=torch.float64)
 
     def interval_cost(values):
         return torch.sin(values[0]) * values[1] + values[0]
 
-    one_point_lb, one_point_a, _, one_point_mask = compute_mc_lower_bounds_with_cut_state(
+    first_bounds = compute_mc_lower_bounds(
         lower,
         upper,
         interval_cost,
-        num_cut_points=1,
-        mc_bundle_size=32,
     )
-    many_point_lb, many_point_a, _, many_point_mask = compute_mc_lower_bounds_with_cut_state(
+    second_bounds = compute_mc_lower_bounds(
         lower,
         upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=32,
     )
 
-    assert one_point_a.shape[1] == int(one_point_mask.sum().item())
-    assert many_point_a.shape[1] == int(many_point_mask.sum().item())
-    assert many_point_a.shape[1] > one_point_a.shape[1]
-    assert torch.all(many_point_lb >= one_point_lb - tol)
+    assert torch.allclose(first_bounds, second_bounds)
 
 
-def test_piecewise_symbolic_objective_keeps_local_mc_bundle_without_interval_fallback(monkeypatch):
+def test_piecewise_symbolic_objective_uses_scalar_mc_path_without_interval_fallback(monkeypatch):
     lower = torch.tensor([[-1.0, -1.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
 
@@ -1160,18 +1149,14 @@ def test_piecewise_symbolic_objective_keeps_local_mc_bundle_without_interval_fal
         fail_interval_lower_bounds,
     )
 
-    bounds, cut_a, cut_b, cut_mask = compute_mc_lower_bounds_with_cut_state(
+    bounds = compute_mc_lower_bounds(
         lower,
         upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
     )
 
     assert bounds.shape == torch.Size([1])
     assert torch.isfinite(bounds).all()
-    assert cut_a.shape[1] > 0
-    assert torch.equal(cut_mask, torch.ones_like(cut_mask, dtype=torch.bool))
 
 
 def test_build_lower_bound_fn_piecewise_mccormick_uses_mc_path(monkeypatch):
@@ -1188,8 +1173,6 @@ def test_build_lower_bound_fn_piecewise_mccormick_uses_mc_path(monkeypatch):
         lower,
         upper,
         interval_cost,
-        num_cut_points=3,
-        mc_bundle_size=8,
     ):
         return torch.full((len(lower),), 7.0, dtype=lower.dtype, device=lower.device)
 
@@ -1540,12 +1523,16 @@ def test_rule_out_domains_combines_constraint_and_derivative_pruning():
 
     def constraints(values):
         constraint_value = values[0] + values[1] - 0.2
+        if isinstance(constraint_value, McCormickTensor):
+            return (constraint_value,)
         if isinstance(constraint_value, IntervalTensor):
             return IntervalTensor(
                 constraint_value.lower.unsqueeze(0),
                 constraint_value.upper.unsqueeze(0),
             )
         return constraint_value.unsqueeze(0)
+
+    constraints.raw_eval = lambda *values: (values[0] + values[1] - 0.2,)
 
     lower = torch.tensor(
         [
@@ -1589,19 +1576,59 @@ def test_rule_out_domains_combines_constraint_and_derivative_pruning():
     assert torch.allclose(kept_upper, expected_upper)
 
 
-def test_compute_mc_lower_bounds_bundle_is_certified_on_box_corners():
+def test_rule_out_domains_uses_mccormick_constraint_bounds_for_dependency_pruning():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+
+    def constraints(values):
+        return stack_symbolic_outputs((values[0] - values[0] + 0.1,), values)
+
+    constraints.raw_eval = lambda x: (x - x + 0.1,)
+
+    kept_lower, kept_upper = rule_out_domains(
+        lower,
+        upper,
+        constraints=constraints,
+    )
+
+    assert kept_lower.shape == (0, 1)
+    assert kept_upper.shape == (0, 1)
+
+
+def test_rule_out_domains_uses_mccormick_gradient_bounds_for_dependency_pruning():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+    mins = torch.zeros(1, dtype=torch.float64)
+    maxes = torch.ones(1, dtype=torch.float64)
+
+    def grad_fn(*values):
+        return stack_symbolic_outputs((values[0] - values[0] + 0.1,), values)
+
+    grad_fn.raw_eval = lambda x: (x - x + 0.1,)
+
+    kept_lower, kept_upper = rule_out_domains(
+        lower,
+        upper,
+        grad_fn=grad_fn,
+        mins=mins,
+        maxes=maxes,
+    )
+
+    assert kept_lower.shape == (0, 1)
+    assert kept_upper.shape == (0, 1)
+
+
+def test_compute_mc_lower_bounds_is_certified_on_box_corners():
     lower = torch.tensor([[0.0, 0.0], [0.2, 0.1]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 2.0], [0.8, 0.9]], dtype=torch.float64)
-    num_cut_points = 4
 
     def interval_cost(x):
         return x[0] * x[1] + x[0]
 
-    bundle_bounds = compute_mc_lower_bounds(
+    lower_bounds = compute_mc_lower_bounds(
         lower,
         upper,
         interval_cost,
-        num_cut_points=num_cut_points,
     )
     corners = [
         torch.stack((lower[:, 0], lower[:, 1]), dim=1),
@@ -1611,7 +1638,7 @@ def test_compute_mc_lower_bounds_bundle_is_certified_on_box_corners():
     ]
     for corner in corners:
         corner_values = interval_cost((corner[:, 0], corner[:, 1]))
-        assert torch.all(bundle_bounds <= corner_values + 1e-12)
+        assert torch.all(lower_bounds <= corner_values + 1e-12)
 
 
 def test_child_boxes_recompute_mc_bounds_independently():
@@ -1628,25 +1655,18 @@ def test_child_boxes_recompute_mc_bounds_independently():
         split_points=1,
     )
 
-    child_lb, child_cut_a, child_cut_b, child_cut_mask = compute_mc_lower_bounds_with_cut_state(
+    child_lb = compute_mc_lower_bounds(
         child_lower,
         child_upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
     )
-    repeated_lb, repeated_cut_a, repeated_cut_b, repeated_cut_mask = compute_mc_lower_bounds_with_cut_state(
+    repeated_lb = compute_mc_lower_bounds(
         child_lower,
         child_upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
     )
 
     assert torch.allclose(child_lb, repeated_lb)
-    assert torch.allclose(child_cut_a, repeated_cut_a)
-    assert torch.allclose(child_cut_b, repeated_cut_b)
-    assert torch.equal(child_cut_mask, repeated_cut_mask)
 
 def test_affine_constraint_tightening_shrinks_boxes_soundly():
     lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
@@ -1661,13 +1681,14 @@ def test_affine_constraint_tightening_shrinks_boxes_soundly():
     constraints.affine_a = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
     constraints.affine_b = torch.tensor([-0.5], dtype=torch.float64)
 
-    tightened_lower, tightened_upper = tighten_boxes_via_constraints(
+    tightened_lower, tightened_upper, feasible = propagate_constraint_boxes(
         lower,
         upper,
         constraints,
-        passes=2,
+        max_iter=2,
     )
 
+    assert bool(feasible.item())
     assert torch.allclose(tightened_lower, lower)
     assert torch.allclose(
         tightened_upper,
@@ -1733,22 +1754,56 @@ def test_child_boxes_recompute_mc_bounds_deterministically():
         n=2,
         split_points=1,
     )
-    local_lb, _, _, _ = compute_mc_lower_bounds_with_cut_state(
+    local_lb = compute_mc_lower_bounds(
         child_lower,
         child_upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
     )
-    repeated_lb, _, _, _ = compute_mc_lower_bounds_with_cut_state(
+    repeated_lb = compute_mc_lower_bounds(
         child_lower,
         child_upper,
         interval_cost,
-        num_cut_points=4,
-        mc_bundle_size=4,
     )
 
     assert torch.allclose(local_lb, repeated_lb)
+
+
+def test_propagate_constraint_boxes_internal_chunking_matches_full_batch(monkeypatch):
+    lower = torch.tensor(
+        [[0.0, 0.0], [0.1, 0.2], [0.3, 0.1]],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [[1.0, 1.0], [0.9, 0.9], [0.7, 0.8]],
+        dtype=torch.float64,
+    )
+
+    def constraints(x):
+        value = x[0] + x[1] - 0.8
+        if isinstance(value, IntervalTensor):
+            return IntervalTensor(value.lower.unsqueeze(0), value.upper.unsqueeze(0))
+        return value.unsqueeze(0)
+
+    constraints.affine_a = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+    constraints.affine_b = torch.tensor([-0.8], dtype=torch.float64)
+
+    full_lower, full_upper, full_feasible = propagate_constraint_boxes(
+        lower,
+        upper,
+        constraints,
+        max_iter=2,
+    )
+    monkeypatch.setattr(utils_module, "_default_constraint_chunk_size", lambda *_args: 1)
+    chunk_lower, chunk_upper, chunk_feasible = propagate_constraint_boxes(
+        lower,
+        upper,
+        constraints,
+        max_iter=2,
+    )
+
+    assert torch.allclose(full_lower, chunk_lower)
+    assert torch.allclose(full_upper, chunk_upper)
+    assert torch.equal(full_feasible, chunk_feasible)
 
 
 def test_mccormick_lower_bound_trace_stays_finite():
@@ -1772,23 +1827,22 @@ def test_mccormick_lower_bound_trace_stays_finite():
     )
 
     point, value = optimize(
-            X=X,
-            sp_symbols=symbols,
-            sp_function=sp_function,
-            interval_cost=interval_cost,
-            constraints=None,
-            constraint_map={0: [], 1: []},
-            optimizer_rule="points",
-            epsilon=1e-12,
-            max_constraint_violation=0.0,
-            split_dimensions=1,
-            split_points=1,
-            mc_cut_points=4,
-            top_k_boxes=1,
-            npoints=1,
-            bound_method="mccormick",
-            grad_fn=grad_fn,
-            constraint_dependency_mask=constraint_dependency_mask,
+        X=X,
+        sp_symbols=symbols,
+        sp_function=sp_function,
+        interval_cost=interval_cost,
+        constraints=None,
+        constraint_map={0: [], 1: []},
+        optimizer_rule="points",
+        epsilon=1e-12,
+        max_constraint_violation=0.0,
+        split_dimensions=1,
+        split_points=1,
+        top_k_boxes=1,
+        npoints=1,
+        bound_method="mccormick",
+        grad_fn=grad_fn,
+        constraint_dependency_mask=constraint_dependency_mask,
     )
 
     assert point.shape[0] == 2
@@ -1796,7 +1850,7 @@ def test_mccormick_lower_bound_trace_stays_finite():
     assert torch.isfinite(value)
 
 
-def test_interval_bound_mode_still_optimizes_without_mc_bundle_state():
+def test_interval_bound_mode_still_optimizes_without_mc_state():
     x0, x1 = sp.symbols("x0 x1", real=True)
     symbols = (x0, x1)
     sp_function = x0 + x1
@@ -1836,3 +1890,52 @@ def test_interval_bound_mode_still_optimizes_without_mc_bundle_state():
 
     assert point.shape[0] == 2
     assert torch.isfinite(value)
+
+
+def test_optimize_honors_initial_split_points(monkeypatch):
+    recorded_split_points = []
+    original_split = optimization_loop_module.split_boxes_multidim
+
+    def tracking_split(lower, upper, n, split_points=1):
+        recorded_split_points.append(int(split_points))
+        return original_split(lower, upper, n, split_points=split_points)
+
+    monkeypatch.setattr(optimization_loop_module, "split_boxes_multidim", tracking_split)
+
+    x0, x1 = sp.symbols("x0 x1", real=True)
+    symbols = (x0, x1)
+
+    def interval_cost(values):
+        return values[0] + values[1]
+
+    X = IntervalTensor(
+        torch.zeros(2, dtype=torch.float64),
+        torch.ones(2, dtype=torch.float64),
+    )
+    _, grad_fn = sympy_grad_lambdas(x0 + x1, symbols)
+    dependency_mask = build_constraint_dependency_mask(
+        {0: [], 1: []},
+        dim=2,
+        num_constraints=0,
+    )
+
+    optimize(
+        X=X,
+        sp_symbols=symbols,
+        sp_function=x0 + x1,
+        interval_cost=interval_cost,
+        constraints=None,
+        constraint_map={0: [], 1: []},
+        optimizer_rule="points",
+        epsilon=0.5,
+        split_dimensions=1,
+        split_points=1,
+        initial_split_points=3,
+        top_k_boxes=1,
+        npoints=8,
+        bound_method="interval",
+        grad_fn=grad_fn,
+        constraint_dependency_mask=dependency_mask,
+    )
+
+    assert recorded_split_points[0] == 3
