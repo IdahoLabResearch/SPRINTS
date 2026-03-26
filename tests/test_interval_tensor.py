@@ -19,6 +19,7 @@ from utils import (
     build_lower_bound_fn,
     compute_mc_lower_bounds,
     compute_interval_lower_bounds,
+    feasibility_via_points,
     propagate_constraint_boxes,
     rule_out_domains,
     stack_symbolic_outputs,
@@ -2035,6 +2036,94 @@ def test_propagate_constraint_boxes_internal_chunking_matches_full_batch(monkeyp
     assert torch.allclose(full_lower, chunk_lower)
     assert torch.allclose(full_upper, chunk_upper)
     assert torch.equal(full_feasible, chunk_feasible)
+
+
+def test_feasibility_via_points_can_capture_all_feasible_samples():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[0.25]], dtype=torch.float64)
+
+    def interval_cost(values):
+        return values[0]
+
+    def constraints(x):
+        return x[0].unsqueeze(0) - 0.3
+
+    best_point, feasible_points = feasibility_via_points(
+        lower,
+        upper,
+        constraints,
+        interval_cost,
+        npoints=64,
+        max_constraint_violation=0.0,
+        catch_feasible=True,
+    )
+
+    assert not isinstance(best_point, int)
+    assert feasible_points.ndim == 2
+    assert feasible_points.shape[1] == 1
+    assert feasible_points.shape[0] > 0
+    assert torch.all(feasible_points[:, 0] <= 0.25 + 1e-12)
+    assert torch.all(feasible_points[:, 0] >= 0.0 - 1e-12)
+
+
+def test_optimize_returns_captured_feasible_points_when_requested(monkeypatch):
+    x0 = sp.symbols("x0", real=True)
+    X = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+    )
+    captured = torch.tensor([[0.25], [0.75]], dtype=torch.float64)
+
+    monkeypatch.setattr(
+        optimization_loop_module,
+        "select_local_min_candidate",
+        lambda **_kwargs: (
+            torch.tensor([0.25], dtype=torch.float64),
+            captured,
+        ),
+    )
+    monkeypatch.setattr(
+        optimization_loop_module,
+        "get_convergence_checker",
+        lambda _epsilon: (
+            lambda _gub, _lb, _lower, _upper: True
+        ),
+    )
+    monkeypatch.setattr(
+        optimization_loop_module,
+        "build_domain_pruner",
+        lambda **_kwargs: (lambda lower, upper: (lower, upper)),
+    )
+
+    point, value, current_lb, feasible_points = optimize(
+        X=X,
+        sp_symbols=(x0,),
+        sp_function=x0,
+        interval_cost=lambda values: values[0],
+        constraints=None,
+        constraint_map={0: []},
+        optimizer_rule="points",
+        epsilon=1.0,
+        max_constraint_violation=0.0,
+        split_dimensions=1,
+        split_points=1,
+        top_k_boxes=1,
+        npoints=1,
+        bound_method="interval",
+        grad_fn=None,
+        constraint_dependency_mask=build_constraint_dependency_mask(
+            {0: []},
+            dim=1,
+            num_constraints=0,
+        ),
+        catch_feasible=True,
+        return_lower_bound=True,
+    )
+
+    assert torch.allclose(point, torch.tensor([0.25], dtype=torch.float64))
+    assert torch.allclose(value, torch.tensor(0.25, dtype=torch.float64))
+    assert torch.equal(feasible_points, captured)
+    assert torch.isfinite(current_lb)
 
 
 def test_mccormick_lower_bound_trace_stays_finite():

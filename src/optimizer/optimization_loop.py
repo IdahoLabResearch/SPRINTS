@@ -51,6 +51,7 @@ def optimize(
     grad_fn=None,
     constraint_dependency_mask: torch.Tensor | None = None,
     constraint_propagation_passes: int = 100,
+    catch_feasible: bool = False,
     return_lower_bound: bool = False,
 ):
     """Run the branch-and-bound search on the reduced Gibbs minimization problem."""
@@ -132,7 +133,8 @@ def optimize(
     converged = False
     current_place = ((A[0] + B[0]) / 2) if len(A) > 0 else (X.lower + X.upper) / 2
     current_lb = C.min()
-
+    captured_feasible_points: list[torch.Tensor] = []
+    its = 0
     while not converged:
         k = min(top_k_boxes, len(C))
 
@@ -140,7 +142,7 @@ def optimize(
         selected_lower = A[selected_indices]
         selected_upper = B[selected_indices]
 
-        local_min = select_local_min_candidate(
+        local_result = select_local_min_candidate(
             optimizer_rule=optimizer_rule,
             selected_lower=selected_lower,
             selected_upper=selected_upper,
@@ -148,7 +150,14 @@ def optimize(
             constraints=constraints,
             max_constraint_violation=max_constraint_violation,
             npoints=npoints,
+            catch_feasible=catch_feasible,
         )
+        if catch_feasible:
+            local_min, feasible_points = local_result
+            if feasible_points.numel() > 0:
+                captured_feasible_points.append(feasible_points)
+        else:
+            local_min = local_result
 
         if not isinstance(local_min, int) and point_is_feasible(
             local_min,
@@ -213,10 +222,20 @@ def optimize(
             A = torch.cat((kept_lower, candidate_lower), dim=0)
             B = torch.cat((kept_upper, candidate_upper), dim=0)
             C = torch.cat((kept_bounds, candidate_bounds), dim=0)
-
+        its+= 1
         current_lb = C.min() if len(C) > 0 else gub
-        converged = len(A) == 0 or check_convergence(gub, current_lb, A, B)
+        converged = len(A) == 0 or check_convergence(gub, current_lb, A, B) or its == 150
+        print(len(A),current_lb,gub)
     value = interval_cost(current_place)
+    if catch_feasible:
+        if captured_feasible_points:
+            feasible_points = torch.cat(captured_feasible_points, dim=0)
+        else:
+            feasible_points = torch.empty((0, dim), dtype=X.lower.dtype)
     if return_lower_bound:
+        if catch_feasible:
+            return current_place, value, current_lb, feasible_points
         return current_place, value, current_lb
+    if catch_feasible:
+        return current_place, value, feasible_points
     return current_place, value

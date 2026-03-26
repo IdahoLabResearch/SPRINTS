@@ -34,17 +34,25 @@ EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-11
 SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
-TOP_K_BOXES = 1000
+TOP_K_BOXES = 10000
 NPOINTS = 1000
 BOUND_METHOD = "mccormick"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "golden"
 CONSTRAINT_PROPAGATION_PASSES = 3
-INITIAL_SPLIT_POINTS = 1
+INITIAL_SPLIT_POINTS = 6
 LINEAR_TIGHTENING_MAX_ITERS = 1000
 LINEAR_TIGHTENING_FEAS_TOL = 1e-8
 LINEAR_TIGHTENING_BOUND_TOL = 1e-7
 LINEAR_TIGHTENING_OBJECTIVE_CHUNK_SIZE = 16
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Parse a simple boolean runtime flag from the environment."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def configure_runtime():
@@ -269,6 +277,15 @@ def parse_args():
         ),
         help="Number of LP objectives solved together in each root tightening chunk.",
     )
+    parser.add_argument(
+        "--catch-feasible",
+        action="store_true",
+        default=_env_flag("CATCH_FEASIBLE", False),
+        help=(
+            "Capture every feasible point found by the incumbent point sampler and "
+            "return that list alongside the incumbent solution."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -288,7 +305,7 @@ def main():
     setup_elapsed = time.perf_counter() - setup_start
 
     optimize_start = time.perf_counter()
-    point, value, current_lb = optimize(
+    optimize_result = optimize(
         X=setup["domain"],
         sp_symbols=setup["sp_symbols"],
         sp_function=setup["sp_function"],
@@ -309,8 +326,13 @@ def main():
         npoints=NPOINTS,
         bound_method=args.bound_method,
         constraint_propagation_passes=CONSTRAINT_PROPAGATION_PASSES,
+        catch_feasible=args.catch_feasible,
         return_lower_bound=True,
     )
+    if args.catch_feasible:
+        point, value, current_lb, feasible_points = optimize_result
+    else:
+        point, value, current_lb = optimize_result
     optimize_elapsed = time.perf_counter() - optimize_start
     total_elapsed = time.perf_counter() - total_start
 
@@ -318,6 +340,9 @@ def main():
     print("point:", point)
     print("objective:", value)
     print("current_lb:", current_lb)
+    if args.catch_feasible:
+        print("feasible_points_found:", int(feasible_points.shape[0]))
+        print("feasible points:", feasible_points)
     print(f"epsilon: {args.epsilon}")
     print(f"setup_time_s: {setup_elapsed:.6f}")
     print(f"optimize_time_s: {optimize_elapsed:.6f}")

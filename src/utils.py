@@ -2125,6 +2125,7 @@ def feasibility_via_points(
     interval_cost: Callable,
     npoints: int = 3000000,
     max_constraint_violation: float = 0.0,
+    catch_feasible: bool = False,
 ):
     """Sample candidate points in boxes and return the best feasible incumbent found."""
     if isinstance(lower, IntervalTensor):
@@ -2149,6 +2150,7 @@ def feasibility_via_points(
 
     best_point = None
     best_cost = torch.full((), float("inf"), dtype=lower.dtype, device=lower.device)
+    feasible_chunks: list[torch.Tensor] = []
 
     for start in range(0, total_samples, batch_size):
         end = min(start + batch_size, total_samples)
@@ -2176,11 +2178,22 @@ def feasibility_via_points(
 
         feasible_costs = costs[feasible_mask]
         feasible_points = points_flat[feasible_mask]
+        if catch_feasible:
+            feasible_chunks.append(feasible_points.detach().cpu())
         best_idx = feasible_costs.argmin(dim=0)
         candidate_cost = feasible_costs[best_idx]
         if bool(candidate_cost < best_cost):
             best_cost = candidate_cost
             best_point = feasible_points[best_idx]
+
+    if catch_feasible:
+        if feasible_chunks:
+            captured_feasible = torch.cat(feasible_chunks, dim=0)
+        else:
+            captured_feasible = torch.empty((0, dim), dtype=lower.dtype)
+        if best_point is None:
+            return -1, captured_feasible
+        return best_point, captured_feasible
 
     if best_point is None:
         return -1
@@ -2291,6 +2304,7 @@ def select_local_min_candidate(
     constraints: Callable | None,
     max_constraint_violation: float,
     npoints: int = 100,
+    catch_feasible: bool = False,
 ):
     """Return the best incumbent candidate found inside the selected boxes."""
     if optimizer_rule == "points":
@@ -2301,10 +2315,12 @@ def select_local_min_candidate(
             interval_cost,
             npoints=npoints,
             max_constraint_violation=max_constraint_violation,
+            catch_feasible=catch_feasible,
         )
 
     local_best = -1
     best_val = torch.tensor(float("inf"), dtype=selected_lower.dtype, device=selected_lower.device)
+    feasible_chunks: list[torch.Tensor] = []
     for idx in range(len(selected_lower)):
         candidate_bounds = IntervalTensor(selected_lower[idx], selected_upper[idx])
         candidate = optim(
@@ -2315,10 +2331,21 @@ def select_local_min_candidate(
         if isinstance(candidate, int):
             continue
         if point_is_feasible(candidate, constraints, max_constraint_violation):
+            if catch_feasible:
+                feasible_chunks.append(candidate.detach().reshape(1, -1).cpu())
             cand_val = interval_cost(candidate)
             if cand_val < best_val:
                 best_val = cand_val
                 local_best = candidate
+    if catch_feasible:
+        if feasible_chunks:
+            captured_feasible = torch.cat(feasible_chunks, dim=0)
+        else:
+            captured_feasible = torch.empty(
+                (0, selected_lower.shape[1]),
+                dtype=selected_lower.dtype,
+            )
+        return local_best, captured_feasible
     return local_best
 
 
