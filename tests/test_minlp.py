@@ -40,6 +40,7 @@ def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem
         initial_split_dimensions=1,
         top_k_boxes=16,
         npoints=32,
+        log_every=0,
         return_lower_bound=True,
         return_info=True,
         max_iterations=40,
@@ -51,6 +52,7 @@ def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem
     assert value.item() == pytest.approx(0.0, abs=1e-12)
     assert lower_bound.item() <= value.item() + 1e-10
     assert info["bound_method"] == bound_method
+    assert info["log_every"] == 0
     assert info["frontier_variable_spans"].shape == (1,)
     assert info["max_box_width"].item() >= 0.0
 
@@ -251,11 +253,13 @@ def test_nvs20_smoke_supports_both_bound_methods(bound_method):
         top_k_boxes=8,
         npoints=8,
         max_iterations=1,
+        log_every=0,
         return_lower_bound=True,
         return_info=True,
     )
 
     assert info["bound_method"] == bound_method
+    assert info["log_every"] == 0
     assert info["split_strategy"] == "golden"
     assert info["split_points"] == 1
     assert info["termination_reason"] in {

@@ -318,6 +318,55 @@ def _split_one_box_along_dimension(
     return child_lower, child_upper
 
 
+def _split_box_group_along_dimension(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    split_dim: int,
+    is_integer_dim: bool,
+    strategy: str,
+    split_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split a batch of boxes that all branch along the same dimension."""
+    num_boxes = lower.shape[0]
+    if num_boxes == 0:
+        return lower, upper
+
+    lo = lower[:, split_dim]
+    hi = upper[:, split_dim]
+
+    if strategy == "golden":
+        cut = _continuous_cut(lo, hi, strategy=strategy)
+        child_lower = lower.repeat_interleave(2, dim=0)
+        child_upper = upper.repeat_interleave(2, dim=0)
+        child_codes = torch.arange(2, device=lower.device).repeat(num_boxes)
+        repeated_cut = cut.repeat_interleave(2)
+        child_lower[:, split_dim] = torch.where(child_codes == 0, child_lower[:, split_dim], repeated_cut)
+        child_upper[:, split_dim] = torch.where(child_codes == 0, repeated_cut, child_upper[:, split_dim])
+        return child_lower, child_upper
+
+    segments = max(int(split_points), 1) + 1
+    child_lower = lower.repeat_interleave(segments, dim=0)
+    child_upper = upper.repeat_interleave(segments, dim=0)
+
+    if is_integer_dim:
+        seg_lower, seg_upper = _split_integer_uniform_segments(
+            lo,
+            hi,
+            segments=segments,
+        )
+    else:
+        seg_lower, seg_upper = _split_continuous_uniform_segments(
+            lo,
+            hi,
+            segments=segments,
+        )
+
+    child_lower[:, split_dim] = seg_lower.reshape(-1)
+    child_upper[:, split_dim] = seg_upper.reshape(-1)
+    return child_lower, child_upper
+
+
 def _split_once_mixed(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -352,22 +401,27 @@ def _split_once_mixed(
     split_lower = lower[can_split]
     split_upper = upper[can_split]
     split_dim_idx = split_dims[can_split]
-    is_integer_dim = integer_mask[split_dim_idx]
 
     child_lower_parts = [keep_lower] if len(keep_lower) > 0 else []
     child_upper_parts = [keep_upper] if len(keep_upper) > 0 else []
 
-    for row_idx in range(split_lower.shape[0]):
-        row_child_lower, row_child_upper = _split_one_box_along_dimension(
-            split_lower[row_idx],
-            split_upper[row_idx],
-            split_dim=int(split_dim_idx[row_idx].item()),
-            is_integer_dim=bool(is_integer_dim[row_idx].item()),
+    for split_dim in range(lower.shape[1]):
+        dim_mask = split_dim_idx == split_dim
+        if not bool(dim_mask.any().item()):
+            continue
+        dim_lower = split_lower[dim_mask]
+        dim_upper = split_upper[dim_mask]
+        dim_is_integer = bool(integer_mask[split_dim].item())
+        group_child_lower, group_child_upper = _split_box_group_along_dimension(
+            dim_lower,
+            dim_upper,
+            split_dim=split_dim,
+            is_integer_dim=dim_is_integer,
             strategy=strategy,
             split_points=split_points,
         )
-        child_lower_parts.append(row_child_lower)
-        child_upper_parts.append(row_child_upper)
+        child_lower_parts.append(group_child_lower)
+        child_upper_parts.append(group_child_upper)
 
     child_lower = torch.cat(child_lower_parts, dim=0)
     child_upper = torch.cat(child_upper_parts, dim=0)
@@ -437,13 +491,14 @@ def _sample_feasible_candidates(
     interval_cost: Callable,
     constraints: Callable | None,
     npoints: int,
+    sampling_batch_target_bytes: int | None,
     max_constraint_violation: float,
     catch_feasible: bool,
 ):
     """Sample candidate points in selected boxes and return the best feasible one."""
     num_boxes, dim = selected_lower.shape
     if num_boxes == 0:
-        empty = torch.empty((0, dim), dtype=selected_lower.dtype)
+        empty = torch.empty((0, dim), dtype=selected_lower.dtype, device=selected_lower.device)
         return (-1, empty) if catch_feasible else -1
 
     samples_per_box = max(int(npoints), 1)
@@ -481,14 +536,17 @@ def _sample_feasible_candidates(
     if bool(midpoint_feasible.any().item()):
         feasible_points = midpoint_points[midpoint_feasible]
         if catch_feasible:
-            feasible_chunks.append(feasible_points.detach().cpu())
+            feasible_chunks.append(feasible_points.detach())
         feasible_costs = interval_cost(feasible_points.T).reshape(-1)
         best_idx = feasible_costs.argmin(dim=0)
         best_cost = feasible_costs[best_idx]
         best_point = feasible_points[best_idx]
 
     bytes_per_element = torch.empty((), dtype=selected_lower.dtype).element_size()
-    target_bytes = 24 * 1024 * 1024
+    if sampling_batch_target_bytes is None:
+        target_bytes = 256 * 1024 * 1024 if selected_lower.device.type == "cuda" else 24 * 1024 * 1024
+    else:
+        target_bytes = max(int(sampling_batch_target_bytes), 1)
     batch_size = max(1, target_bytes // max(dim * bytes_per_element, 1))
     batch_size = min(total_samples, batch_size)
 
@@ -513,7 +571,7 @@ def _sample_feasible_candidates(
 
         feasible_points = points[feasible_mask]
         if catch_feasible:
-            feasible_chunks.append(feasible_points.detach().cpu())
+            feasible_chunks.append(feasible_points.detach())
 
         feasible_costs = interval_cost(feasible_points.T).reshape(-1)
         best_idx = feasible_costs.argmin(dim=0)
@@ -526,7 +584,7 @@ def _sample_feasible_candidates(
         captured = (
             torch.cat(feasible_chunks, dim=0)
             if feasible_chunks
-            else torch.empty((0, dim), dtype=selected_lower.dtype)
+            else torch.empty((0, dim), dtype=selected_lower.dtype, device=selected_lower.device)
         )
         if best_point is None:
             return -1, captured
@@ -545,6 +603,7 @@ def _select_local_min_candidate(
     interval_cost: Callable,
     constraints: Callable | None,
     npoints: int,
+    sampling_batch_target_bytes: int | None,
     max_constraint_violation: float,
     catch_feasible: bool,
 ):
@@ -556,6 +615,7 @@ def _select_local_min_candidate(
         interval_cost=interval_cost,
         constraints=constraints,
         npoints=npoints,
+        sampling_batch_target_bytes=sampling_batch_target_bytes,
         max_constraint_violation=max_constraint_violation,
         catch_feasible=catch_feasible,
     )
@@ -809,20 +869,41 @@ def _format_iteration_diagnostics(
     current_lb: torch.Tensor,
     gub: torch.Tensor,
     variable_spans: torch.Tensor,
+    *,
+    include_full_variable_spans: bool,
 ) -> str:
     """Format one readable MINLP progress line."""
     if variable_spans.numel() == 0:
         span_text = "[]"
+        max_span = float("nan")
     else:
-        span_values = ", ".join(f"{value:.6e}" for value in variable_spans.tolist())
-        span_text = f"[{span_values}]"
+        max_span = variable_spans.max().detach().cpu().item()
+        if include_full_variable_spans:
+            span_values = ", ".join(
+                f"{value:.6e}" for value in variable_spans.detach().cpu().tolist()
+            )
+            span_text = f"[{span_values}]"
+        else:
+            span_text = "[suppressed]"
 
     return (
         f"iteration={iteration} "
-        f"current_lb={current_lb.item():.16f} "
-        f"gub={gub.item():.16f} "
+        f"current_lb={current_lb.detach().cpu().item():.16f} "
+        f"gub={gub.detach().cpu().item():.16f} "
+        f"max_variable_span={max_span:.6e} "
         f"variable_spans={span_text}"
     )
+
+
+def _should_log_iteration(
+    iteration: int,
+    *,
+    log_every: int,
+) -> bool:
+    """Return whether this iteration should emit progress diagnostics."""
+    if log_every <= 0:
+        return False
+    return iteration % log_every == 0
 
 
 def _build_termination_checker(
@@ -1098,7 +1179,10 @@ def optimize(
     split_strategy: str = "golden",
     top_k_boxes: int = 2000,
     npoints: int = 128,
+    sampling_batch_target_bytes: int | None = None,
     bound_method: str = "interval",
+    log_every: int = 0,
+    log_full_variable_spans: bool = True,
     catch_feasible: bool = False,
     return_lower_bound: bool = False,
     return_info: bool = False,
@@ -1138,6 +1222,14 @@ def optimize(
         Objective lower-bound method. ``"interval"`` uses interval arithmetic
         directly, while ``"mccormick"`` uses McCormick relaxations with per-box
         interval fallback when the McCormick path is unusable.
+    sampling_batch_target_bytes:
+        Target point-sampling batch size in bytes. When omitted, the solver uses
+        a CUDA-friendly default on GPU and a smaller default on CPU.
+    log_every:
+        Progress logging interval. Use ``0`` to disable loop logging.
+    log_full_variable_spans:
+        When logging is enabled, print the full variable span vector instead of
+        only the scalar max span.
 
     Notes
     -----
@@ -1255,14 +1347,16 @@ def optimize(
         if len(C) == 0:
             break
 
-        print(
-            _format_iteration_diagnostics(
-                its,
-                current_lb,
-                gub,
-                termination_metrics["frontier_variable_spans"],
+        if _should_log_iteration(its, log_every=log_every):
+            print(
+                _format_iteration_diagnostics(
+                    its,
+                    current_lb,
+                    gub,
+                    termination_metrics["frontier_variable_spans"],
+                    include_full_variable_spans=log_full_variable_spans,
+                )
             )
-        )
 
         current_lb = C.min()
         k = min(int(top_k_boxes), int(len(C)))
@@ -1282,6 +1376,7 @@ def optimize(
             interval_cost=interval_cost,
             constraints=constraints,
             npoints=npoints,
+            sampling_batch_target_bytes=sampling_batch_target_bytes,
             max_constraint_violation=max_constraint_violation,
             catch_feasible=catch_feasible,
         )
@@ -1380,6 +1475,9 @@ def optimize(
             "lower_bound": current_lb,
             "upper_bound": gub,
             "bound_method": bound_method,
+            "sampling_batch_target_bytes": sampling_batch_target_bytes,
+            "log_every": int(log_every),
+            "log_full_variable_spans": bool(log_full_variable_spans),
             "split_strategy": split_strategy,
             "split_points": split_points,
             "initial_split_strategy": initial_split_strategy,

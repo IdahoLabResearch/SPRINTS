@@ -64,6 +64,9 @@ SPLIT_STRATEGY = "golden"
 TOP_K_BOXES = 1500
 NPOINTS = 1000
 MAX_ITERATIONS = 200000
+SAMPLING_BATCH_TARGET_BYTES = 0
+LOG_EVERY = 0
+LOG_FULL_VARIABLE_SPANS = False
 
 
 def configure_runtime(device: str = "auto") -> torch.device:
@@ -230,11 +233,19 @@ def solve_nvs20(
     top_k_boxes: int = TOP_K_BOXES,
     npoints: int = NPOINTS,
     max_iterations: int = MAX_ITERATIONS,
+    sampling_batch_target_bytes: int | None = SAMPLING_BATCH_TARGET_BYTES,
+    log_every: int = LOG_EVERY,
+    log_full_variable_spans: bool = LOG_FULL_VARIABLE_SPANS,
     return_lower_bound: bool = True,
     return_info: bool = True,
 ):
     """Run the local MINLP solver on `nvs20`."""
     problem = build_problem_setup()
+    resolved_sampling_batch_target_bytes = (
+        None
+        if sampling_batch_target_bytes is None or int(sampling_batch_target_bytes) <= 0
+        else int(sampling_batch_target_bytes)
+    )
     return optimize(
         problem["domain"],
         problem["interval_cost"],
@@ -254,6 +265,9 @@ def solve_nvs20(
         split_strategy=split_strategy,
         top_k_boxes=top_k_boxes,
         npoints=npoints,
+        sampling_batch_target_bytes=resolved_sampling_batch_target_bytes,
+        log_every=log_every,
+        log_full_variable_spans=log_full_variable_spans,
         return_lower_bound=return_lower_bound,
         return_info=return_info,
         max_iterations=max_iterations,
@@ -315,6 +329,17 @@ def parse_args():
     parser.add_argument("--top-k-boxes", type=int, default=TOP_K_BOXES)
     parser.add_argument("--npoints", type=int, default=NPOINTS)
     parser.add_argument("--max-iterations", type=int, default=MAX_ITERATIONS)
+    parser.add_argument(
+        "--sampling-batch-target-bytes",
+        type=int,
+        default=SAMPLING_BATCH_TARGET_BYTES,
+    )
+    parser.add_argument("--log-every", type=int, default=LOG_EVERY)
+    parser.add_argument(
+        "--log-full-variable-spans",
+        action="store_true",
+        default=LOG_FULL_VARIABLE_SPANS,
+    )
     return parser.parse_args()
 
 
@@ -382,6 +407,9 @@ def main():
         top_k_boxes=args.top_k_boxes,
         npoints=args.npoints,
         max_iterations=args.max_iterations,
+        sampling_batch_target_bytes=args.sampling_batch_target_bytes,
+        log_every=args.log_every,
+        log_full_variable_spans=args.log_full_variable_spans,
         return_lower_bound=True,
         return_info=True,
     )
@@ -396,6 +424,12 @@ def main():
     print(f"  initial split points: {info['initial_split_points']}")
     print(f"  split strategy: {info['split_strategy']}")
     print(f"  split points: {info['split_points']}")
+    if info["sampling_batch_target_bytes"] is None:
+        print("  sampling batch target bytes: auto")
+    else:
+        print(f"  sampling batch target bytes: {info['sampling_batch_target_bytes']}")
+    print(f"  log every: {info['log_every']}")
+    print(f"  log full variable spans: {info['log_full_variable_spans']}")
     print(f"  branching tolerance: {info['branching_tolerance']:.3e}")
     print(f"  relative-gap tolerance: {info['relative_gap_tolerance']:.3e}")
     print(f"  box-width tolerance: {info['box_width_tolerance']:.3e}")
