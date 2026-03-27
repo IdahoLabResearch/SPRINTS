@@ -1,0 +1,358 @@
+"""Entry point for the MINLPLib `nvs20` benchmark."""
+
+from __future__ import annotations
+
+import argparse
+import torch
+
+from interval_analysis import IntervalTensor
+from MINLP import optimize
+from utils import stack_symbolic_outputs
+
+VARIABLE_NAMES = (
+    "i1",
+    "i2",
+    "i3",
+    "i4",
+    "i5",
+    "x6",
+    "x7",
+    "x8",
+    "x9",
+    "x10",
+    "x11",
+    "x12",
+    "x13",
+    "x14",
+    "x15",
+    "x16",
+)
+
+INTEGER_INDICES = (0, 1, 2, 3, 4)
+KNOWN_GLOBAL_OBJECTIVE = 230.922165208129002
+KNOWN_GLOBAL_SOLUTION = (
+    1.0,
+    0.0,
+    0.0,
+    1.0,
+    1.0,
+    0.818451133868612,
+    0.951456310679612,
+    0.0,
+    1.675795617992900,
+    1.128834951456310,
+    0.0,
+    0.0,
+    1.051094413541790,
+    0.0,
+    0.407655354516278,
+    0.0,
+)
+
+EPSILON = 1e-3
+MAX_CONSTRAINT_VIOLATION = 1e-8
+INITIAL_SPLIT_DIMENSIONS = 8
+SPLIT_DIMENSIONS = 8
+INITIAL_SPLIT_STRATEGY = "uniform"
+SPLIT_STRATEGY = "golden"
+TOP_K_BOXES = 1500
+NPOINTS = 1000
+MAX_ITERATIONS = 200000
+
+
+def configure_runtime(device: str = "auto") -> torch.device:
+    """Apply benchmark runtime defaults in one place."""
+    torch.use_deterministic_algorithms(False)
+    torch.manual_seed(0)
+    torch.set_default_dtype(torch.float64)
+    torch.set_printoptions(precision=16)
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
+
+    if device == "auto":
+        resolved = "cuda:0" if torch.cuda.is_available() else "cpu"
+    else:
+        resolved = device
+
+    resolved_device = torch.device(resolved)
+    if resolved_device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"Requested CUDA device {resolved!r}, but CUDA is not available."
+        )
+    if hasattr(torch, "set_default_device"):
+        torch.set_default_device(str(resolved_device))
+    return resolved_device
+
+
+def _quartic_block(y, linear_coeff: float, quadratic_coeff: float, influencers=()):
+    """Return the repeated quartic pattern used throughout `nvs20`."""
+    value = linear_coeff * y + quadratic_coeff * (y ** 2) + 2.0 * (y ** 3) + (y ** 4)
+    y_sq = y ** 2
+    for z in influencers:
+        z_sq = z ** 2
+        value = value + z * y + z_sq * y + z * y_sq + z_sq * y_sq
+    return value
+
+
+def nvs20_objective(x):
+    """Objective for MINLPLib instance `nvs20`."""
+    (
+        i1,
+        i2,
+        i3,
+        i4,
+        i5,
+        x6,
+        x7,
+        x8,
+        x9,
+        x10,
+        x11,
+        x12,
+        x13,
+        x14,
+        x15,
+        x16,
+    ) = x
+
+    value = 46.0
+    value = value + _quartic_block(i1, 6.0, 7.0)
+    value = value + _quartic_block(i2, 5.0, 6.0)
+    value = value + _quartic_block(i3, 7.0, 8.0, influencers=(i2,))
+    value = value + _quartic_block(i4, 6.0, 7.0, influencers=(i1,))
+    value = value + _quartic_block(i5, 6.0, 7.0)
+    value = value + _quartic_block(x6, 5.0, 6.0, influencers=(i5,))
+    value = value + _quartic_block(x7, 8.0, 9.0, influencers=(i1, i2, i3, i4))
+    value = value + _quartic_block(x8, 6.0, 7.0, influencers=(i1, x6))
+    value = value + _quartic_block(x9, 5.0, 6.0, influencers=(i3,))
+    value = value + _quartic_block(x10, 7.0, 8.0, influencers=(i2, i3, i5, x8))
+    value = value + _quartic_block(x11, 5.0, 6.0, influencers=(i4, x7))
+    value = value + _quartic_block(x12, 5.0, 6.0, influencers=(i5, x9))
+    value = value + _quartic_block(x13, 5.0, 6.0, influencers=(x7, x11))
+    value = value + _quartic_block(x14, 6.0, 7.0, influencers=(i3, x10, x12, x13))
+    value = value + _quartic_block(x15, 5.0, 6.0, influencers=(i4, x6, x8))
+    value = value + _quartic_block(x16, 5.0, 6.0, influencers=(i1, i5, x9))
+    return value
+
+
+def nvs20_constraints(x):
+    """Return the `nvs20` linear constraints in the solver's `g(x) <= 0` form."""
+    (
+        i1,
+        i2,
+        i3,
+        i4,
+        i5,
+        x6,
+        x7,
+        x8,
+        x9,
+        x10,
+        x11,
+        x12,
+        x13,
+        x14,
+        x15,
+        x16,
+    ) = x
+
+    values = (
+        2.5
+        - (
+            0.22 * i1
+            + 0.20 * i2
+            + 0.19 * i3
+            + 0.25 * i4
+            + 0.15 * i5
+            + 0.11 * x6
+            + 0.12 * x7
+            + 0.13 * x8
+            + x9
+        ),
+        1.1 - (-1.46 * i1 - 1.30 * i3 + 1.82 * i4 - 1.15 * i5 + 0.80 * x7 + x10),
+        -3.1 - (1.29 * i1 - 0.89 * i2 - 1.16 * i5 - 0.96 * x6 - 0.49 * x8 + x11),
+        -3.5
+        - (-1.10 * i1 - 1.06 * i2 + 0.95 * i3 - 0.54 * i4 - 1.78 * x6 - 0.41 * x7 + x12),
+        1.3 - (-1.43 * i4 + 1.51 * i5 + 0.59 * x6 - 0.33 * x7 - 0.43 * x8 + x13),
+        2.1 - (-1.72 * i2 - 0.33 * i3 + 1.62 * i5 + 1.24 * x6 + 0.21 * x7 - 0.26 * x8 + x14),
+        2.3 - (1.12 * i1 + 0.31 * i4 + 1.12 * x7 - 0.36 * x9 + x15),
+        -1.5 - (0.45 * i2 + 0.26 * i3 - 1.10 * i4 + 0.58 * i5 - 1.03 * x7 + 0.10 * x8 + x16),
+    )
+    return stack_symbolic_outputs(values, x)
+
+
+def build_problem_setup():
+    """Build the `nvs20` problem in the format expected by `MINLP.optimize`.
+
+    For a different benchmark, the reusable pattern is:
+    1. create an `IntervalTensor` domain,
+    2. write an objective callable that supports point tensors and interval tuples,
+    3. write constraints as `g(x) <= 0`,
+    4. pass the integer coordinate indices to `MINLP.optimize`.
+    """
+    lower = torch.zeros(len(VARIABLE_NAMES), dtype=torch.get_default_dtype())
+    upper = 200.0 * torch.ones(len(VARIABLE_NAMES), dtype=torch.get_default_dtype())
+    domain = IntervalTensor(lower, upper)
+    known_solution = torch.tensor(
+        KNOWN_GLOBAL_SOLUTION,
+        dtype=torch.get_default_dtype(),
+    )
+    return {
+        "domain": domain,
+        "interval_cost": nvs20_objective,
+        "constraints": nvs20_constraints,
+        "integer_indices": INTEGER_INDICES,
+        "known_solution": known_solution,
+        "known_objective": KNOWN_GLOBAL_OBJECTIVE,
+    }
+
+
+def solve_nvs20(
+    *,
+    epsilon: float = EPSILON,
+    max_constraint_violation: float = MAX_CONSTRAINT_VIOLATION,
+    initial_split_dimensions: int = INITIAL_SPLIT_DIMENSIONS,
+    split_dimensions: int = SPLIT_DIMENSIONS,
+    initial_split_strategy: str = INITIAL_SPLIT_STRATEGY,
+    split_strategy: str = SPLIT_STRATEGY,
+    top_k_boxes: int = TOP_K_BOXES,
+    npoints: int = NPOINTS,
+    max_iterations: int = MAX_ITERATIONS,
+    return_lower_bound: bool = True,
+    return_info: bool = True,
+):
+    """Run the local MINLP solver on `nvs20`."""
+    problem = build_problem_setup()
+    return optimize(
+        problem["domain"],
+        problem["interval_cost"],
+        problem["constraints"],
+        integer_indices=problem["integer_indices"],
+        epsilon=epsilon,
+        max_constraint_violation=max_constraint_violation,
+        split_dimensions=split_dimensions,
+        initial_split_dimensions=initial_split_dimensions,
+        initial_split_strategy=initial_split_strategy,
+        split_strategy=split_strategy,
+        top_k_boxes=top_k_boxes,
+        npoints=npoints,
+        return_lower_bound=return_lower_bound,
+        return_info=return_info,
+        max_iterations=max_iterations,
+    )
+
+
+def parse_args():
+    """Parse runtime configuration for the `nvs20` benchmark entrypoint."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--epsilon", type=float, default=EPSILON)
+    parser.add_argument(
+        "--max-constraint-violation",
+        type=float,
+        default=MAX_CONSTRAINT_VIOLATION,
+    )
+    parser.add_argument(
+        "--initial-split-dimensions",
+        type=int,
+        default=INITIAL_SPLIT_DIMENSIONS,
+    )
+    parser.add_argument("--split-dimensions", type=int, default=SPLIT_DIMENSIONS)
+    parser.add_argument(
+        "--initial-split-strategy",
+        choices=("uniform", "golden"),
+        default=INITIAL_SPLIT_STRATEGY,
+    )
+    parser.add_argument(
+        "--split-strategy",
+        choices=("uniform", "golden"),
+        default=SPLIT_STRATEGY,
+    )
+    parser.add_argument("--top-k-boxes", type=int, default=TOP_K_BOXES)
+    parser.add_argument("--npoints", type=int, default=NPOINTS)
+    parser.add_argument("--max-iterations", type=int, default=MAX_ITERATIONS)
+    return parser.parse_args()
+
+
+def _format_named_point(point: torch.Tensor) -> str:
+    rows = []
+    for name, value in zip(VARIABLE_NAMES, point.tolist()):
+        rows.append(f"  {name:>3} = {value:.15f}")
+    return "\n".join(rows)
+
+
+def main():
+    """Run the benchmark and report the solver's status."""
+    args = parse_args()
+    device = configure_runtime(args.device)
+    problem = build_problem_setup()
+
+    known_point = problem["known_solution"].to(device=device)
+    known_value = problem["interval_cost"](known_point)
+    known_constraints = problem["constraints"](known_point)
+
+    print("nvs20 benchmark")
+    print(f"  device: {device}")
+    print(f"  known objective (MINLPLib): {problem['known_objective']:.15f}")
+    print(
+        "  objective from local implementation at known point: "
+        f"{known_value.item():.15f}"
+    )
+    print(
+        "  max constraint value at known point (should be <= 0): "
+        f"{torch.max(known_constraints).item():.6e}"
+    )
+
+    point, value, lower_bound, info = solve_nvs20(
+        epsilon=args.epsilon,
+        max_constraint_violation=args.max_constraint_violation,
+        initial_split_dimensions=args.initial_split_dimensions,
+        split_dimensions=args.split_dimensions,
+        initial_split_strategy=args.initial_split_strategy,
+        split_strategy=args.split_strategy,
+        top_k_boxes=args.top_k_boxes,
+        npoints=args.npoints,
+        max_iterations=args.max_iterations,
+        return_lower_bound=True,
+        return_info=True,
+    )
+
+    print("\nsolver result")
+    print(f"  termination reason: {info['termination_reason']}")
+    print(f"  certified: {info['certified']}")
+    print(f"  iterations: {info['iterations']}")
+    print(f"  active boxes remaining: {info['active_boxes']}")
+
+    if isinstance(point, int):
+        print("  no feasible incumbent was found")
+        print(f"  returned objective: {value.item():.15f}")
+        print(f"  returned lower bound: {lower_bound.item():.15f}")
+        return
+
+    point_cpu = point.detach().cpu()
+    constraint_values = problem["constraints"](point)
+    integer_columns = torch.tensor(INTEGER_INDICES, dtype=torch.long)
+    integer_error = torch.max(
+        torch.abs(
+            point_cpu[integer_columns]
+            - torch.round(point_cpu[integer_columns])
+        )
+    ).item()
+
+    print(f"  incumbent objective: {value.item():.15f}")
+    print(f"  lower bound: {lower_bound.item():.15f}")
+    print(
+        "  objective gap vs MINLPLib best known: "
+        f"{(value.item() - problem['known_objective']):.6e}"
+    )
+    print(
+        "  max constraint value (should be <= 0): "
+        f"{torch.max(constraint_values).item():.6e}"
+    )
+    print(f"  max integrality error on integer variables: {integer_error:.6e}")
+    print("  incumbent point:")
+    print(_format_named_point(point_cpu))
+
+
+if __name__ == "__main__":
+    main()
