@@ -51,6 +51,76 @@ def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem
     assert value.item() == pytest.approx(0.0, abs=1e-12)
     assert lower_bound.item() <= value.item() + 1e-10
     assert info["bound_method"] == bound_method
+    assert info["frontier_variable_spans"].shape == (1,)
+    assert info["max_box_width"].item() >= 0.0
+
+
+def test_minlp_termination_checker_supports_box_width_tolerance():
+    checker = minlp_module._build_termination_checker(
+        dim=2,
+        integer_mask=torch.zeros((2,), dtype=torch.bool),
+        branching_tolerance=1e-3,
+        relative_gap_tolerance=1e-12,
+        box_width_tolerance=0.1,
+        frontier_span_tolerance=0.05,
+        max_iterations=10,
+    )
+
+    lower = torch.tensor(
+        [[0.00, 0.00], [0.02, 0.01]],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [[0.08, 0.07], [0.09, 0.08]],
+        dtype=torch.float64,
+    )
+
+    stop, reason, certified, metrics = checker(
+        lower,
+        upper,
+        torch.tensor(float("inf"), dtype=torch.float64),
+        torch.tensor(0.0, dtype=torch.float64),
+        0,
+    )
+
+    assert stop
+    assert reason == "box_width_tolerance"
+    assert not certified
+    assert metrics["max_box_width"].item() <= 0.1 + 1e-12
+
+
+def test_minlp_termination_checker_supports_frontier_variable_span_tolerance():
+    checker = minlp_module._build_termination_checker(
+        dim=2,
+        integer_mask=torch.zeros((2,), dtype=torch.bool),
+        branching_tolerance=1e-3,
+        relative_gap_tolerance=1e-12,
+        box_width_tolerance=0.05,
+        frontier_span_tolerance=0.12,
+        max_iterations=10,
+    )
+
+    lower = torch.tensor(
+        [[0.00, 0.01], [0.02, 0.03]],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [[0.08, 0.10], [0.10, 0.11]],
+        dtype=torch.float64,
+    )
+
+    stop, reason, certified, metrics = checker(
+        lower,
+        upper,
+        torch.tensor(float("inf"), dtype=torch.float64),
+        torch.tensor(0.0, dtype=torch.float64),
+        0,
+    )
+
+    assert stop
+    assert reason == "frontier_variable_span_tolerance"
+    assert not certified
+    assert torch.all(metrics["frontier_variable_spans"] <= 0.12 + 1e-12)
 
 
 def test_minlp_mccormick_bounds_are_at_least_interval_bounds_on_polynomial_boxes():
@@ -143,7 +213,9 @@ def test_nvs20_smoke_supports_both_bound_methods(bound_method):
     assert info["bound_method"] == bound_method
     assert info["termination_reason"] in {
         "iteration_cap",
-        "relative_gap",
+        "relative_gap_tolerance",
+        "box_width_tolerance",
+        "frontier_variable_span_tolerance",
         "frontier_exhausted",
         "terminal_frontier",
     }

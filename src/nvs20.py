@@ -51,8 +51,11 @@ KNOWN_GLOBAL_SOLUTION = (
 
 EPSILON = 1e-3
 MAX_CONSTRAINT_VIOLATION = 1e-8
-BOUND_METHOD = "mccormick"
-INITIAL_SPLIT_DIMENSIONS = 5
+BOUND_METHOD = "interval"
+RELATIVE_GAP_TOLERANCE = EPSILON
+BOX_WIDTH_TOLERANCE = EPSILON
+FRONTIER_SPAN_TOLERANCE = EPSILON
+INITIAL_SPLIT_DIMENSIONS = 8
 SPLIT_DIMENSIONS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "golden"
@@ -211,6 +214,9 @@ def build_problem_setup():
 def solve_nvs20(
     *,
     epsilon: float = EPSILON,
+    relative_gap_tolerance: float = RELATIVE_GAP_TOLERANCE,
+    box_width_tolerance: float = BOX_WIDTH_TOLERANCE,
+    frontier_span_tolerance: float = FRONTIER_SPAN_TOLERANCE,
     max_constraint_violation: float = MAX_CONSTRAINT_VIOLATION,
     bound_method: str = BOUND_METHOD,
     initial_split_dimensions: int = INITIAL_SPLIT_DIMENSIONS,
@@ -231,6 +237,9 @@ def solve_nvs20(
         problem["constraints"],
         integer_indices=problem["integer_indices"],
         epsilon=epsilon,
+        relative_gap_tolerance=relative_gap_tolerance,
+        box_width_tolerance=box_width_tolerance,
+        frontier_span_tolerance=frontier_span_tolerance,
         max_constraint_violation=max_constraint_violation,
         bound_method=bound_method,
         split_dimensions=split_dimensions,
@@ -250,6 +259,21 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="auto")
     parser.add_argument("--epsilon", type=float, default=EPSILON)
+    parser.add_argument(
+        "--relative-gap-tolerance",
+        type=float,
+        default=RELATIVE_GAP_TOLERANCE,
+    )
+    parser.add_argument(
+        "--box-width-tolerance",
+        type=float,
+        default=BOX_WIDTH_TOLERANCE,
+    )
+    parser.add_argument(
+        "--frontier-span-tolerance",
+        type=float,
+        default=FRONTIER_SPAN_TOLERANCE,
+    )
     parser.add_argument(
         "--max-constraint-violation",
         type=float,
@@ -289,6 +313,24 @@ def _format_named_point(point: torch.Tensor) -> str:
     return "\n".join(rows)
 
 
+def _format_frontier_ranges(
+    minima: torch.Tensor,
+    maxima: torch.Tensor,
+    spans: torch.Tensor,
+) -> str:
+    rows = []
+    for name, lo, hi, span in zip(
+        VARIABLE_NAMES,
+        minima.tolist(),
+        maxima.tolist(),
+        spans.tolist(),
+    ):
+        rows.append(
+            f"  {name:>3}: min={lo:.6f}  max={hi:.6f}  span={span:.6e}"
+        )
+    return "\n".join(rows)
+
+
 def main():
     """Run the benchmark and report the solver's status."""
     args = parse_args()
@@ -314,6 +356,9 @@ def main():
 
     point, value, lower_bound, info = solve_nvs20(
         epsilon=args.epsilon,
+        relative_gap_tolerance=args.relative_gap_tolerance,
+        box_width_tolerance=args.box_width_tolerance,
+        frontier_span_tolerance=args.frontier_span_tolerance,
         max_constraint_violation=args.max_constraint_violation,
         bound_method=args.bound_method,
         initial_split_dimensions=args.initial_split_dimensions,
@@ -333,11 +378,30 @@ def main():
     print(f"  certified: {info['certified']}")
     print(f"  iterations: {info['iterations']}")
     print(f"  active boxes remaining: {info['active_boxes']}")
+    print(f"  branching tolerance: {info['branching_tolerance']:.3e}")
+    print(f"  relative-gap tolerance: {info['relative_gap_tolerance']:.3e}")
+    print(f"  box-width tolerance: {info['box_width_tolerance']:.3e}")
+    print(f"  frontier-span tolerance: {info['frontier_span_tolerance']:.3e}")
+    print(f"  final relative gap: {info['relative_gap'].item():.6e}")
+    print(f"  final max box width: {info['max_box_width'].item():.6e}")
+    print(
+        "  final max frontier variable span: "
+        f"{info['max_frontier_variable_span'].item():.6e}"
+    )
 
     if isinstance(point, int):
         print("  no feasible incumbent was found")
         print(f"  returned objective: {value.item():.15f}")
         print(f"  returned lower bound: {lower_bound.item():.15f}")
+        if info["active_boxes"] > 0:
+            print("  active frontier variable ranges:")
+            print(
+                _format_frontier_ranges(
+                    info["frontier_variable_minima"].detach().cpu(),
+                    info["frontier_variable_maxima"].detach().cpu(),
+                    info["frontier_variable_spans"].detach().cpu(),
+                )
+            )
         return
 
     point_cpu = point.detach().cpu()
@@ -361,6 +425,15 @@ def main():
         f"{torch.max(constraint_values).item():.6e}"
     )
     print(f"  max integrality error on integer variables: {integer_error:.6e}")
+    if info["active_boxes"] > 0:
+        print("  active frontier variable ranges:")
+        print(
+            _format_frontier_ranges(
+                info["frontier_variable_minima"].detach().cpu(),
+                info["frontier_variable_maxima"].detach().cpu(),
+                info["frontier_variable_spans"].detach().cpu(),
+            )
+        )
     print("  incumbent point:")
     print(_format_named_point(point_cpu))
 

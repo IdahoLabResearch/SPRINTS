@@ -14,7 +14,12 @@ from typing import Callable, Sequence
 import torch
 
 from interval_analysis import IntervalTensor
-from utils import build_lower_bound_fn, create_tensor_tuple, stack_constraint_values
+from utils import (
+    active_variable_diameters,
+    build_lower_bound_fn,
+    create_tensor_tuple,
+    stack_constraint_values,
+)
 
 
 def _normalize_integer_mask(
@@ -594,19 +599,154 @@ def _build_minlp_lower_bound_fn(
     )
 
 
-def _relative_gap_converged(gub: torch.Tensor, lb: torch.Tensor, epsilon: float) -> bool:
-    """Check standard branch-and-bound relative-gap convergence."""
+def _resolve_tolerance(
+    value: float | None,
+    *,
+    fallback: float,
+    name: str,
+) -> float:
+    """Return one validated nonnegative tolerance."""
+    tolerance = float(fallback if value is None else value)
+    if tolerance < 0.0:
+        raise ValueError(f"{name} must be nonnegative, got {tolerance}.")
+    return tolerance
+
+
+def _relative_gap(
+    gub: torch.Tensor,
+    lb: torch.Tensor,
+) -> torch.Tensor:
+    """Return the standard relative optimality gap."""
     finite_gap = bool((torch.isfinite(gub) & torch.isfinite(lb)).item())
     if not finite_gap:
-        return False
+        return torch.full_like(gub, float("inf"))
+
     scale = torch.maximum(torch.abs(gub), torch.ones_like(gub))
-    return bool(torch.abs(gub - lb) / scale <= float(epsilon))
+    return torch.abs(gub - lb) / scale
+
+
+def _relative_gap_converged(
+    gub: torch.Tensor,
+    lb: torch.Tensor,
+    tolerance: float,
+) -> bool:
+    """Check standard branch-and-bound relative-gap convergence."""
+    return bool(_relative_gap(gub, lb) <= float(tolerance))
+
+
+def _max_box_width(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """Return the largest side length among all active boxes."""
+    if len(lower) == 0:
+        return torch.zeros((), dtype=upper.dtype, device=upper.device)
+    return (upper - lower).max()
+
+
+def _box_width_converged(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    tolerance: float,
+) -> bool:
+    """Check whether every active box side length is within tolerance."""
+    if len(lower) == 0:
+        return True
+    return bool(torch.all((upper - lower) <= float(tolerance)).item())
+
+
+def _frontier_variable_ranges(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return active-frontier minima, maxima, and spans for each variable."""
+    if len(lower) == 0:
+        nan_values = torch.full(
+            (dim,),
+            float("nan"),
+            dtype=upper.dtype,
+            device=upper.device,
+        )
+        zero_spans = torch.zeros((dim,), dtype=upper.dtype, device=upper.device)
+        return nan_values, nan_values.clone(), zero_spans
+
+    minima = lower.min(dim=0).values
+    maxima = upper.max(dim=0).values
+    spans = active_variable_diameters(lower, upper)
+    return minima, maxima, spans
+
+
+def _frontier_variable_span_converged(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    dim: int,
+    tolerance: float,
+) -> bool:
+    """Check whether every variable's active-frontier span is within tolerance."""
+    _, _, spans = _frontier_variable_ranges(lower, upper, dim=dim)
+    if spans.numel() == 0:
+        return True
+    return bool(torch.all(spans <= float(tolerance)).item())
+
+
+def _collect_termination_metrics(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    gub: torch.Tensor,
+    current_lb: torch.Tensor,
+    dim: int,
+) -> dict[str, torch.Tensor]:
+    """Collect interpretable stopping metrics for the active frontier."""
+    variable_minima, variable_maxima, variable_spans = _frontier_variable_ranges(
+        lower,
+        upper,
+        dim=dim,
+    )
+    if variable_spans.numel() == 0:
+        max_variable_span = torch.zeros((), dtype=upper.dtype, device=upper.device)
+    else:
+        max_variable_span = variable_spans.max()
+
+    return {
+        "relative_gap": _relative_gap(gub, current_lb),
+        "max_box_width": _max_box_width(lower, upper),
+        "frontier_variable_minima": variable_minima,
+        "frontier_variable_maxima": variable_maxima,
+        "frontier_variable_spans": variable_spans,
+        "max_frontier_variable_span": max_variable_span,
+    }
+
+
+def _format_iteration_diagnostics(
+    iteration: int,
+    current_lb: torch.Tensor,
+    gub: torch.Tensor,
+    variable_spans: torch.Tensor,
+) -> str:
+    """Format one readable MINLP progress line."""
+    if variable_spans.numel() == 0:
+        span_text = "[]"
+    else:
+        span_values = ", ".join(f"{value:.6e}" for value in variable_spans.tolist())
+        span_text = f"[{span_values}]"
+
+    return (
+        f"iteration={iteration} "
+        f"current_lb={current_lb.item():.16f} "
+        f"gub={gub.item():.16f} "
+        f"variable_spans={span_text}"
+    )
 
 
 def _build_termination_checker(
     *,
+    dim: int,
     integer_mask: torch.Tensor,
-    epsilon: float,
+    branching_tolerance: float,
+    relative_gap_tolerance: float,
+    box_width_tolerance: float,
+    frontier_span_tolerance: float,
     max_iterations: int,
 ):
     """Return one reusable stop-condition classifier for the MINLP loop."""
@@ -617,30 +757,49 @@ def _build_termination_checker(
         gub: torch.Tensor,
         current_lb: torch.Tensor,
         iterations: int,
-    ) -> tuple[bool, str, bool]:
+    ) -> tuple[bool, str, bool, dict[str, torch.Tensor]]:
+        metrics = _collect_termination_metrics(
+            lower,
+            upper,
+            gub=gub,
+            current_lb=current_lb,
+            dim=dim,
+        )
+
         if len(lower) == 0:
             certified = bool(torch.isfinite(gub).item())
-            return True, "frontier_exhausted", certified
+            return True, "frontier_exhausted", certified, metrics
 
-        if _relative_gap_converged(gub, current_lb, epsilon):
-            return True, "relative_gap", True
+        if _relative_gap_converged(gub, current_lb, relative_gap_tolerance):
+            return True, "relative_gap_tolerance", True, metrics
+
+        if _box_width_converged(lower, upper, box_width_tolerance):
+            return True, "box_width_tolerance", False, metrics
+
+        if _frontier_variable_span_converged(
+            lower,
+            upper,
+            dim=dim,
+            tolerance=frontier_span_tolerance,
+        ):
+            return True, "frontier_variable_span_tolerance", False, metrics
 
         frontier_resolved = not bool(
             _boxes_splittable(
                 lower,
                 upper,
                 integer_mask=integer_mask,
-                epsilon=epsilon,
+                epsilon=branching_tolerance,
             ).any().item()
         )
         if frontier_resolved:
-            certified = _relative_gap_converged(gub, current_lb, epsilon)
-            return True, "terminal_frontier", certified
+            certified = _relative_gap_converged(gub, current_lb, relative_gap_tolerance)
+            return True, "terminal_frontier", certified, metrics
 
         if iterations >= int(max_iterations):
-            return True, "iteration_cap", False
+            return True, "iteration_cap", False, metrics
 
-        return False, "active", False
+        return False, "active", False, metrics
 
     return classify
 
@@ -837,6 +996,9 @@ def optimize(
     *,
     integer_indices: Sequence[int] | torch.Tensor | None = None,
     epsilon: float = 1e-4,
+    relative_gap_tolerance: float | None = None,
+    box_width_tolerance: float | None = None,
+    frontier_span_tolerance: float | None = None,
     max_constraint_violation: float = 0.0,
     split_dimensions: int = 1,
     initial_split_dimensions: int | None = None,
@@ -869,6 +1031,19 @@ def optimize(
         ``IntervalTensor`` rather than a plain Python tuple.
     integer_indices:
         Integer coordinates, supplied either as indices or as a dense boolean mask.
+    epsilon:
+        Continuous branching threshold. Boxes with continuous widths at or below
+        this value are no longer split.
+    relative_gap_tolerance:
+        Stop when ``(gub - lb) / max(|gub|, 1)`` is at most this tolerance.
+        Defaults to ``epsilon`` when omitted.
+    box_width_tolerance:
+        Stop when every side length of every active box is at most this tolerance.
+        Defaults to ``epsilon`` when omitted.
+    frontier_span_tolerance:
+        Stop when, for every variable, the overall active-frontier span
+        ``max(upper_j) - min(lower_j)`` is at most this tolerance.
+        Defaults to ``epsilon`` when omitted.
     bound_method:
         Objective lower-bound method. ``"interval"`` uses interval arithmetic
         directly, while ``"mccormick"`` uses McCormick relaxations with per-box
@@ -878,7 +1053,9 @@ def optimize(
     -----
     This first MINLP loop is correctness-first. It uses interval or McCormick
     objective lower bounds, integer-aware branching, and sampled incumbents
-    while skipping gradient pruning and constraint propagation.
+    while skipping gradient pruning and constraint propagation. The loop can
+    stop on three explicit tolerances: a relative objective gap, a maximum box
+    width across the active frontier, or a maximum active-frontier variable span.
     """
     if split_points != 1:
         raise ValueError(
@@ -894,14 +1071,33 @@ def optimize(
     dim = int(X.lower.numel())
     device = X.lower.device
     dtype = X.lower.dtype
+    relative_gap_tolerance = _resolve_tolerance(
+        relative_gap_tolerance,
+        fallback=epsilon,
+        name="relative_gap_tolerance",
+    )
+    box_width_tolerance = _resolve_tolerance(
+        box_width_tolerance,
+        fallback=epsilon,
+        name="box_width_tolerance",
+    )
+    frontier_span_tolerance = _resolve_tolerance(
+        frontier_span_tolerance,
+        fallback=epsilon,
+        name="frontier_span_tolerance",
+    )
     integer_mask = _normalize_integer_mask(
         integer_indices,
         dim=dim,
         device=device,
     )
     check_termination = _build_termination_checker(
+        dim=dim,
         integer_mask=integer_mask,
-        epsilon=epsilon,
+        branching_tolerance=epsilon,
+        relative_gap_tolerance=relative_gap_tolerance,
+        box_width_tolerance=box_width_tolerance,
+        frontier_span_tolerance=frontier_span_tolerance,
         max_iterations=max_iterations,
     )
     lower_bound_fn = _build_minlp_lower_bound_fn(
@@ -946,12 +1142,34 @@ def optimize(
     captured_feasible_points: list[torch.Tensor] = []
     termination_reason = "active"
     certified = False
+    termination_metrics = _collect_termination_metrics(
+        A,
+        B,
+        gub=gub,
+        current_lb=current_lb,
+        dim=dim,
+    )
 
     its = 0
-    stop = False
+    stop, termination_reason, certified, termination_metrics = check_termination(
+        A,
+        B,
+        gub,
+        current_lb,
+        its,
+    )
     while not stop:
         if len(C) == 0:
             break
+
+        print(
+            _format_iteration_diagnostics(
+                its,
+                current_lb,
+                gub,
+                termination_metrics["frontier_variable_spans"],
+            )
+        )
 
         current_lb = C.min()
         k = min(int(top_k_boxes), int(len(C)))
@@ -1035,14 +1253,13 @@ def optimize(
 
         its += 1
         current_lb = C.min() if len(C) > 0 else gub
-        stop, termination_reason, certified = check_termination(
+        stop, termination_reason, certified, termination_metrics = check_termination(
             A,
             B,
             gub,
             current_lb,
             its,
         )
-        print(its,current_lb,gub)
     if isinstance(current_place, int):
         value = torch.tensor(float("inf"), dtype=dtype, device=device)
         point = -1
@@ -1069,6 +1286,16 @@ def optimize(
             "lower_bound": current_lb,
             "upper_bound": gub,
             "bound_method": bound_method,
+            "branching_tolerance": float(epsilon),
+            "relative_gap_tolerance": relative_gap_tolerance,
+            "box_width_tolerance": box_width_tolerance,
+            "frontier_span_tolerance": frontier_span_tolerance,
+            "relative_gap": termination_metrics["relative_gap"],
+            "max_box_width": termination_metrics["max_box_width"],
+            "frontier_variable_minima": termination_metrics["frontier_variable_minima"],
+            "frontier_variable_maxima": termination_metrics["frontier_variable_maxima"],
+            "frontier_variable_spans": termination_metrics["frontier_variable_spans"],
+            "max_frontier_variable_span": termination_metrics["max_frontier_variable_span"],
         }
 
     return _build_result(
