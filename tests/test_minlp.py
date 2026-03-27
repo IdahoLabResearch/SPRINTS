@@ -1,0 +1,157 @@
+import os
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl-cache")
+os.environ.setdefault("KMP_USE_SHM", "0")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+import pytest
+import torch
+
+import MINLP as minlp_module
+from MINLP import optimize
+from interval_analysis import IntervalTensor
+from nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
+
+torch.set_default_dtype(torch.float64)
+
+
+@pytest.mark.parametrize("bound_method", ["interval", "mccormick"])
+def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem(
+    bound_method,
+):
+    def objective(x):
+        return (x[0] - 2.0) ** 2
+
+    domain = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([5.0], dtype=torch.float64),
+    )
+
+    point, value, lower_bound, info = optimize(
+        domain,
+        objective,
+        constraints=None,
+        integer_indices=[0],
+        bound_method=bound_method,
+        epsilon=1e-6,
+        split_dimensions=1,
+        initial_split_dimensions=1,
+        top_k_boxes=16,
+        npoints=32,
+        return_lower_bound=True,
+        return_info=True,
+        max_iterations=40,
+    )
+
+    assert not isinstance(point, int)
+    assert point.shape == (1,)
+    assert point[0].item() == pytest.approx(2.0, abs=1e-12)
+    assert value.item() == pytest.approx(0.0, abs=1e-12)
+    assert lower_bound.item() <= value.item() + 1e-10
+    assert info["bound_method"] == bound_method
+
+
+def test_minlp_mccormick_bounds_are_at_least_interval_bounds_on_polynomial_boxes():
+    def objective(x):
+        return (x[0] - 1.0) ** 2 + x[0] * x[1] + (x[1] ** 4) + 0.5 * x[1]
+
+    lower = torch.tensor(
+        [[0.0, 0.0], [1.0, 0.5], [0.25, 0.75]],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [[2.0, 1.0], [3.0, 2.0], [1.25, 1.5]],
+        dtype=torch.float64,
+    )
+
+    interval_lower_bound_fn = minlp_module._build_minlp_lower_bound_fn(
+        objective,
+        bound_method="interval",
+    )
+    mc_lower_bound_fn = minlp_module._build_minlp_lower_bound_fn(
+        objective,
+        bound_method="mccormick",
+    )
+
+    interval_bounds = interval_lower_bound_fn(lower, upper)
+    mc_bounds = mc_lower_bound_fn(lower, upper)
+
+    assert torch.isfinite(interval_bounds).all()
+    assert torch.isfinite(mc_bounds).all()
+    assert torch.all(mc_bounds >= interval_bounds)
+
+
+def test_minlp_mccormick_per_box_interval_fallback_recovers_from_batch_failure():
+    lower = torch.tensor(
+        [[0.0, 0.0], [1.0, 1.0]],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [[1.0, 1.0], [2.0, 2.0]],
+        dtype=torch.float64,
+    )
+    interval_bounds = torch.tensor([1.0, 2.0], dtype=torch.float64)
+
+    def interval_lower_bound_fn(box_lower, box_upper):
+        del box_lower, box_upper
+        return interval_bounds
+
+    def mc_lower_bound_fn(box_lower, box_upper):
+        del box_upper
+        if len(box_lower) == 2:
+            raise RuntimeError("batch McCormick path unavailable")
+        if box_lower[0, 0].item() < 0.5:
+            return torch.tensor([5.0], dtype=torch.float64)
+        raise RuntimeError("single-box McCormick path unavailable")
+
+    recovered = minlp_module._compute_mccormick_lower_bounds_with_fallback(
+        lower,
+        upper,
+        interval_lower_bound_fn=interval_lower_bound_fn,
+        mc_lower_bound_fn=mc_lower_bound_fn,
+    )
+
+    assert torch.equal(
+        recovered,
+        torch.tensor([5.0, 2.0], dtype=torch.float64),
+    )
+
+
+@pytest.mark.parametrize("bound_method", ["interval", "mccormick"])
+def test_nvs20_smoke_supports_both_bound_methods(bound_method):
+    problem = build_problem_setup()
+    known_point = problem["known_solution"]
+    known_value = problem["interval_cost"](known_point)
+    known_constraints = problem["constraints"](known_point)
+
+    assert known_value.item() == pytest.approx(KNOWN_GLOBAL_OBJECTIVE, rel=0.0, abs=1e-10)
+    assert torch.max(known_constraints).item() <= 1e-10
+
+    point, value, lower_bound, info = solve_nvs20(
+        bound_method=bound_method,
+        initial_split_dimensions=1,
+        split_dimensions=1,
+        top_k_boxes=8,
+        npoints=8,
+        max_iterations=1,
+        return_lower_bound=True,
+        return_info=True,
+    )
+
+    assert info["bound_method"] == bound_method
+    assert info["termination_reason"] in {
+        "iteration_cap",
+        "relative_gap",
+        "frontier_exhausted",
+        "terminal_frontier",
+    }
+    assert bool(torch.isfinite(lower_bound).item()) or bool(torch.isinf(lower_bound).item())
+    if not isinstance(point, int):
+        assert torch.allclose(
+            point[list(problem["integer_indices"])],
+            torch.round(point[list(problem["integer_indices"])]),
+        )
+        assert torch.max(problem["constraints"](point)).item() <= 1e-8
+        assert lower_bound.item() <= value.item() + 1e-8

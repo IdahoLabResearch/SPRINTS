@@ -51,8 +51,9 @@ KNOWN_GLOBAL_SOLUTION = (
 
 EPSILON = 1e-3
 MAX_CONSTRAINT_VIOLATION = 1e-8
-INITIAL_SPLIT_DIMENSIONS = 8
-SPLIT_DIMENSIONS = 8
+BOUND_METHOD = "mccormick"
+INITIAL_SPLIT_DIMENSIONS = 5
+SPLIT_DIMENSIONS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "golden"
 TOP_K_BOXES = 1500
@@ -211,6 +212,7 @@ def solve_nvs20(
     *,
     epsilon: float = EPSILON,
     max_constraint_violation: float = MAX_CONSTRAINT_VIOLATION,
+    bound_method: str = BOUND_METHOD,
     initial_split_dimensions: int = INITIAL_SPLIT_DIMENSIONS,
     split_dimensions: int = SPLIT_DIMENSIONS,
     initial_split_strategy: str = INITIAL_SPLIT_STRATEGY,
@@ -230,6 +232,7 @@ def solve_nvs20(
         integer_indices=problem["integer_indices"],
         epsilon=epsilon,
         max_constraint_violation=max_constraint_violation,
+        bound_method=bound_method,
         split_dimensions=split_dimensions,
         initial_split_dimensions=initial_split_dimensions,
         initial_split_strategy=initial_split_strategy,
@@ -251,6 +254,11 @@ def parse_args():
         "--max-constraint-violation",
         type=float,
         default=MAX_CONSTRAINT_VIOLATION,
+    )
+    parser.add_argument(
+        "--bound-method",
+        choices=("interval", "mccormick"),
+        default=BOUND_METHOD,
     )
     parser.add_argument(
         "--initial-split-dimensions",
@@ -293,6 +301,7 @@ def main():
 
     print("nvs20 benchmark")
     print(f"  device: {device}")
+    print(f"  bound method: {args.bound_method}")
     print(f"  known objective (MINLPLib): {problem['known_objective']:.15f}")
     print(
         "  objective from local implementation at known point: "
@@ -306,6 +315,7 @@ def main():
     point, value, lower_bound, info = solve_nvs20(
         epsilon=args.epsilon,
         max_constraint_violation=args.max_constraint_violation,
+        bound_method=args.bound_method,
         initial_split_dimensions=args.initial_split_dimensions,
         split_dimensions=args.split_dimensions,
         initial_split_strategy=args.initial_split_strategy,
@@ -318,6 +328,7 @@ def main():
     )
 
     print("\nsolver result")
+    print(f"  bound method: {info['bound_method']}")
     print(f"  termination reason: {info['termination_reason']}")
     print(f"  certified: {info['certified']}")
     print(f"  iterations: {info['iterations']}")

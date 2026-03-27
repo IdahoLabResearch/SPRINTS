@@ -470,6 +470,130 @@ def _select_local_min_candidate(
     )
 
 
+def _normalize_lower_bound_values(
+    values: torch.Tensor,
+    *,
+    num_boxes: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize lower-bound outputs to one scalar bound per active box."""
+    if not isinstance(values, torch.Tensor):
+        raise TypeError(f"Lower bounds must be returned as tensors, got {type(values)!r}.")
+
+    bounds = values.to(dtype=dtype, device=device).reshape(-1)
+    if bounds.numel() != num_boxes:
+        raise ValueError(
+            f"Expected {num_boxes} lower bounds, got {bounds.numel()}."
+        )
+    return bounds
+
+
+def _evaluate_mc_bounds_per_box(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    interval_bounds: torch.Tensor,
+    mc_lower_bound_fn: Callable,
+) -> torch.Tensor:
+    """Recover McCormick bounds boxwise when batch evaluation fails."""
+    recovered_bounds = interval_bounds.clone()
+    for idx in range(len(lower)):
+        box_lower = lower[idx : idx + 1]
+        box_upper = upper[idx : idx + 1]
+        try:
+            candidate = mc_lower_bound_fn(box_lower, box_upper)
+            candidate = _normalize_lower_bound_values(
+                candidate,
+                num_boxes=1,
+                dtype=lower.dtype,
+                device=lower.device,
+            )
+        except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError):
+            continue
+
+        if bool(torch.isfinite(candidate[0]).item()):
+            recovered_bounds[idx] = torch.maximum(candidate[0], interval_bounds[idx])
+    return recovered_bounds
+
+
+def _compute_mccormick_lower_bounds_with_fallback(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    interval_lower_bound_fn: Callable,
+    mc_lower_bound_fn: Callable,
+) -> torch.Tensor:
+    """Compute McCormick lower bounds with per-box interval fallback."""
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+
+    interval_bounds = interval_lower_bound_fn(lower, upper)
+    interval_bounds = _normalize_lower_bound_values(
+        interval_bounds,
+        num_boxes=len(lower),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+
+    try:
+        mc_bounds = mc_lower_bound_fn(lower, upper)
+        mc_bounds = _normalize_lower_bound_values(
+            mc_bounds,
+            num_boxes=len(lower),
+            dtype=lower.dtype,
+            device=lower.device,
+        )
+    except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError):
+        return _evaluate_mc_bounds_per_box(
+            lower,
+            upper,
+            interval_bounds=interval_bounds,
+            mc_lower_bound_fn=mc_lower_bound_fn,
+        )
+
+    valid_mask = torch.isfinite(mc_bounds)
+    merged_bounds = interval_bounds.clone()
+    if bool(valid_mask.any().item()):
+        merged_bounds[valid_mask] = torch.maximum(
+            mc_bounds[valid_mask],
+            interval_bounds[valid_mask],
+        )
+    return merged_bounds
+
+
+def _build_minlp_lower_bound_fn(
+    interval_cost: Callable,
+    *,
+    bound_method: str,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Create the MINLP lower-bound function used by the branch-and-bound loop."""
+    interval_lower_bound_fn = build_lower_bound_fn(
+        interval_cost,
+        bound_method="interval",
+    )
+    if bound_method == "interval":
+        return interval_lower_bound_fn
+    if bound_method == "mccormick":
+        mc_lower_bound_fn = build_lower_bound_fn(
+            interval_cost,
+            bound_method="mccormick",
+        )
+
+        def lower_bound_fn(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+            return _compute_mccormick_lower_bounds_with_fallback(
+                lower,
+                upper,
+                interval_lower_bound_fn=interval_lower_bound_fn,
+                mc_lower_bound_fn=mc_lower_bound_fn,
+            )
+
+        return lower_bound_fn
+    raise ValueError(
+        f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
+    )
+
+
 def _relative_gap_converged(gub: torch.Tensor, lb: torch.Tensor, epsilon: float) -> bool:
     """Check standard branch-and-bound relative-gap convergence."""
     finite_gap = bool((torch.isfinite(gub) & torch.isfinite(lb)).item())
@@ -745,17 +869,17 @@ def optimize(
         ``IntervalTensor`` rather than a plain Python tuple.
     integer_indices:
         Integer coordinates, supplied either as indices or as a dense boolean mask.
+    bound_method:
+        Objective lower-bound method. ``"interval"`` uses interval arithmetic
+        directly, while ``"mccormick"`` uses McCormick relaxations with per-box
+        interval fallback when the McCormick path is unusable.
 
     Notes
     -----
-    This first MINLP loop is correctness-first. It uses interval lower bounds,
-    integer-aware branching, and sampled incumbents while skipping gradient
-    pruning and constraint propagation.
+    This first MINLP loop is correctness-first. It uses interval or McCormick
+    objective lower bounds, integer-aware branching, and sampled incumbents
+    while skipping gradient pruning and constraint propagation.
     """
-    if bound_method != "interval":
-        raise ValueError(
-            "MINLP.optimize currently supports bound_method='interval' only."
-        )
     if split_points != 1:
         raise ValueError(
             "MINLP.optimize currently requires split_points == 1 for mixed branching."
@@ -780,7 +904,10 @@ def optimize(
         epsilon=epsilon,
         max_iterations=max_iterations,
     )
-    lower_bound_fn = build_lower_bound_fn(interval_cost, bound_method="interval")
+    lower_bound_fn = _build_minlp_lower_bound_fn(
+        interval_cost,
+        bound_method=bound_method,
+    )
 
     root_lower, root_upper = _normalize_box_batch(X.lower, X.upper, dim=dim)
     A, B = _filter_box_batch(
@@ -908,7 +1035,6 @@ def optimize(
 
         its += 1
         current_lb = C.min() if len(C) > 0 else gub
-        print(its,current_lb,gub)
         stop, termination_reason, certified = check_termination(
             A,
             B,
@@ -916,7 +1042,7 @@ def optimize(
             current_lb,
             its,
         )
-
+        print(its,current_lb,gub)
     if isinstance(current_place, int):
         value = torch.tensor(float("inf"), dtype=dtype, device=device)
         point = -1
@@ -942,6 +1068,7 @@ def optimize(
             "incumbent_found": not isinstance(point, int),
             "lower_bound": current_lb,
             "upper_bound": gub,
+            "bound_method": bound_method,
         }
 
     return _build_result(
