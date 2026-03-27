@@ -55,6 +55,51 @@ def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem
     assert info["max_box_width"].item() >= 0.0
 
 
+def test_minlp_uniform_split_points_create_multiple_mixed_children():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[5.0, 3.0]], dtype=torch.float64)
+    integer_mask = torch.tensor([True, False], dtype=torch.bool)
+
+    child_lower, child_upper = minlp_module._split_boxes_mixed(
+        lower,
+        upper,
+        integer_mask=integer_mask,
+        n=1,
+        strategy="uniform",
+        split_points=2,
+        epsilon=1e-9,
+    )
+    child_lower, child_upper = minlp_module._filter_box_batch(
+        child_lower,
+        child_upper,
+        integer_mask=integer_mask,
+        constraints=None,
+        max_constraint_violation=0.0,
+    )
+
+    assert child_lower.shape == (3, 2)
+    assert child_upper.shape == (3, 2)
+    assert torch.equal(child_lower[:, 0], torch.tensor([0.0, 2.0, 4.0], dtype=torch.float64))
+    assert torch.equal(child_upper[:, 0], torch.tensor([1.0, 3.0, 5.0], dtype=torch.float64))
+
+
+def test_minlp_golden_split_points_must_equal_one():
+    domain = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([5.0], dtype=torch.float64),
+    )
+
+    with pytest.raises(ValueError, match="split_points must be 1 when split strategy is 'golden'"):
+        optimize(
+            domain,
+            lambda x: (x[0] - 2.0) ** 2,
+            constraints=None,
+            split_strategy="golden",
+            split_points=2,
+            max_iterations=1,
+        )
+
+
 def test_minlp_termination_checker_supports_box_width_tolerance():
     checker = minlp_module._build_termination_checker(
         dim=2,
@@ -211,6 +256,8 @@ def test_nvs20_smoke_supports_both_bound_methods(bound_method):
     )
 
     assert info["bound_method"] == bound_method
+    assert info["split_strategy"] == "golden"
+    assert info["split_points"] == 1
     assert info["termination_reason"] in {
         "iteration_cap",
         "relative_gap_tolerance",

@@ -57,6 +57,8 @@ BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
 INITIAL_SPLIT_DIMENSIONS = 8
 SPLIT_DIMENSIONS = 1
+SPLIT_POINTS = 1
+INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "golden"
 TOP_K_BOXES = 1500
@@ -221,6 +223,8 @@ def solve_nvs20(
     bound_method: str = BOUND_METHOD,
     initial_split_dimensions: int = INITIAL_SPLIT_DIMENSIONS,
     split_dimensions: int = SPLIT_DIMENSIONS,
+    split_points: int = SPLIT_POINTS,
+    initial_split_points: int = INITIAL_SPLIT_POINTS,
     initial_split_strategy: str = INITIAL_SPLIT_STRATEGY,
     split_strategy: str = SPLIT_STRATEGY,
     top_k_boxes: int = TOP_K_BOXES,
@@ -243,7 +247,9 @@ def solve_nvs20(
         max_constraint_violation=max_constraint_violation,
         bound_method=bound_method,
         split_dimensions=split_dimensions,
+        split_points=split_points,
         initial_split_dimensions=initial_split_dimensions,
+        initial_split_points=initial_split_points,
         initial_split_strategy=initial_split_strategy,
         split_strategy=split_strategy,
         top_k_boxes=top_k_boxes,
@@ -290,6 +296,12 @@ def parse_args():
         default=INITIAL_SPLIT_DIMENSIONS,
     )
     parser.add_argument("--split-dimensions", type=int, default=SPLIT_DIMENSIONS)
+    parser.add_argument("--split-points", type=int, default=SPLIT_POINTS)
+    parser.add_argument(
+        "--initial-split-points",
+        type=int,
+        default=INITIAL_SPLIT_POINTS,
+    )
     parser.add_argument(
         "--initial-split-strategy",
         choices=("uniform", "golden"),
@@ -363,6 +375,8 @@ def main():
         bound_method=args.bound_method,
         initial_split_dimensions=args.initial_split_dimensions,
         split_dimensions=args.split_dimensions,
+        split_points=args.split_points,
+        initial_split_points=args.initial_split_points,
         initial_split_strategy=args.initial_split_strategy,
         split_strategy=args.split_strategy,
         top_k_boxes=args.top_k_boxes,
@@ -378,6 +392,10 @@ def main():
     print(f"  certified: {info['certified']}")
     print(f"  iterations: {info['iterations']}")
     print(f"  active boxes remaining: {info['active_boxes']}")
+    print(f"  initial split strategy: {info['initial_split_strategy']}")
+    print(f"  initial split points: {info['initial_split_points']}")
+    print(f"  split strategy: {info['split_strategy']}")
+    print(f"  split points: {info['split_points']}")
     print(f"  branching tolerance: {info['branching_tolerance']:.3e}")
     print(f"  relative-gap tolerance: {info['relative_gap_tolerance']:.3e}")
     print(f"  box-width tolerance: {info['box_width_tolerance']:.3e}")

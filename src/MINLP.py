@@ -221,12 +221,110 @@ def _continuous_cut(lower: torch.Tensor, upper: torch.Tensor, *, strategy: str) 
     )
 
 
+def _resolve_split_points(
+    *,
+    strategy: str,
+    split_points: int,
+    argument_name: str,
+) -> int:
+    """Validate split-point settings for the requested strategy."""
+    resolved = max(int(split_points), 1)
+    if strategy == "uniform":
+        return resolved
+    if strategy == "golden":
+        if resolved != 1:
+            raise ValueError(
+                f"{argument_name} must be 1 when split strategy is 'golden'."
+            )
+        return resolved
+    raise ValueError(
+        f"Unsupported split strategy {strategy!r}. Expected 'golden' or 'uniform'."
+    )
+
+
+def _split_integer_uniform_segments(
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    *,
+    segments: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Partition integer hulls into nearly equal contiguous integer segments."""
+    integer_count = (hi - lo + 1.0).clamp_min(0.0)
+    codes = torch.arange(segments, dtype=lo.dtype, device=lo.device)
+
+    child_lower = lo.unsqueeze(1) + torch.floor(integer_count.unsqueeze(1) * codes / segments)
+    child_upper = (
+        lo.unsqueeze(1)
+        + torch.floor(integer_count.unsqueeze(1) * (codes + 1.0) / segments)
+        - 1.0
+    )
+    return child_lower, child_upper
+
+
+def _split_continuous_uniform_segments(
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    *,
+    segments: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Partition continuous intervals into equal-width uniform segments."""
+    codes = torch.arange(segments, dtype=lo.dtype, device=lo.device)
+    segment_width = (hi - lo) / segments
+    child_lower = lo.unsqueeze(1) + segment_width.unsqueeze(1) * codes
+    child_upper = child_lower + segment_width.unsqueeze(1)
+    return child_lower, child_upper
+
+
+def _split_one_box_along_dimension(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    split_dim: int,
+    is_integer_dim: bool,
+    strategy: str,
+    split_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split one box along one selected dimension."""
+    lo = lower[split_dim]
+    hi = upper[split_dim]
+
+    if strategy == "golden":
+        cut = _continuous_cut(lo, hi, strategy=strategy)
+        child_lower = lower.repeat(2, 1)
+        child_upper = upper.repeat(2, 1)
+        child_upper[0, split_dim] = cut
+        child_lower[1, split_dim] = cut
+        return child_lower, child_upper
+
+    segments = max(int(split_points), 1) + 1
+    child_lower = lower.repeat(segments, 1)
+    child_upper = upper.repeat(segments, 1)
+
+    if is_integer_dim:
+        seg_lower, seg_upper = _split_integer_uniform_segments(
+            lo.reshape(1),
+            hi.reshape(1),
+            segments=segments,
+        )
+    else:
+        seg_lower, seg_upper = _split_continuous_uniform_segments(
+            lo.reshape(1),
+            hi.reshape(1),
+            segments=segments,
+        )
+
+    child_lower[:, split_dim] = seg_lower.squeeze(0)
+    child_upper[:, split_dim] = seg_upper.squeeze(0)
+    return child_lower, child_upper
+
+
 def _split_once_mixed(
     lower: torch.Tensor,
     upper: torch.Tensor,
     *,
     integer_mask: torch.Tensor,
     strategy: str,
+    split_points: int,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Binary split each box along one branchable dimension."""
@@ -256,37 +354,23 @@ def _split_once_mixed(
     split_dim_idx = split_dims[can_split]
     is_integer_dim = integer_mask[split_dim_idx]
 
-    left_lower = split_lower.clone()
-    left_upper = split_upper.clone()
-    right_lower = split_lower.clone()
-    right_upper = split_upper.clone()
+    child_lower_parts = [keep_lower] if len(keep_lower) > 0 else []
+    child_upper_parts = [keep_upper] if len(keep_upper) > 0 else []
 
-    rows = torch.arange(split_lower.shape[0], device=split_lower.device)
-    lo = split_lower[rows, split_dim_idx]
-    hi = split_upper[rows, split_dim_idx]
-
-    if bool((~is_integer_dim).any().item()):
-        cont_rows = rows[~is_integer_dim]
-        cont_dims = split_dim_idx[~is_integer_dim]
-        cont_cut = _continuous_cut(
-            lo[~is_integer_dim],
-            hi[~is_integer_dim],
+    for row_idx in range(split_lower.shape[0]):
+        row_child_lower, row_child_upper = _split_one_box_along_dimension(
+            split_lower[row_idx],
+            split_upper[row_idx],
+            split_dim=int(split_dim_idx[row_idx].item()),
+            is_integer_dim=bool(is_integer_dim[row_idx].item()),
             strategy=strategy,
+            split_points=split_points,
         )
-        left_upper[cont_rows, cont_dims] = cont_cut
-        right_lower[cont_rows, cont_dims] = cont_cut
+        child_lower_parts.append(row_child_lower)
+        child_upper_parts.append(row_child_upper)
 
-    if bool(is_integer_dim.any().item()):
-        int_rows = rows[is_integer_dim]
-        int_dims = split_dim_idx[is_integer_dim]
-        int_lo = lo[is_integer_dim]
-        int_hi = hi[is_integer_dim]
-        midpoint = torch.floor((int_lo + int_hi) / 2.0)
-        left_upper[int_rows, int_dims] = midpoint
-        right_lower[int_rows, int_dims] = midpoint + 1.0
-
-    child_lower = torch.cat((keep_lower, left_lower, right_lower), dim=0)
-    child_upper = torch.cat((keep_upper, left_upper, right_upper), dim=0)
+    child_lower = torch.cat(child_lower_parts, dim=0)
+    child_upper = torch.cat(child_upper_parts, dim=0)
     return child_lower, child_upper
 
 
@@ -297,6 +381,7 @@ def _split_boxes_mixed(
     integer_mask: torch.Tensor,
     n: int,
     strategy: str,
+    split_points: int,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply up to `n` rounds of one-dimension mixed splitting."""
@@ -309,6 +394,7 @@ def _split_boxes_mixed(
             child_upper,
             integer_mask=integer_mask,
             strategy=strategy,
+            split_points=split_points,
             epsilon=epsilon,
         )
         if next_lower.shape == child_lower.shape and next_upper.shape == child_upper.shape:
@@ -811,6 +897,7 @@ def _split_root_boxes(
     integer_mask: torch.Tensor,
     initial_split_dimensions: int,
     initial_split_strategy: str,
+    initial_split_points: int,
     epsilon: float,
     constraints: Callable | None,
     max_constraint_violation: float,
@@ -825,6 +912,7 @@ def _split_root_boxes(
         integer_mask=integer_mask,
         n=initial_split_dimensions,
         strategy=initial_split_strategy,
+        split_points=initial_split_points,
         epsilon=epsilon,
     )
     return _filter_box_batch(
@@ -844,6 +932,7 @@ def _expand_selected_boxes(
     integer_mask: torch.Tensor,
     split_dimensions: int,
     split_strategy: str,
+    split_points: int,
     epsilon: float,
     constraints: Callable | None,
     max_constraint_violation: float,
@@ -890,6 +979,7 @@ def _expand_selected_boxes(
         integer_mask=integer_mask,
         n=split_dimensions,
         strategy=split_strategy,
+        split_points=split_points,
         epsilon=epsilon,
     )
     child_lower, child_upper = _filter_box_batch(
@@ -1057,14 +1147,6 @@ def optimize(
     stop on three explicit tolerances: a relative objective gap, a maximum box
     width across the active frontier, or a maximum active-frontier variable span.
     """
-    if split_points != 1:
-        raise ValueError(
-            "MINLP.optimize currently requires split_points == 1 for mixed branching."
-        )
-    if initial_split_points not in (None, 1):
-        raise ValueError(
-            "MINLP.optimize currently requires initial_split_points to be None or 1."
-        )
     if X.lower.ndim != 1 or X.upper.ndim != 1:
         raise ValueError("X.lower and X.upper must be rank-1 vectors.")
 
@@ -1085,6 +1167,16 @@ def optimize(
         frontier_span_tolerance,
         fallback=epsilon,
         name="frontier_span_tolerance",
+    )
+    split_points = _resolve_split_points(
+        strategy=split_strategy,
+        split_points=split_points,
+        argument_name="split_points",
+    )
+    root_split_points = _resolve_split_points(
+        strategy=initial_split_strategy,
+        split_points=(split_points if initial_split_points is None else initial_split_points),
+        argument_name="initial_split_points",
     )
     integer_mask = _normalize_integer_mask(
         integer_indices,
@@ -1125,6 +1217,7 @@ def optimize(
         integer_mask=integer_mask,
         initial_split_dimensions=root_split_dimensions,
         initial_split_strategy=initial_split_strategy,
+        initial_split_points=root_split_points,
         epsilon=epsilon,
         constraints=constraints,
         max_constraint_violation=max_constraint_violation,
@@ -1226,6 +1319,7 @@ def optimize(
             integer_mask=integer_mask,
             split_dimensions=split_dimensions,
             split_strategy=split_strategy,
+            split_points=split_points,
             epsilon=epsilon,
             constraints=constraints,
             max_constraint_violation=max_constraint_violation,
@@ -1286,6 +1380,10 @@ def optimize(
             "lower_bound": current_lb,
             "upper_bound": gub,
             "bound_method": bound_method,
+            "split_strategy": split_strategy,
+            "split_points": split_points,
+            "initial_split_strategy": initial_split_strategy,
+            "initial_split_points": root_split_points,
             "branching_tolerance": float(epsilon),
             "relative_gap_tolerance": relative_gap_tolerance,
             "box_width_tolerance": box_width_tolerance,
