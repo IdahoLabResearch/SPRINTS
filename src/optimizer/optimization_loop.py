@@ -8,7 +8,6 @@ from utils import (
     build_lower_bound_fn,
     get_convergence_checker,
     point_is_feasible,
-    propagate_constraint_boxes,
     select_local_min_candidate,
     split_boxes_multidim,
     split_boxes_multidim_golden,
@@ -50,7 +49,6 @@ def optimize(
     bound_method: str = "mccormick",
     grad_fn=None,
     constraint_dependency_mask: torch.Tensor | None = None,
-    constraint_propagation_passes: int = 100,
     catch_feasible: bool = False,
     return_lower_bound: bool = False,
 ):
@@ -108,21 +106,7 @@ def optimize(
         n=split_dimensions,
         split_points=root_split_points,
     )
-    A, B, feasible_mask = propagate_constraint_boxes(
-        A,
-        B,
-        constraints,
-        max_iter=constraint_propagation_passes,
-    )
     A, B = _normalize_box_batch(A, B, dim=dim)
-    feasible_mask = torch.as_tensor(
-        feasible_mask,
-        dtype=torch.bool,
-        device=A.device,
-    )
-
-    A = A[feasible_mask]
-    B = B[feasible_mask]
     A, B = prune_domains(A, B)
 
     C = lower_bound_fn(A, B)
@@ -182,20 +166,7 @@ def optimize(
             split_dimensions,
             split_points,
         )
-        new_A, new_B, feasible_mask = propagate_constraint_boxes(
-            new_A,
-            new_B,
-            constraints,
-            max_iter=constraint_propagation_passes,
-        )
         new_A, new_B = _normalize_box_batch(new_A, new_B, dim=dim)
-        feasible_mask = torch.as_tensor(
-            feasible_mask,
-            dtype=torch.bool,
-            device=new_A.device,
-        )
-        new_A = new_A[feasible_mask]
-        new_B = new_B[feasible_mask]
 
         if len(new_A) > 0:
             pruned_lower, pruned_upper = prune_domains(new_A, new_B)

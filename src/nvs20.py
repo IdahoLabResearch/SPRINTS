@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import time
 import torch
 
 from interval_analysis import IntervalTensor
@@ -50,33 +51,163 @@ KNOWN_GLOBAL_SOLUTION = (
 )
 
 EPSILON = 1e-3
-MAX_CONSTRAINT_VIOLATION = 1e-8
+MAX_CONSTRAINT_VIOLATION = 0
 BOUND_METHOD = "interval"
 RELATIVE_GAP_TOLERANCE = EPSILON
-BOX_WIDTH_TOLERANCE = EPSILON
+BOX_WIDTH_TOLERANCE = 1e-2
 FRONTIER_SPAN_TOLERANCE = EPSILON
-INITIAL_SPLIT_DIMENSIONS = 8
-SPLIT_DIMENSIONS = 1
+INITIAL_SPLIT_DIMENSIONS = 16
+SPLIT_DIMENSIONS = 6
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "golden"
-TOP_K_BOXES = 1500
-NPOINTS = 1000
+SPLIT_STRATEGY = "uniform"
+TOP_K_BOXES = 10000
+NPOINTS = 10000
 MAX_ITERATIONS = 200000
 SAMPLING_BATCH_TARGET_BYTES = 0
-LOG_EVERY = 0
+LOG_EVERY = 1
 LOG_FULL_VARIABLE_SPANS = False
+
+OBJECTIVE_LINEAR_COEFFS = (
+    6.0,
+    5.0,
+    7.0,
+    6.0,
+    6.0,
+    5.0,
+    8.0,
+    6.0,
+    5.0,
+    7.0,
+    5.0,
+    5.0,
+    5.0,
+    6.0,
+    5.0,
+    5.0,
+)
+OBJECTIVE_QUADRATIC_COEFFS = (
+    7.0,
+    6.0,
+    8.0,
+    7.0,
+    7.0,
+    6.0,
+    9.0,
+    7.0,
+    6.0,
+    8.0,
+    6.0,
+    6.0,
+    6.0,
+    7.0,
+    6.0,
+    6.0,
+)
+OBJECTIVE_INFLUENCER_SOURCES = (
+    1,
+    0,
+    4,
+    0,
+    1,
+    2,
+    3,
+    0,
+    5,
+    2,
+    1,
+    2,
+    4,
+    7,
+    3,
+    6,
+    4,
+    8,
+    6,
+    10,
+    2,
+    9,
+    11,
+    12,
+    3,
+    5,
+    7,
+    0,
+    4,
+    8,
+)
+OBJECTIVE_INFLUENCER_TARGETS = (
+    2,
+    3,
+    5,
+    6,
+    6,
+    6,
+    6,
+    7,
+    7,
+    8,
+    9,
+    9,
+    9,
+    9,
+    10,
+    10,
+    11,
+    11,
+    12,
+    12,
+    13,
+    13,
+    13,
+    13,
+    14,
+    14,
+    14,
+    15,
+    15,
+    15,
+)
+CONSTRAINT_A_DATA = (
+    (-0.22, -0.20, -0.19, -0.25, -0.15, -0.11, -0.12, -0.13, -1.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    (1.46, 0.0, 1.30, -1.82, 1.15, 0.0, -0.80, 0.0, 0.0, -1.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    (-1.29, 0.89, 0.0, 0.0, 1.16, 0.96, 0.0, 0.49, 0.0, 0.0, -1.00, 0.0, 0.0, 0.0, 0.0, 0.0),
+    (1.10, 1.06, -0.95, 0.54, 0.0, 1.78, 0.41, 0.0, 0.0, 0.0, 0.0, -1.00, 0.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.43, -1.51, -0.59, 0.33, 0.43, 0.0, 0.0, 0.0, 0.0, -1.00, 0.0, 0.0, 0.0),
+    (0.0, 1.72, 0.33, 0.0, -1.62, -1.24, -0.21, 0.26, 0.0, 0.0, 0.0, 0.0, 0.0, -1.00, 0.0, 0.0),
+    (-1.12, 0.0, 0.0, -0.31, 0.0, 0.0, -1.12, 0.0, 0.36, 0.0, 0.0, 0.0, 0.0, 0.0, -1.00, 0.0),
+    (0.0, -0.45, -0.26, 1.10, -0.58, 0.0, 1.03, -0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.00),
+)
+CONSTRAINT_B_DATA = (
+    2.5,
+    1.1,
+    -3.1,
+    -3.5,
+    1.3,
+    2.1,
+    2.3,
+    -1.5,
+)
+
+_OBJECTIVE_COEFFICIENT_CACHE: dict[
+    tuple[torch.dtype, str],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+_CONSTRAINT_MATRIX_CACHE: dict[
+    tuple[torch.dtype, str],
+    tuple[torch.Tensor, torch.Tensor],
+] = {}
 
 
 def configure_runtime(device: str = "auto") -> torch.device:
     """Apply benchmark runtime defaults in one place."""
-    torch.use_deterministic_algorithms(False)
+    torch.use_deterministic_algorithms(True)
     torch.manual_seed(0)
     torch.set_default_dtype(torch.float64)
     torch.set_printoptions(precision=16)
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
     if device == "auto":
         resolved = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -88,9 +219,49 @@ def configure_runtime(device: str = "auto") -> torch.device:
         raise RuntimeError(
             f"Requested CUDA device {resolved!r}, but CUDA is not available."
         )
-    if hasattr(torch, "set_default_device"):
-        torch.set_default_device(str(resolved_device))
     return resolved_device
+
+
+def _as_problem_tensor(values, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    return torch.as_tensor(values, dtype=dtype, device=device)
+
+
+def _constraint_matrices(*, dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    cache_key = (dtype, str(torch.device(device)))
+    cached = _CONSTRAINT_MATRIX_CACHE.get(cache_key)
+    if cached is None:
+        cached = (
+            _as_problem_tensor(CONSTRAINT_A_DATA, dtype=dtype, device=device),
+            _as_problem_tensor(CONSTRAINT_B_DATA, dtype=dtype, device=device),
+        )
+        _CONSTRAINT_MATRIX_CACHE[cache_key] = cached
+    return cached
+
+
+def _objective_coefficients(
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cache_key = (dtype, str(torch.device(device)))
+    cached = _OBJECTIVE_COEFFICIENT_CACHE.get(cache_key)
+    if cached is None:
+        cached = (
+            _as_problem_tensor(OBJECTIVE_LINEAR_COEFFS, dtype=dtype, device=device),
+            _as_problem_tensor(OBJECTIVE_QUADRATIC_COEFFS, dtype=dtype, device=device),
+            _as_problem_tensor(
+                OBJECTIVE_INFLUENCER_SOURCES,
+                dtype=torch.long,
+                device=device,
+            ),
+            _as_problem_tensor(
+                OBJECTIVE_INFLUENCER_TARGETS,
+                dtype=torch.long,
+                device=device,
+            ),
+        )
+        _OBJECTIVE_COEFFICIENT_CACHE[cache_key] = cached
+    return cached
 
 
 def _quartic_block(y, linear_coeff: float, quadratic_coeff: float, influencers=()):
@@ -103,8 +274,119 @@ def _quartic_block(y, linear_coeff: float, quadratic_coeff: float, influencers=(
     return value
 
 
+def _nvs20_objective_tensor(x: torch.Tensor) -> torch.Tensor:
+    """Evaluate the `nvs20` objective on one point or a point batch."""
+    linear, quadratic, sources, targets = _objective_coefficients(
+        dtype=x.dtype,
+        device=x.device,
+    )
+    x_sq = x * x
+    cubic_and_quartic = 2.0 * x_sq * x + x_sq * x_sq
+
+    if x.ndim == 1:
+        value = (
+            torch.dot(linear, x)
+            + torch.dot(quadratic, x_sq)
+            + torch.sum(cubic_and_quartic)
+        )
+        z = x[sources]
+        y = x[targets]
+        z_sq = z * z
+        y_sq = y * y
+        return 46.0 + value + torch.sum(z * y + z_sq * y + z * y_sq + z_sq * y_sq)
+
+    if x.ndim != 2:
+        raise ValueError(
+            f"`nvs20_objective` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
+        )
+
+    value = linear @ x + quadratic @ x_sq + torch.sum(cubic_and_quartic, dim=0)
+    z = x[sources]
+    y = x[targets]
+    z_sq = z * z
+    y_sq = y * y
+    return 46.0 + value + torch.sum(z * y + z_sq * y + z * y_sq + z_sq * y_sq, dim=0)
+
+
+def _nvs20_objective_gradient_tensor(x: torch.Tensor) -> torch.Tensor:
+    """Evaluate the `nvs20` objective gradient on one point or a point batch."""
+    linear, quadratic, sources, targets = _objective_coefficients(
+        dtype=x.dtype,
+        device=x.device,
+    )
+
+    if x.ndim == 1:
+        x_sq = x * x
+        grads = linear + 2.0 * quadratic * x + 6.0 * x_sq + 4.0 * x_sq * x
+        z = x[sources]
+        y = x[targets]
+        z_sq = z * z
+        y_sq = y * y
+        source_contrib = y + 2.0 * z * y + y_sq + 2.0 * z * y_sq
+        target_contrib = z + z_sq + 2.0 * z * y + 2.0 * z_sq * y
+        grads = grads.clone()
+        grads.index_add_(0, sources, source_contrib)
+        grads.index_add_(0, targets, target_contrib)
+        return grads
+
+    if x.ndim != 2:
+        raise ValueError(
+            f"`nvs20_objective_gradient` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
+        )
+
+    x_sq = x * x
+    grads = (
+        linear.unsqueeze(1)
+        + 2.0 * quadratic.unsqueeze(1) * x
+        + 6.0 * x_sq
+        + 4.0 * x_sq * x
+    )
+    z = x[sources]
+    y = x[targets]
+    z_sq = z * z
+    y_sq = y * y
+    source_contrib = y + 2.0 * z * y + y_sq + 2.0 * z * y_sq
+    target_contrib = z + z_sq + 2.0 * z * y + 2.0 * z_sq * y
+    grads = grads.clone()
+    grads.index_add_(0, sources, source_contrib)
+    grads.index_add_(0, targets, target_contrib)
+    return grads
+
+
+def _nvs20_objective_gradient_raw(*x):
+    """Return symbolic-compatible `nvs20` objective partial derivatives."""
+    variables = tuple(x)
+    grads = [
+        linear_coeff
+        + 2.0 * quadratic_coeff * value
+        + 6.0 * (value ** 2)
+        + 4.0 * (value ** 3)
+        for linear_coeff, quadratic_coeff, value in zip(
+            OBJECTIVE_LINEAR_COEFFS,
+            OBJECTIVE_QUADRATIC_COEFFS,
+            variables,
+        )
+    ]
+
+    for source_idx, target_idx in zip(
+        OBJECTIVE_INFLUENCER_SOURCES,
+        OBJECTIVE_INFLUENCER_TARGETS,
+    ):
+        z = variables[source_idx]
+        y = variables[target_idx]
+        z_sq = z ** 2
+        y_sq = y ** 2
+        grads[source_idx] = grads[source_idx] + y + 2.0 * z * y + y_sq + 2.0 * z * y_sq
+        grads[target_idx] = grads[target_idx] + z + z_sq + 2.0 * z * y + 2.0 * z_sq * y
+
+    return tuple(grads)
+
+
 def nvs20_objective(x):
     """Objective for MINLPLib instance `nvs20`."""
+    if isinstance(x, torch.Tensor):
+        return _nvs20_objective_tensor(x)
+
     (
         i1,
         i2,
@@ -144,8 +426,28 @@ def nvs20_objective(x):
     return value
 
 
+def nvs20_objective_gradient(*x):
+    """Return `nvs20` objective partial derivatives."""
+    if len(x) == 1 and isinstance(x[0], torch.Tensor):
+        return _nvs20_objective_gradient_tensor(x[0])
+    return stack_symbolic_outputs(_nvs20_objective_gradient_raw(*x), x)
+
+
+nvs20_objective_gradient.raw_eval = _nvs20_objective_gradient_raw
+
+
 def nvs20_constraints(x):
     """Return the `nvs20` linear constraints in the solver's `g(x) <= 0` form."""
+    if isinstance(x, torch.Tensor):
+        affine_a, affine_b = _constraint_matrices(dtype=x.dtype, device=x.device)
+        if x.ndim == 1:
+            return affine_a @ x + affine_b
+        if x.ndim == 2:
+            return affine_a @ x + affine_b.unsqueeze(1)
+        raise ValueError(
+            f"`nvs20_constraints` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
+        )
+
     (
         i1,
         i2,
@@ -190,7 +492,19 @@ def nvs20_constraints(x):
     return stack_symbolic_outputs(values, x)
 
 
-def build_problem_setup():
+def _synchronize_if_needed(device: torch.device | str | None) -> None:
+    """Synchronize CUDA before/after timing so reported wall time is accurate."""
+    if device is None:
+        return
+    resolved_device = torch.device(device)
+    if resolved_device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(resolved_device)
+
+
+def build_problem_setup(
+    *,
+    device: torch.device | str | None = None,
+):
     """Build the `nvs20` problem in the format expected by `MINLP.optimize`.
 
     For a different benchmark, the reusable pattern is:
@@ -199,17 +513,27 @@ def build_problem_setup():
     3. write constraints as `g(x) <= 0`,
     4. pass the integer coordinate indices to `MINLP.optimize`.
     """
-    lower = torch.zeros(len(VARIABLE_NAMES), dtype=torch.get_default_dtype())
-    upper = 200.0 * torch.ones(len(VARIABLE_NAMES), dtype=torch.get_default_dtype())
+    tensor_kwargs = {"dtype": torch.get_default_dtype()}
+    if device is not None:
+        tensor_kwargs["device"] = torch.device(device)
+
+    lower = torch.zeros(len(VARIABLE_NAMES), **tensor_kwargs)
+    upper = 200.0 * torch.ones(len(VARIABLE_NAMES), **tensor_kwargs)
+    affine_a, affine_b = _constraint_matrices(dtype=lower.dtype, device=lower.device)
+    _objective_coefficients(dtype=lower.dtype, device=lower.device)
+    nvs20_constraints.affine_a = affine_a
+    nvs20_constraints.affine_b = affine_b
     domain = IntervalTensor(lower, upper)
     known_solution = torch.tensor(
         KNOWN_GLOBAL_SOLUTION,
-        dtype=torch.get_default_dtype(),
+        **tensor_kwargs,
     )
     return {
         "domain": domain,
         "interval_cost": nvs20_objective,
         "constraints": nvs20_constraints,
+        "objective_gradient": nvs20_objective_gradient,
+        "constraint_dependency_mask": (affine_a != 0).transpose(0, 1),
         "integer_indices": INTEGER_INDICES,
         "known_solution": known_solution,
         "known_objective": KNOWN_GLOBAL_OBJECTIVE,
@@ -236,21 +560,29 @@ def solve_nvs20(
     sampling_batch_target_bytes: int | None = SAMPLING_BATCH_TARGET_BYTES,
     log_every: int = LOG_EVERY,
     log_full_variable_spans: bool = LOG_FULL_VARIABLE_SPANS,
+    device: torch.device | str | None = None,
     return_lower_bound: bool = True,
     return_info: bool = True,
 ):
     """Run the local MINLP solver on `nvs20`."""
-    problem = build_problem_setup()
+    problem = build_problem_setup(
+        device=device,
+    )
     resolved_sampling_batch_target_bytes = (
         None
         if sampling_batch_target_bytes is None or int(sampling_batch_target_bytes) <= 0
         else int(sampling_batch_target_bytes)
     )
-    return optimize(
+    solve_device = problem["domain"].lower.device
+    _synchronize_if_needed(solve_device)
+    start_time = time.perf_counter()
+    result = optimize(
         problem["domain"],
         problem["interval_cost"],
         problem["constraints"],
         integer_indices=problem["integer_indices"],
+        grad_fn=problem["objective_gradient"],
+        constraint_dependency_mask=problem["constraint_dependency_mask"],
         epsilon=epsilon,
         relative_gap_tolerance=relative_gap_tolerance,
         box_width_tolerance=box_width_tolerance,
@@ -272,6 +604,22 @@ def solve_nvs20(
         return_info=return_info,
         max_iterations=max_iterations,
     )
+    _synchronize_if_needed(solve_device)
+    optimization_time_seconds = time.perf_counter() - start_time
+
+    if not return_info:
+        return result
+
+    if return_lower_bound:
+        point, value, lower_bound, info = result
+        info = {} if info is None else dict(info)
+        info["optimization_time_seconds"] = optimization_time_seconds
+        return point, value, lower_bound, info
+
+    point, value, info = result
+    info = {} if info is None else dict(info)
+    info["optimization_time_seconds"] = optimization_time_seconds
+    return point, value, info
 
 
 def parse_args():
@@ -372,7 +720,7 @@ def main():
     """Run the benchmark and report the solver's status."""
     args = parse_args()
     device = configure_runtime(args.device)
-    problem = build_problem_setup()
+    problem = build_problem_setup(device=device)
 
     known_point = problem["known_solution"].to(device=device)
     known_value = problem["interval_cost"](known_point)
@@ -410,6 +758,7 @@ def main():
         sampling_batch_target_bytes=args.sampling_batch_target_bytes,
         log_every=args.log_every,
         log_full_variable_spans=args.log_full_variable_spans,
+        device=device,
         return_lower_bound=True,
         return_info=True,
     )
@@ -420,6 +769,11 @@ def main():
     print(f"  certified: {info['certified']}")
     print(f"  iterations: {info['iterations']}")
     print(f"  active boxes remaining: {info['active_boxes']}")
+    print(f"  initial active boxes: {info['initial_active_boxes']}")
+    print(f"  expanded boxes total: {info['expanded_boxes_total']}")
+    print(f"  generated child boxes total: {info['generated_child_boxes_total']}")
+    print(f"  total domains analyzed: {info['total_domains_analyzed']}")
+    print(f"  optimization time (s): {info['optimization_time_seconds']:.6f}")
     print(f"  initial split strategy: {info['initial_split_strategy']}")
     print(f"  initial split points: {info['initial_split_points']}")
     print(f"  split strategy: {info['split_strategy']}")
