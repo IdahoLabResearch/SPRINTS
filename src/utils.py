@@ -1352,23 +1352,43 @@ def _stack_pruning_bounds(values, x) -> IntervalTensor | torch.Tensor | None:
         upper_parts = []
         for value in outputs:
             if isinstance(value, McCormickTensor):
-                candidate_lower, candidate_upper = value.bound_over_box(
-                    anchor,
-                    x_lo,
-                    x_hi,
-                )
-                candidate_lower = torch.where(
-                    torch.isfinite(candidate_lower),
-                    candidate_lower,
-                    value.lower,
-                )
-                candidate_upper = torch.where(
-                    torch.isfinite(candidate_upper),
-                    candidate_upper,
-                    value.upper,
-                )
-                lower_parts.append(torch.maximum(candidate_lower, value.lower))
-                upper_parts.append(torch.minimum(candidate_upper, value.upper))
+                lower_candidate = value.lower
+                upper_candidate = value.upper
+                # `bound_over_box` is useful for aligned scalar/vector outputs, but it
+                # can become numerically or shape-wise unsafe for stacked multi-output
+                # tensors. Fall back to the native McCormick bounds whenever the
+                # tightened interval would invert.
+                if value.lower.ndim == reference.lower.ndim:
+                    candidate_lower, candidate_upper = value.bound_over_box(
+                        anchor,
+                        x_lo,
+                        x_hi,
+                    )
+                    candidate_lower = torch.where(
+                        torch.isfinite(candidate_lower),
+                        candidate_lower,
+                        value.lower,
+                    )
+                    candidate_upper = torch.where(
+                        torch.isfinite(candidate_upper),
+                        candidate_upper,
+                        value.upper,
+                    )
+                    tightened_lower = torch.maximum(candidate_lower, value.lower)
+                    tightened_upper = torch.minimum(candidate_upper, value.upper)
+                    valid_tightening = tightened_lower <= tightened_upper
+                    lower_candidate = torch.where(
+                        valid_tightening,
+                        tightened_lower,
+                        value.lower,
+                    )
+                    upper_candidate = torch.where(
+                        valid_tightening,
+                        tightened_upper,
+                        value.upper,
+                    )
+                lower_parts.append(lower_candidate)
+                upper_parts.append(upper_candidate)
             elif isinstance(value, IntervalTensor):
                 lower_parts.append(value.lower)
                 upper_parts.append(value.upper)
@@ -1445,10 +1465,13 @@ def _evaluate_pruning_bounds(
             values = raw_eval(*mc_tuple)
         else:
             values = fn(*mc_tuple) if unpack else fn(mc_tuple)
-    except (AttributeError, TypeError, NotImplementedError):
+    except (AttributeError, TypeError, NotImplementedError, ValueError):
         values = None
     else:
-        bounds = _stack_pruning_bounds(values, mc_tuple)
+        try:
+            bounds = _stack_pruning_bounds(values, mc_tuple)
+        except ValueError:
+            bounds = None
         if bounds is not None:
             return bounds
 
