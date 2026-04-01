@@ -10,12 +10,12 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
-import tdb
-from tdb import CalphadGibbsProblem, EliminationLimits
-from utils import build_constraint_bundle
+import calphad.tdb as tdb
+from calphad.tdb import CalphadGibbsProblem, EliminationLimits
+from utilities.utils import build_constraint_bundle
 
 
-TDB_PATH = Path(__file__).resolve().parents[1] / "src" / "CrFe_Jacob.tdb"
+TDB_PATH = Path(__file__).resolve().parents[1] / "src" / "calphad" / "CrFe_Jacob.tdb"
 SIGMA_X_TARGET = {"CR": 0.2}
 
 

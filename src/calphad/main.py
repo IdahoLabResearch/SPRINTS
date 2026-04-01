@@ -2,20 +2,28 @@
 
 import argparse
 import os
+import sys
 import time
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from interval_analysis import IntervalTensor
 from optimizer.optimization_loop import optimize
-from tdb import CalphadGibbsProblem
-from utils import (
+from utilities.utils import (
     build_constraint_bundle,
     build_constraint_dependency_mask,
+    propagate_constraint_boxes,
     sympy_grad_lambdas,
 )
+if __package__ in (None, ""):
+    from calphad.tdb import CalphadGibbsProblem
+else:
+    from .tdb import CalphadGibbsProblem
 
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
@@ -159,6 +167,14 @@ def build_problem_setup(
         num_constraints=len(constraint_exprs),
         device=domain.lower.device,
     )
+    tightened_lower, tightened_upper, feasible = propagate_constraint_boxes(
+        domain.lower,
+        domain.upper,
+        constraints,
+    )
+    if not bool(feasible.all().item()):
+        raise RuntimeError("Initial reduced CALPHAD domain is infeasible after tightening.")
+    domain = IntervalTensor(tightened_lower, tightened_upper)
 
     return {
         "problem": problem,

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import sys
+from pathlib import Path
 
 import torch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from interval_analysis import IntervalTensor
-from MINLP import optimize
-from utils import build_constraint_dependency_mask, stack_symbolic_outputs
+from optimizer.MINLP import optimize
+from utilities.utils import build_constraint_dependency_mask, stack_symbolic_outputs
 
 VARIABLE_NAMES = tuple(f"x{i}" for i in range(1, 19))
 MINLPLIB_INSTANCE_URL = "https://www.minlplib.org/himmel16.html"

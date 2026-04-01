@@ -1,140 +1,149 @@
-# DESIGN.md
+# Design
 
-## Purpose
+This repository has one shared numerical core and two solver-facing workflows built on top of it.
 
-This repository implements a deterministic prototype for reduced CALPHAD Gibbs-energy optimization in PyTorch. The current design combines:
+## Architectural Split
 
-- symbolic model construction and equality elimination in [`../src/tdb.py`](../src/tdb.py)
-- interval arithmetic in [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
-- McCormick relaxations in [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
-- affine constraint propagation, pruning, splitting, and lower-bound helpers in [`../src/utils.py`](../src/utils.py)
-- a batched branch-and-bound loop in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
-- a single experiment-style entrypoint in [`../src/main.py`](../src/main.py)
+### Shared numerical core
 
-This document describes the code that exists today.
+These modules support both workflows:
 
-## Execution Model
+- [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
+  - outward-rounded interval arithmetic over torch tensors.
+- [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
+  - McCormick convex/concave relaxation machinery and compiled cut support.
+- [`../src/utilities/utils.py`](../src/utilities/utils.py)
+  - shared helpers for constraint bundling, affine propagation, lower bounds, point sampling, and local optimization.
 
-The current run path is:
+### Workflow 1: reduced CALPHAD optimization
 
-1. [`build_problem_setup(...)`](../src/main.py) resolves the TDB path and builds a [`CalphadGibbsProblem`](../src/tdb.py).
-2. [`../src/tdb.py`](../src/tdb.py) freezes the thermodynamic state, eliminates solvable equalities symbolically, and returns a reduced symbolic Gibbs objective together with torch-callable evaluation functions.
-3. [`build_constraint_bundle(...)`](../src/utils.py) compiles deferred constraints into one batched inequality callable and records the affine subset as `constraints.affine_a` and `constraints.affine_b`.
-4. The initial unit box over the reduced variables is tightened once with [`propagate_constraint_boxes(...)`](../src/utils.py).
-5. [`optimize(...)`](../src/optimizer/optimization_loop.py) performs batched branch-and-bound over active lower corners `A`, upper corners `B`, and scalar lower bounds `C`.
+This path is centered on:
 
-## Current Solver Flow
+- [`../src/calphad/main.py`](../src/calphad/main.py)
+- [`../src/calphad/tdb.py`](../src/calphad/tdb.py)
+- [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
 
-The optimization loop currently works like this:
+It builds a fixed-`T,P` Gibbs-energy problem from a TDB file, performs conservative symbolic elimination, then solves the reduced continuous problem with interval or McCormick lower bounds.
 
-1. Start from the propagated reduced domain from [`build_problem_setup(...)`](../src/main.py).
-2. Split the active domain along the widest selected dimensions using [`split_boxes_multidim(...)`](../src/utils.py).
-3. Tighten the resulting box batch with affine constraint propagation.
-4. Prune boxes using:
-   - deferred-constraint infeasibility via interval evaluation
-   - derivative screening against global box bounds
-   - incumbent comparison through scalar lower bounds
-5. Build lower bounds with [`build_lower_bound_fn(...)`](../src/utils.py) using either:
-   - interval lower bounds, or
-   - scalar McCormick lower bounds evaluated from one midpoint anchor
-6. Search for better incumbents by point sampling or local optimization via [`select_local_min_candidate(...)`](../src/utils.py), streaming point samples in internal batches when needed.
-7. Split promising boxes, propagate and prune the children, then concatenate surviving children back into the active set once per iteration.
-8. Stop when no active boxes remain or the combined incumbent-gap-or-width rule is met.
+### Workflow 2: generic MINLP and benchmark scripts
 
-## Constraint Design
+This path is centered on:
 
-Constraint handling is intentionally split into two layers:
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py)
+- the problem scripts in [`../src/examples`](../src/examples)
 
-- symbolic reduction in [`../src/tdb.py`](../src/tdb.py)
-- numerical enforcement and pruning in [`../src/utils.py`](../src/utils.py)
+It packages benchmark problems as explicit objective/constraint files and solves them with a correctness-first mixed-integer branch-and-bound loop.
 
-The current design choices are:
+## CALPHAD Workflow
 
-- deferred equalities are converted into paired inequalities using `CONSTRAINT_EPS`
-- the affine subset is extracted once and attached to the compiled constraint callable
-- affine rows are propagated by [`propagate_affine_box_domains(...)`](../src/utils.py)
-- nonlinear deferred constraints are not propagated symbolically; they are handled by interval infeasibility checks
+The CALPHAD execution path is:
 
-Propagation is applied:
+1. [`build_problem_setup(...)`](../src/calphad/main.py) resolves the TDB path and thermodynamic constants.
+2. [`CalphadGibbsProblem`](../src/calphad/tdb.py) builds symbolic phase expressions with `pycalphad`, freezes `T`, `P`, and `R`, and performs conservative symbolic elimination.
+3. [`build_constraint_bundle(...)`](../src/utilities/utils.py) converts deferred equalities into paired inequalities and extracts any affine rows for propagation.
+4. [`../src/calphad/main.py`](../src/calphad/main.py) constructs the reduced unit box and a constraint-dependency mask.
+5. [`optimize(...)`](../src/optimizer/optimization_loop.py) runs batched branch-and-bound with:
+   - interval feasibility checks,
+   - derivative-based pruning for continuous variables,
+   - scalar interval or McCormick lower bounds,
+   - point sampling or local search for incumbents.
 
-- once to the initial unit box in [`../src/main.py`](../src/main.py)
-- once to the initial split batch in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
-- once to every newly created child batch before pruning and lower-bound evaluation
+Important design choices:
 
-The propagation helper is internally chunked by constraint row so the temporary `(num_boxes, num_constraints, dim)` working set does not always materialize in full.
+- Symbolic elimination is conservative by default. Cheap internal normalizations and selected affine equalities are substituted; harder constraints remain deferred.
+- Affine constraint rows are compiled as metadata in [`../src/utilities/utils.py`](../src/utilities/utils.py), and the CALPHAD setup uses shared constraint tightening once on the root box. The current shipped CALPHAD loop does not repeatedly call affine propagation after branching.
+- Nonlinear deferred constraints are enforced numerically, not symbolically propagated.
+- The active set carries scalar lower bounds, not a growing cut bundle per box.
 
-## Lower-Bound Design
+## MINLP Workflow
 
-The codebase now uses one McCormick path in [`../src/utils.py`](../src/utils.py):
+The MINLP execution path is:
 
-- `compute_mc_lower_bounds(...)` for scalar certified lower bounds built from one midpoint anchor
+1. A problem file creates an [`IntervalTensor`](../src/interval_analysis/interval_tensor.py) root domain and objective/constraint callables.
+2. The problem file provides integer-variable metadata and any benchmark-specific reference values.
+3. [`optimize(...)`](../src/optimizer/MINLP.py) canonicalizes integer bounds, optionally prunes with interval constraints and gradient information, and performs mixed-variable branching.
+4. Lower bounds come from either:
+   - direct interval evaluation,
+   - or McCormick relaxations with fallback to interval bounds when needed.
+5. The solver stops on explicit termination criteria:
+   - relative incumbent gap,
+   - per-box width tolerance,
+   - active-frontier span tolerance,
+   - or iteration limit.
 
-The active branch-and-bound loop uses only scalar bounds through [`build_lower_bound_fn(...)`](../src/utils.py). It does not carry parent cut state forward in the active set.
+Compared with the CALPHAD loop, the MINLP loop currently favors explicit problem definitions and correctness over aggressive propagation.
 
-## GPU-Oriented Choices
+## Benchmark Layer
 
-The present design tries to keep hot numerical work in torch:
+The files in [`../src`](../src) are not all equivalent.
 
-- interval and McCormick kernels are batched tensor operations
-- active boxes are stored in aligned tensors
-- affine propagation is vectorized across boxes and constraint chunks
-- symbolic setup is cached with `lru_cache` in [`../src/main.py`](../src/main.py)
+- [`../src/calphad/main.py`](../src/calphad/main.py) is the CALPHAD example/entrypoint.
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py) is the generic MINLP solver.
+- The remaining top-level problem scripts define benchmark instances or reconstructed published problems and usually expose:
+  - `build_problem_setup(...)`
+  - `solve_*`
+  - `main()`
 
-Important non-goals or limits of the current design:
+The benchmark catalog lives in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-- the repository is not yet a full configuration-driven CLI
-- local optimization remains Python-heavy
-- some pruning logic still converts box batches into interval tuples
+## Pyomo Validation Layer
 
-## Current Configuration Surface
+Pyomo is used only in the Chimera max-cut benchmarks:
 
-The main configuration still lives mostly in constants in [`../src/main.py`](../src/main.py):
+- [`../src/chimera_mgw_c8_507_onc8_common.py`](../src/chimera_mgw_c8_507_onc8_common.py)
+- [`../src/examples/chimera_mgw_c8_507_onc8_01.py`](../src/examples/chimera_mgw_c8_507_onc8_01.py)
+- [`../src/examples/chimera_mgw_c8_507_onc8_02.py`](../src/examples/chimera_mgw_c8_507_onc8_02.py)
 
-- thermodynamic state
-- components, phases, and target composition
-- feasibility tolerances
-- branching controls
-- lower-bound controls
-- incumbent-search controls
+That code is a reference-model bridge, not a generic Pyomo frontend for the repository.
 
-The runtime CLI currently exposes:
+## Runtime Philosophy
 
-- `--tdb-path`
-- `--bound-method`
-- `--epsilon`
+The current codebase prefers:
 
-## Repository Layout Today
+- `torch.float64`,
+- deterministic settings in most benchmark scripts,
+- vectorized tensor operations in hot paths,
+- explicit benchmark definitions over heavy abstraction.
+
+The repository does not yet provide:
+
+- a single unified CLI,
+- a packaging layer with stable public APIs,
+- or a configuration system that covers every script.
+
+## File Responsibilities
 
 ```text
-IntervalAnalysis/
-  README.md
-  docs/
-    AGENTS.md
-    DESIGN.md
-  src/
-    main.py
-    tdb.py
-    utils.py
-    optimizer/
-      optimization_loop.py
-    interval_analysis/
-      interval_tensor.py
-    mccormick/
-      mccormick.py
-  tests/
-    test_interval_tensor.py
-    test_runtime_controls.py
+src/
+  calphad/main.py             CALPHAD entrypoint and runtime configuration
+  calphad/tdb.py              symbolic CALPHAD model construction and elimination
+  calphad/CrFe_Jacob.tdb      sample thermodynamic database
+  optimizer/optimization_loop.py
+                              CALPHAD branch-and-bound loop
+  optimizer/MINLP.py          generic mixed-integer branch-and-bound solver
+  interval_analysis/interval_tensor.py
+                              interval primitives
+  mccormick/mccormick.py      McCormick primitives
+  utilities/utils.py          shared numerical helpers
+  examples/                   benchmark definitions and benchmark-specific drivers
 ```
 
 ## Validation Expectations
 
-After documentation or structural updates:
+After documentation or structural changes:
 
 ```bash
-python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
+python -m py_compile \
+  src/calphad/main.py \
+  src/optimizer/MINLP.py \
+  src/utilities/utils.py \
+  src/calphad/tdb.py \
+  src/optimizer/optimization_loop.py \
+  src/interval_analysis/interval_tensor.py \
+  src/mccormick/mccormick.py
 ```
 
-After numerical changes:
+After numerical or solver changes:
 
 ```bash
 pytest

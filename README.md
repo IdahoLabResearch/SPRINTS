@@ -1,131 +1,119 @@
 # IntervalAnalysis
 
-IntervalAnalysis is a PyTorch-based prototype for reduced CALPHAD Gibbs-energy optimization. It combines symbolic reduction from pycalphad with interval arithmetic, McCormick relaxations, affine constraint propagation, and a batched branch-and-bound loop.
+IntervalAnalysis is a research codebase for deterministic global optimization with interval methods in PyTorch. It currently combines two related solver tracks:
 
-## Current Repository Shape
+- a continuous CALPHAD Gibbs-energy workflow that reduces fixed-`T,P` thermodynamic models from TDB files
+- a generic mixed-integer nonlinear branch-and-bound workflow used by the benchmark/problem scripts in [`src/examples/`](src/examples/)
 
-The current codebase is organized around one experiment-style optimization entrypoint in [`src/main.py`](src/main.py). The main components are:
+The repository is best read as a collection of shared arithmetic kernels, two branch-and-bound drivers, and a set of executable problem encodings that exercise them.
 
-- fixed-`T,P` CALPHAD model construction and symbolic equality elimination in [`src/tdb.py`](src/tdb.py)
-- interval arithmetic in [`src/interval_analysis/interval_tensor.py`](src/interval_analysis/interval_tensor.py)
-- McCormick relaxations in [`src/mccormick/mccormick.py`](src/mccormick/mccormick.py)
-- branch-and-bound search in [`src/optimizer/optimization_loop.py`](src/optimizer/optimization_loop.py)
-- shared pruning, propagation, splitting, incumbent search, and lower-bound helpers in [`src/utils.py`](src/utils.py)
+## Repository Goals
 
-This is still an experiment-oriented solver. Most run settings remain Python constants in `src/main.py`, with a small CLI for the most common runtime overrides.
+- Implement conservative interval arithmetic and McCormick relaxations on torch tensors.
+- Reduce pycalphad/SymPy thermodynamic models into optimizer-facing objective and constraint callables.
+- Run deterministic branch-and-bound on continuous and mixed-integer problems.
+- Keep executable benchmark encodings with reference objectives and cross-checks close to the solver code.
 
-## Current Solver Flow
+## Solver Tracks
 
-1. [`src/main.py`](src/main.py) defines the thermodynamic state, components, phases, composition target, and optimization settings.
-2. [`build_problem_setup(...)`](src/main.py) constructs a [`CalphadGibbsProblem`](src/tdb.py), compiles the reduced torch objective, and builds the deferred constraint bundle.
-3. [`build_constraint_bundle(...)`](src/utils.py) converts deferred equalities into paired inequalities using `CONSTRAINT_EPS`, compiles a batched constraint callable, and extracts the affine subset as `constraints.affine_a` and `constraints.affine_b`.
-4. The initial unit box is tightened once by [`propagate_constraint_boxes(...)`](src/utils.py) before optimization starts.
-5. [`optimize(...)`](src/optimizer/optimization_loop.py) runs a batched branch-and-bound loop:
-   - split selected boxes
-   - tighten new boxes with affine constraint propagation
-   - prune infeasible or derivative-inconsistent boxes
-   - compute scalar interval or scalar McCormick lower bounds
-   - sample feasible incumbents in batches
-   - keep boxes whose certified lower bound does not exceed the current incumbent
-6. The loop stops when no active boxes remain or the combined incumbent-gap-or-width rule is satisfied.
+### CALPHAD workflow
 
-## Constraint Handling
+- Entrypoint: [`src/calphad/main.py`](src/calphad/main.py)
+- Symbolic model construction: [`src/calphad/tdb.py`](src/calphad/tdb.py)
+- Continuous branch-and-bound loop: [`src/optimizer/optimization_loop.py`](src/optimizer/optimization_loop.py)
+- Shared interval, McCormick, pruning, and compilation helpers: [`src/utilities/utils.py`](src/utilities/utils.py)
 
-Deferred constraints are built from the reduced symbolic problem in [`src/tdb.py`](src/tdb.py) and compiled in [`src/utils.py`](src/utils.py).
+This path builds a reduced Gibbs-energy objective at fixed temperature and pressure, keeps unresolved equalities as deferred constraints, and runs a continuous branch-and-bound search over the reduced variable box.
 
-- one-sided deferred inequalities stay one-sided
-- deferred equalities become two inequalities with tolerance `CONSTRAINT_EPS`
-- the affine subset is propagated with [`propagate_affine_box_domains(...)`](src/utils.py)
-- nonlinear deferred constraints are still handled conservatively by interval feasibility pruning
+### Generic MINLP workflow
 
-Constraint propagation currently runs:
+- Entrypoint API: [`src/optimizer/MINLP.py`](src/optimizer/MINLP.py)
+- Arithmetic kernels: [`src/interval_analysis/interval_tensor.py`](src/interval_analysis/interval_tensor.py) and [`src/mccormick/mccormick.py`](src/mccormick/mccormick.py)
+- Representative problem scripts: [`src/examples/nvs20.py`](src/examples/nvs20.py), [`src/examples/windfac.py`](src/examples/windfac.py), [`src/examples/flay02m.py`](src/examples/flay02m.py), [`src/examples/himmel16.py`](src/examples/himmel16.py), [`src/examples/moon_landing.py`](src/examples/moon_landing.py), [`src/examples/integer.py`](src/examples/integer.py), [`src/examples/integer2.py`](src/examples/integer2.py), [`src/examples/chimera_mgw_c8_507_onc8_01.py`](src/examples/chimera_mgw_c8_507_onc8_01.py), and [`src/examples/chimera_mgw_c8_507_onc8_02.py`](src/examples/chimera_mgw_c8_507_onc8_02.py)
 
-- once on the initial reduced domain in [`build_problem_setup(...)`](src/main.py)
-- on the first split batch in [`optimize(...)`](src/optimizer/optimization_loop.py)
-- on every newly generated child batch before pruning and lower-bound evaluation
+This path accepts an [`IntervalTensor`](src/interval_analysis/interval_tensor.py) search box, an objective callable, optional `g(x) <= 0` constraints, and integer-variable metadata. It exposes richer stopping criteria, diagnostics, and certification metadata than the continuous CALPHAD loop.
 
-The propagation helper is vectorized over box batches and internally chunks affine constraints to keep temporary memory bounded.
+## Quickstart
 
-## Lower Bounds
-
-The solver supports two lower-bound modes:
-
-- `interval`: plain interval lower bounds
-- `mccormick`: scalar certified McCormick lower bounds built from one midpoint anchor
-
-The optimization loop uses [`build_lower_bound_fn(...)`](src/utils.py) for scalar interval or scalar McCormick bounds only. The codebase no longer retains affine cut state in the active set.
-
-## Running The Entrypoint
-
-Install dependencies:
+Install the Python dependencies:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Run the default experiment:
+Run the CALPHAD entrypoint:
 
 ```bash
-python src/main.py
+PYTHONPATH=src python -m calphad.main --tdb-path src/calphad/CrFe_Jacob.tdb --bound-method mccormick --epsilon 1e-4
 ```
 
-Useful runtime overrides:
+Run a few benchmark scripts:
 
 ```bash
-python src/main.py \
-  --tdb-path /path/to/file.tdb \
-  --bound-method mccormick \
-  --epsilon 1e-4
+PYTHONPATH=src python -m examples.nvs20
+PYTHONPATH=src python -m examples.windfac
+PYTHONPATH=src python -m examples.chimera_mgw_c8_507_onc8_01
 ```
 
-Environment variables are also supported for the same runtime-facing settings:
+Use a benchmark programmatically:
 
-- `TDB_PATH`
-- `BOUND_METHOD`
-- `EPSILON`
+```python
+from optimizer.MINLP import optimize
+from examples.nvs20 import build_problem_setup
 
-Relative TDB paths are resolved from the `src/` directory.
+problem = build_problem_setup()
+point, value, lower_bound, info = optimize(
+    problem["domain"],
+    problem["interval_cost"],
+    problem["constraints"],
+    integer_indices=problem["integer_indices"],
+    return_lower_bound=True,
+    return_info=True,
+)
+```
 
-## Current Configuration Surface
+## Documentation Map
 
-Most experiment settings still live as constants in [`src/main.py`](src/main.py):
+- [`docs/DESIGN.md`](docs/DESIGN.md): architecture and current solver behavior
+- [`docs/CALPHAD.md`](docs/CALPHAD.md): TDB-backed reduced Gibbs workflow
+- [`docs/MINLP.md`](docs/MINLP.md): generic mixed-integer solver interface and conventions
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): benchmark/problem catalog
+- [`docs/PYOMO.md`](docs/PYOMO.md): Chimera reference-model integration
+- [`docs/REPO_LAYOUT.md`](docs/REPO_LAYOUT.md): directory and responsibility map
+- [`docs/TESTING.md`](docs/TESTING.md): test inventory and recommended validation commands
+- [`docs/AGENTS.md`](docs/AGENTS.md): contributor guardrails for future edits
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): contribution and PR expectations
 
-- thermodynamic inputs: `T`, `P`, `N_TOTAL`
-- system definition: `COMPONENTS`, `PHASES`, `X_TARGET`
-- feasibility tolerances: `CONSTRAINT_EPS`, `MAX_CONSTRAINT_VIOLATION`
-- optimizer behavior: `OPTIMIZER_RULE`, `EPSILON`
-- branching settings: `SPLIT_DIMENSIONS`, `SPLIT_POINTS`, `TOP_K_BOXES`
-- lower-bound settings: `BOUND_METHOD` with McCormick fixed to one midpoint anchor
-- incumbent search settings: `NPOINTS`
-- initial split control: `INITIAL_SPLIT_POINTS`
+## Repository Map
 
-Only a subset of these are exposed through the CLI today.
-
-## GPU-Oriented Choices
-
-The code is not fully GPU-native end to end, but the hot numerical paths lean that way:
-
-- interval and McCormick kernels operate on torch tensors
-- active boxes are stored in batched tensor form
-- affine constraint propagation is vectorized and internally constraint-chunked for memory safety
-- symbolic setup is cached in [`_build_cached_problem_artifacts(...)`](src/main.py)
-- derivative pruning, point sampling, and lower-bound evaluation operate over batches
-
-Important limitations remain:
-
-- local optimization in [`src/utils.py`](src/utils.py) is still Python-heavy
-- nonlinear constraint handling still builds interval tuples on the host side
+- [`src/`](src/): solver code, package roots, and shared numerical modules
+- [`src/calphad/`](src/calphad/): CALPHAD entrypoint, symbolic reduction, and the sample TDB file
+- [`src/examples/`](src/examples/): executable MINLP examples and benchmark definitions
+- [`src/interval_analysis/`](src/interval_analysis/): interval arithmetic core
+- [`src/mccormick/`](src/mccormick/): McCormick relaxation machinery
+- [`src/optimizer/`](src/optimizer/): continuous CALPHAD optimization loop
+- [`tests/`](tests/): interval, CALPHAD, runtime-control, and MINLP regression tests
+- [`docs/`](docs/): repo narrative, workflow guides, and contributor-facing references
 
 ## Validation
 
-Syntax-check the main modules:
-
-```bash
-python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
-```
-
-Run the test suite:
+Run the full test suite:
 
 ```bash
 pytest
 ```
+
+Useful targeted checks:
+
+```bash
+pytest -q tests/test_interval_tensor.py
+pytest -q tests/test_constraint_elimination.py
+pytest -q tests/test_minlp.py
+```
+
+## Current Status
+
+- The continuous CALPHAD path is still an experimental research workflow with most configuration in module constants inside [`src/calphad/main.py`](src/calphad/main.py).
+- The mixed-integer path in [`src/optimizer/MINLP.py`](src/optimizer/MINLP.py) is the more fully documented and instrumented solver surface today.
+- Pyomo is used only for reference-model construction and objective cross-checking in the Chimera benchmark path; it is not the optimization backend for the repo.
+- The CALPHAD setup now tightens the initial reduced box once through the shared constraint-tightening helper in [`src/utilities/utils.py`](src/utilities/utils.py), but [`src/optimizer/optimization_loop.py`](src/optimizer/optimization_loop.py) does not repeatedly apply affine propagation after branching.

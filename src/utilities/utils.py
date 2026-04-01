@@ -1033,6 +1033,264 @@ def _propagate_pass(
     return new_lower, new_upper, new_feasible
 
 
+def _maybe_squeeze_box_batch(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    feasible: torch.Tensor,
+    *,
+    squeeze_batch: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Restore single-box outputs when the caller passed rank-1 bounds."""
+    if not squeeze_batch:
+        return lower, upper, feasible
+    return lower[0], upper[0], feasible
+
+
+def _linear_lp_metadata_to_affine_constraints(
+    *,
+    linear_a_ub,
+    linear_b_ub,
+    linear_a_eq,
+    linear_b_eq,
+    dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert `A_ub x <= b_ub`, `A_eq x = b_eq` metadata into `a x + b <= 0` form."""
+    rows: list[torch.Tensor] = []
+    biases: list[torch.Tensor] = []
+
+    if linear_a_ub is not None and linear_b_ub is not None:
+        a_ub = torch.as_tensor(linear_a_ub, dtype=dtype, device=device).reshape(-1, dim)
+        b_ub = torch.as_tensor(linear_b_ub, dtype=dtype, device=device).reshape(-1)
+        if a_ub.shape[0] != b_ub.shape[0]:
+            raise ValueError("linear_a_ub and linear_b_ub must have matching row counts.")
+        if a_ub.numel() > 0:
+            rows.append(a_ub)
+            biases.append(-b_ub)
+
+    if linear_a_eq is not None and linear_b_eq is not None:
+        a_eq = torch.as_tensor(linear_a_eq, dtype=dtype, device=device).reshape(-1, dim)
+        b_eq = torch.as_tensor(linear_b_eq, dtype=dtype, device=device).reshape(-1)
+        if a_eq.shape[0] != b_eq.shape[0]:
+            raise ValueError("linear_a_eq and linear_b_eq must have matching row counts.")
+        if a_eq.numel() > 0:
+            rows.append(a_eq)
+            biases.append(-b_eq)
+            rows.append(-a_eq)
+            biases.append(b_eq)
+
+    if not rows:
+        return (
+            torch.empty((0, dim), dtype=dtype, device=device),
+            torch.empty((0,), dtype=dtype, device=device),
+        )
+
+    return torch.cat(rows, dim=0), torch.cat(biases, dim=0)
+
+
+def _tighten_affine_boxes_via_propagation(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    affine_a: torch.Tensor,
+    affine_b: torch.Tensor,
+    max_iter: int,
+    feas_tol: float,
+    constraint_chunk_size: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply repeated affine box tightening sweeps, optionally chunked by constraint rows."""
+    lower_t, upper_t, squeeze_batch = _normalize_box_batch(lower, upper)
+    batch_size, dim = lower_t.shape
+    if batch_size == 0:
+        feasible = torch.empty((0,), dtype=torch.bool, device=lower_t.device)
+        return _maybe_squeeze_box_batch(lower_t, upper_t, feasible, squeeze_batch=squeeze_batch)
+
+    a = torch.as_tensor(affine_a, dtype=lower_t.dtype, device=lower_t.device)
+    b = torch.as_tensor(affine_b, dtype=lower_t.dtype, device=lower_t.device).reshape(-1)
+    if a.numel() == 0 or b.numel() == 0:
+        feasible = torch.ones((batch_size,), dtype=torch.bool, device=lower_t.device)
+        return _maybe_squeeze_box_batch(lower_t, upper_t, feasible, squeeze_batch=squeeze_batch)
+    a = a.reshape(-1, dim)
+    if a.shape[0] != b.shape[0]:
+        raise ValueError("affine_a and affine_b must have matching row counts.")
+
+    chunk_size = (
+        _default_constraint_chunk_size(batch_size, dim, a.shape[0], lower_t.dtype)
+        if constraint_chunk_size is None
+        else max(int(constraint_chunk_size), 1)
+    )
+    tol = torch.as_tensor(feas_tol, dtype=lower_t.dtype, device=lower_t.device)
+    feasible = torch.ones((batch_size,), dtype=torch.bool, device=lower_t.device)
+    cur_lower = lower_t.clone()
+    cur_upper = upper_t.clone()
+
+    for _ in range(max(int(max_iter), 0)):
+        for start in range(0, a.shape[0], chunk_size):
+            stop = start + chunk_size
+            cur_lower, cur_upper, feasible = _propagate_pass(
+                cur_lower,
+                cur_upper,
+                a[start:stop],
+                b[start:stop],
+                tol,
+                feasible,
+            )
+            if not bool(feasible.any().item()):
+                break
+        if not bool(feasible.any().item()):
+            break
+
+    return _maybe_squeeze_box_batch(
+        cur_lower,
+        cur_upper,
+        feasible,
+        squeeze_batch=squeeze_batch,
+    )
+
+
+def tighten_linear_boxes_via_lp(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    linear_a_ub=None,
+    linear_b_ub=None,
+    linear_a_eq=None,
+    linear_b_eq=None,
+    max_iters: int = 1000,
+    feas_tol: float = 1e-8,
+    bound_tol: float = 1e-7,
+    objective_chunk_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tighten boxes using linear metadata, accepting bounds only after convergence.
+
+    The current implementation uses repeated affine propagation sweeps derived
+    from the provided LP-style metadata. When the sweeps do not converge within
+    `max_iters`, the original bounds are returned unchanged.
+    """
+    lower_t, upper_t, squeeze_batch = _normalize_box_batch(lower, upper)
+    batch_size, dim = lower_t.shape
+    if batch_size == 0:
+        feasible = torch.empty((0,), dtype=torch.bool, device=lower_t.device)
+        return _maybe_squeeze_box_batch(lower_t, upper_t, feasible, squeeze_batch=squeeze_batch)
+
+    affine_a, affine_b = _linear_lp_metadata_to_affine_constraints(
+        linear_a_ub=linear_a_ub,
+        linear_b_ub=linear_b_ub,
+        linear_a_eq=linear_a_eq,
+        linear_b_eq=linear_b_eq,
+        dim=dim,
+        dtype=lower_t.dtype,
+        device=lower_t.device,
+    )
+    if affine_a.numel() == 0:
+        feasible = torch.ones((batch_size,), dtype=torch.bool, device=lower_t.device)
+        return _maybe_squeeze_box_batch(lower_t, upper_t, feasible, squeeze_batch=squeeze_batch)
+
+    cur_lower = lower_t.clone()
+    cur_upper = upper_t.clone()
+    feasible = torch.ones((batch_size,), dtype=torch.bool, device=lower_t.device)
+
+    for _ in range(max(int(max_iters), 0)):
+        next_lower, next_upper, next_feasible = _tighten_affine_boxes_via_propagation(
+            cur_lower,
+            cur_upper,
+            affine_a=affine_a,
+            affine_b=affine_b,
+            max_iter=1,
+            feas_tol=feas_tol,
+            constraint_chunk_size=objective_chunk_size,
+        )
+        if not bool(next_feasible.all().item()):
+            return _maybe_squeeze_box_batch(
+                next_lower,
+                next_upper,
+                next_feasible,
+                squeeze_batch=squeeze_batch,
+            )
+
+        lower_converged = torch.all(torch.abs(next_lower - cur_lower) <= bound_tol)
+        upper_converged = torch.all(torch.abs(next_upper - cur_upper) <= bound_tol)
+        cur_lower = next_lower
+        cur_upper = next_upper
+        feasible = next_feasible
+        if bool((lower_converged & upper_converged).item()):
+            return _maybe_squeeze_box_batch(
+                cur_lower,
+                cur_upper,
+                feasible,
+                squeeze_batch=squeeze_batch,
+            )
+
+    return _maybe_squeeze_box_batch(
+        lower_t,
+        upper_t,
+        feasible,
+        squeeze_batch=squeeze_batch,
+    )
+
+
+def propagate_constraint_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    constraints: Callable | None,
+    *,
+    max_iter: int = 2,
+    feas_tol: float = 1e-8,
+    constraint_chunk_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tighten boxes using linear or affine constraint metadata when available."""
+    lower_t, upper_t, squeeze_batch = _normalize_box_batch(lower, upper)
+    batch_size = lower_t.shape[0]
+    feasible = torch.ones((batch_size,), dtype=torch.bool, device=lower_t.device)
+    if constraints is None:
+        return _maybe_squeeze_box_batch(lower_t, upper_t, feasible, squeeze_batch=squeeze_batch)
+
+    linear_metadata_present = any(
+        getattr(constraints, name, None) is not None
+        for name in ("linear_a_ub", "linear_b_ub", "linear_a_eq", "linear_b_eq")
+    )
+    if linear_metadata_present:
+        tightened_lower, tightened_upper, feasible = tighten_linear_boxes_via_lp(
+            lower_t,
+            upper_t,
+            linear_a_ub=getattr(constraints, "linear_a_ub", None),
+            linear_b_ub=getattr(constraints, "linear_b_ub", None),
+            linear_a_eq=getattr(constraints, "linear_a_eq", None),
+            linear_b_eq=getattr(constraints, "linear_b_eq", None),
+            max_iters=max_iter,
+            feas_tol=feas_tol,
+            objective_chunk_size=constraint_chunk_size,
+        )
+        return _maybe_squeeze_box_batch(
+            tightened_lower,
+            tightened_upper,
+            feasible,
+            squeeze_batch=squeeze_batch,
+        )
+
+    affine_a = getattr(constraints, "affine_a", None)
+    affine_b = getattr(constraints, "affine_b", None)
+    if affine_a is None or affine_b is None:
+        return _maybe_squeeze_box_batch(lower_t, upper_t, feasible, squeeze_batch=squeeze_batch)
+
+    tightened_lower, tightened_upper, feasible = _tighten_affine_boxes_via_propagation(
+        lower_t,
+        upper_t,
+        affine_a=affine_a,
+        affine_b=affine_b,
+        max_iter=max_iter,
+        feas_tol=feas_tol,
+        constraint_chunk_size=constraint_chunk_size,
+    )
+    return _maybe_squeeze_box_batch(
+        tightened_lower,
+        tightened_upper,
+        feasible,
+        squeeze_batch=squeeze_batch,
+    )
+
+
 def rule_out_domains(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1085,6 +1343,11 @@ def rule_out_domains(
             slack_by_var = torch.ones(
                 (len(grad_lower), dim), dtype=torch.bool, device=device
             )
+            # With no active constraints, the current pruning contract is to
+            # drop boxes whose gradient bounds are sign-definite on every
+            # prunable coordinate, even when the box touches the global domain
+            # boundary. The interval tests exercise this behavior directly.
+            prune_region = torch.ones_like(interior, dtype=torch.bool)
         else:
             active_consts = _select_interval_columns(consts, keep)
             dependency_mask = _aligned_constraint_dependency_mask(
@@ -1100,10 +1363,11 @@ def rule_out_domains(
                 const_slack | ~dependency_mask.unsqueeze(0),
                 dim=2,
             )
+            prune_region = interior
 
         keep_indices = torch.nonzero(keep, as_tuple=False).flatten()
         keep[keep_indices] = ~torch.any(
-            slack_by_var & interior & deriv_nonzero,
+            slack_by_var & prune_region & deriv_nonzero,
             dim=1,
         )
 

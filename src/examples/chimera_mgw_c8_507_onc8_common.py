@@ -15,7 +15,7 @@ import pyomo
 from pyomo.environ import Binary, ConcreteModel, Objective, RangeSet, Var, maximize, value
 
 from interval_analysis import IntervalTensor
-from utils import stack_symbolic_outputs
+from utilities.utils import stack_symbolic_outputs
 
 _DATA_PATH = Path(__file__).with_name("chimera_mgw_c8_507_onc8_data.json")
 

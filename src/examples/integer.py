@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from interval_analysis import IntervalTensor
-from MINLP import optimize
-from utils import stack_symbolic_outputs
+from optimizer.MINLP import optimize
+from utilities.utils import stack_symbolic_outputs
 
 BENCHMARK_NAME = "sppnw41"
 BENCHMARK_SOURCE = "OR-Library set partitioning benchmark"
@@ -211,7 +216,7 @@ def build_problem_setup(
     *,
     device: torch.device | str | None = None,
 ):
-    """Build the published `sppnw41` problem in the format expected by `MINLP.optimize`."""
+    """Build the published `sppnw41` problem in the format expected by `optimizer.MINLP.optimize`."""
     tensor_kwargs = {"dtype": torch.get_default_dtype()}
     if device is not None:
         tensor_kwargs["device"] = torch.device(device)

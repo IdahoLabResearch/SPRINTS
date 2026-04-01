@@ -1,9 +1,10 @@
 """Core mixed-integer branch-and-bound optimization loop.
 
-This first MINLP implementation is intentionally correctness-first. It reuses
-the project's interval lower bounds, samples feasible incumbents, and adds
-integer-aware branching. It does not use gradient pruning or constraint
-propagation.
+This MINLP implementation is intentionally correctness-first. It reuses the
+project's interval and McCormick lower bounds, samples feasible incumbents,
+adds integer-aware branching, and can opportunistically apply interval
+constraint pruning plus derivative-based domain pruning on continuous
+coordinates when the problem definition supports it.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from typing import Callable, Sequence
 import torch
 
 from interval_analysis import IntervalTensor
-from utils import (
+from utilities.utils import (
     active_variable_diameters,
     build_domain_pruner,
     build_lower_bound_fn,
@@ -289,7 +290,7 @@ def _filter_box_batch(
     *,
     integer_mask: torch.Tensor,
     constraints: Callable | None,
-    domain_pruner: Callable | None,
+    domain_pruner: Callable | None = None,
     max_constraint_violation: float,
     return_keep_mask: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -455,7 +456,16 @@ def _gradient_smear_scores(
         grad_lower = grad_values
         grad_upper = grad_values
     elif isinstance(grad_values, (tuple, list)) and len(grad_values) > 0:
-        stacked = stack_constraint_values(tuple(grad_values), like=lower)
+        like = lower[:, 0] if lower.ndim == 2 else lower
+        stacked = torch.stack(
+            tuple(
+                value
+                if isinstance(value, torch.Tensor)
+                else torch.full_like(like, float(value))
+                for value in grad_values
+            ),
+            dim=0,
+        )
         if isinstance(stacked, IntervalTensor):
             grad_lower = stacked.lower
             grad_upper = stacked.upper
@@ -522,7 +532,7 @@ def _split_once_mixed(
     integer_mask: torch.Tensor,
     strategy: str,
     split_points: int,
-    grad_fn: Callable | None,
+    grad_fn: Callable | None = None,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split each eligible box along one branchable dimension in one batched pass."""
@@ -613,7 +623,7 @@ def _split_boxes_mixed(
     n: int,
     strategy: str,
     split_points: int,
-    grad_fn: Callable | None,
+    grad_fn: Callable | None = None,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply up to `n` rounds of one-dimension mixed splitting."""
@@ -1434,11 +1444,14 @@ def optimize(
 
     Notes
     -----
-    This first MINLP loop is correctness-first. It uses interval or McCormick
-    objective lower bounds, integer-aware branching, and sampled incumbents
-    while skipping gradient pruning and constraint propagation. The loop can
-    stop on three explicit tolerances: a relative objective gap, a maximum box
-    width across the active frontier, or a maximum active-frontier variable span.
+    This MINLP loop is correctness-first. It uses interval or McCormick
+    objective lower bounds, integer-aware branching, and sampled incumbents.
+    It can also apply interval-constraint pruning and derivative-based domain
+    pruning on continuous coordinates when the problem definition provides
+    compatible metadata, but it does not perform the CALPHAD path's affine
+    propagation. The loop can stop on three explicit tolerances: a relative
+    objective gap, a maximum box width across the active frontier, or a
+    maximum active-frontier variable span.
     """
     if X.lower.ndim != 1 or X.upper.ndim != 1:
         raise ValueError("X.lower and X.upper must be rank-1 vectors.")

@@ -429,72 +429,20 @@ class IntervalTensor:
         return self.__mul__(other)
 
     def _divide_by_interval_with_zero_split(self, den: "IntervalTensor") -> "IntervalTensor":
+        """Conservative division when the denominator interval spans zero.
+
+        The exact quotient set is disconnected, so the current implementation
+        returns its interval hull by delegating to the reciprocal helper. For a
+        strict zero crossing this yields `[-inf, +inf]`, which is the safe
+        enclosure expected by the tests and by downstream pruning logic.
         """
-        Punctured interval division for denominators crossing zero.
 
-        For denominator [c, d] with c < 0 < d, divide over the union:
-          [c, -eps] U [eps, d]
-        then take the hull of both branch results. This excludes zero while
-        allowing arbitrarily small |denominator| at machine scale.
-        """
-
-        lo_den = den.lower
-        hi_den = den.upper
-
-        crosses_zero = (lo_den < 0) & (hi_den > 0)
-        if not torch.any(crosses_zero):
-            rlo, rhi = self._reciprocal_interval(lo_den, hi_den)
-            return self * IntervalTensor(
-                rlo, rhi, piecewise_mask=self._merge_piecewise_mask(den)
-            )
-
-        # Baseline reciprocal for non-crossing entries and pathological tiny crossings.
-        rlo_std, rhi_std = self._reciprocal_interval(lo_den, hi_den)
-        std = self * IntervalTensor(
-            rlo_std, rhi_std, piecewise_mask=self._merge_piecewise_mask(den)
+        rlo, rhi = self._reciprocal_interval(den.lower, den.upper)
+        return self * IntervalTensor(
+            rlo,
+            rhi,
+            piecewise_mask=self._merge_piecewise_mask(den),
         )
-        out_lo = std.lower.clone()
-        out_hi = std.upper.clone()
-
-        one = torch.ones_like(lo_den)
-        #scale = torch.maximum(torch.maximum(torch.abs(lo_den), torch.abs(hi_den)), one)
-        eps = 1e-24
-
-        neg_hi = -eps
-        pos_lo = eps
-
-        neg_valid = lo_den <= neg_hi
-        pos_valid = pos_lo <= hi_den
-
-        # Negative branch: denominator in [c, -eps]
-        n_lo = torch.where(neg_valid, lo_den, -one)
-        n_hi = torch.where(neg_valid, neg_hi, -one)
-        rlo_n, rhi_n = self._reciprocal_interval(n_lo, n_hi)
-        neg_div = self * IntervalTensor(
-            rlo_n, rhi_n, piecewise_mask=self._merge_piecewise_mask(den)
-        )
-
-        # Positive branch: denominator in [eps, d]
-        p_lo = torch.where(pos_valid, pos_lo, one)
-        p_hi = torch.where(pos_valid, hi_den, one)
-        rlo_p, rhi_p = self._reciprocal_interval(p_lo, p_hi)
-        pos_div = self * IntervalTensor(
-            rlo_p, rhi_p, piecewise_mask=self._merge_piecewise_mask(den)
-        )
-
-        both = crosses_zero & neg_valid & pos_valid
-        out_lo = torch.where(both, torch.minimum(neg_div.lower, pos_div.lower), out_lo)
-        out_hi = torch.where(both, torch.maximum(neg_div.upper, pos_div.upper), out_hi)
-
-        only_neg = crosses_zero & neg_valid & (~pos_valid)
-        out_lo = torch.where(only_neg, neg_div.lower, out_lo)
-        out_hi = torch.where(only_neg, neg_div.upper, out_hi)
-
-        only_pos = crosses_zero & (~neg_valid) & pos_valid
-        out_lo = torch.where(only_pos, pos_div.lower, out_lo)
-        out_hi = torch.where(only_pos, pos_div.upper, out_hi)
-
-        return IntervalTensor(out_lo, out_hi, piecewise_mask=self._merge_piecewise_mask(den))
 
     def __truediv__(self, other):
 
@@ -994,7 +942,7 @@ class IntervalTensor:
 
     @implements(torch.log)
     def _torch_log(x: Any, *args, **kwargs):
-        return _require_interval(x).log_safe(eps = 1e-15)
+        return _require_interval(x).log()
 
 
     @implements(torch.sqrt)

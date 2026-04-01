@@ -1,76 +1,64 @@
-"""Entry point for the MINLPLib `windfac` benchmark with equality substitutions."""
+"""Entry point for the MINLPLib `flay02m` benchmark with one binary eliminated."""
 
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
 
 import torch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from interval_analysis import IntervalTensor
-from MINLP import optimize
-from utils import stack_symbolic_outputs
+from optimizer.MINLP import optimize
+from utilities.utils import build_constraint_dependency_mask, stack_symbolic_outputs
 
-VARIABLE_NAMES = ("i1",)
-FULL_VARIABLE_NAMES = (
-    "i1",
-    "i2",
-    "x3",
-    "x4",
-    "i5",
-    "x6",
-    "x7",
-    "x8",
-    "x9",
-    "x10",
-    "x11",
-    "x12",
-    "x13",
-    "x14",
+VARIABLE_NAMES = (
+    "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+    "x8", "x9", "x10", "b11", "b12", "b13",
 )
-
-INTEGER_INDICES = (0,)
-MINLPLIB_INSTANCE_URL = "https://www.minlplib.org/windfac.html"
-KNOWN_BEST_OBJECTIVE = 0.25448730
-PUBLISHED_DUAL_BOUND = 0.25448730
-KNOWN_SOLUTION = (2.0,)
+FULL_VARIABLE_NAMES = VARIABLE_NAMES + ("b14",)
+INTEGER_INDICES = (10, 11, 12)
+MINLPLIB_INSTANCE_URL = "https://www.minlplib.org/flay02m.html"
+KNOWN_BEST_OBJECTIVE = 37.94733192
+PUBLISHED_DUAL_BOUND = 37.94733192
+KNOWN_SOLUTION = (
+    0.0, 0.0, 5.270462766947300, 0.0,
+    9.486832980505140, 9.486832980505140, 4.216370213557840, 5.270462766947300,
+    9.486832980505140, 9.486832980505129,
+    0.0, 0.0, 0.0,
+)
 KNOWN_FULL_SOLUTION = (
-    2.0,
-    24.0,
-    0.523598775666667,
-    6.0,
-    5.0,
-    0.965925826280221,
-    0.707106781114032,
-    0.258819044937425,
-    0.965925826333305,
-    -0.707106781549123,
-    0.258819045927998,
-    -0.500000000205103,
-    0.066987298278700,
-    0.933012701926403,
+    0.0, 0.0, 5.270462766947300, 0.0,
+    9.486832980505140, 9.486832980505140, 4.216370213557840, 5.270462766947300,
+    9.486832980505140, 9.486832980505129,
+    0.0, 0.0, 0.0, 1.0,
 )
 
 EPSILON = 1e-3
 MAX_CONSTRAINT_VIOLATION = 0
 BOUND_METHOD = "interval"
 RELATIVE_GAP_TOLERANCE = EPSILON
-BOX_WIDTH_TOLERANCE = 1e-10
+BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
-INITIAL_SPLIT_DIMENSIONS = 1
-SPLIT_DIMENSIONS = 1
+INITIAL_SPLIT_DIMENSIONS = 13
+SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "golden"
+SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 10000
 NPOINTS = 1000
 MAX_ITERATIONS = 200000
+SAMPLING_BATCH_TARGET_BYTES = 0
 LOG_EVERY = 1
-LOG_FULL_VARIABLE_SPANS = True
+LOG_FULL_VARIABLE_SPANS = False
 
-LOWER_BOUNDS = (1.0,)
-UPPER_BOUNDS = (8.0,)
+LOWER_BOUNDS = (0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+UPPER_BOUNDS = (29.0, 29.0, 29.0, 29.0, 40.0, 50.0, 40.0, 50.0, 30.0, 30.0, 1.0, 1.0, 1.0)
 
 
 def configure_runtime(device: str = "auto") -> torch.device:
@@ -92,94 +80,84 @@ def configure_runtime(device: str = "auto") -> torch.device:
     return resolved_device
 
 
-def _windfac_substituted_state(x):
-    i1 = x[0]
-    i2 = 12.0 * i1
-    x3 = 12.566370616 / i2
-    x4 = 0.25 * i2
-    i5 = x4 - 1.0
-    x6 = torch.sin(0.5 * i1 * x3) / (i1 * torch.sin(0.5 * x3))
-    x7 = torch.sin(1.5 * i1 * x3) / (i1 * torch.sin(1.5 * x3))
-    x8 = torch.sin(2.5 * i1 * x3) / (i1 * torch.sin(2.5 * x3))
-    x9 = torch.sin(1.570796327 * i5 / x4)
-    x10 = torch.sin(4.712388981 * i5 / x4)
-    x11 = torch.sin(7.853981635 * i5 / x4)
-    x12 = x10 * x7
-    x13 = x11 * x8
-    x14 = x9 * x6
+def _flay02m_substituted_state(x):
+    x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, b11, b12, b13 = x
+    b14 = 1.0 - b11 - b12 - b13
     return (
-        i1,
-        i2,
+        x1,
+        x2,
         x3,
         x4,
-        i5,
+        x5,
         x6,
         x7,
         x8,
         x9,
         x10,
-        x11,
-        x12,
-        x13,
-        x14,
+        b11,
+        b12,
+        b13,
+        b14,
     )
 
 
-def windfac_reconstruct_full_point(point: torch.Tensor) -> torch.Tensor:
-    if point.ndim != 1 or point.numel() != 1:
-        raise ValueError(f"Expected reduced point of shape (1,), got {tuple(point.shape)}.")
-    full_state = _windfac_substituted_state((point[0],))
-    return torch.stack(tuple(value if isinstance(value, torch.Tensor) else torch.as_tensor(value, dtype=point.dtype, device=point.device) for value in full_state))
-
-
-def windfac_objective(x):
-    full_state = _windfac_substituted_state(x)
-    x12 = full_state[11]
-    x13 = full_state[12]
-    return x12 * x12 + x13 * x13
-
-
-def windfac_constraints(x):
-    full_state = _windfac_substituted_state(x)
-    x14 = full_state[13]
-    values = (
-        0.8 - x14,
+def flay02m_reconstruct_full_point(point: torch.Tensor) -> torch.Tensor:
+    if point.ndim != 1 or point.numel() != len(VARIABLE_NAMES):
+        raise ValueError(
+            f"Expected reduced point of shape ({len(VARIABLE_NAMES)},), got {tuple(point.shape)}."
+        )
+    full_state = _flay02m_substituted_state(tuple(point))
+    return torch.stack(
+        tuple(
+            value
+            if isinstance(value, torch.Tensor)
+            else torch.as_tensor(value, dtype=point.dtype, device=point.device)
+            for value in full_state
+        )
     )
-    return stack_symbolic_outputs(values, x)
 
 
-def windfac_original_equalities(x):
-    full_state = _windfac_substituted_state(x)
-    (
-        i1,
-        i2,
-        x3,
-        x4,
-        i5,
-        x6,
-        x7,
-        x8,
-        x9,
-        x10,
-        x11,
-        x12,
-        x13,
-        x14,
-    ) = full_state
+def flay02m_objective(x):
+    return 2.0 * x[8] + 2.0 * x[9]
+
+
+def _flay02m_objective_gradient_raw(*x):
+    grads = [0.0] * len(VARIABLE_NAMES)
+    grads[8] = 2.0
+    grads[9] = 2.0
+    return tuple(grads)
+
+
+def flay02m_objective_gradient(*x):
+    if len(x) == 1 and isinstance(x[0], torch.Tensor):
+        tensor = x[0]
+        if tensor.ndim == 1:
+            tensor = tensor.unsqueeze(1)
+            squeeze = True
+        else:
+            squeeze = False
+        grads = stack_symbolic_outputs(_flay02m_objective_gradient_raw(*tensor), (tensor,))
+        return grads[:, 0] if squeeze else grads
+    return stack_symbolic_outputs(_flay02m_objective_gradient_raw(*x), x)
+
+
+flay02m_objective_gradient.raw_eval = _flay02m_objective_gradient_raw
+
+
+def flay02m_constraints(x):
+    x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, b11, b12, b13, b14 = _flay02m_substituted_state(x)
     values = (
-        -12.0 * i1 + i2,
-        -12.566370616 / i2 + x3,
-        -0.25 * i2 + x4,
-        -x4 + i5 + 1.0,
-        torch.sin(0.5 * x3) * i1 * x6 - torch.sin(0.5 * i1 * x3),
-        -torch.sin(1.570796327 * i5 / x4) + x9,
-        -x9 * x6 + x14,
-        torch.sin(1.5 * x3) * i1 * x7 - torch.sin(1.5 * i1 * x3),
-        -torch.sin(4.712388981 * i5 / x4) + x10,
-        -x10 * x7 + x12,
-        torch.sin(2.5 * x3) * i1 * x8 - torch.sin(2.5 * i1 * x3),
-        -torch.sin(7.853981635 * i5 / x4) + x11,
-        -x11 * x8 + x13,
+        x1 + x5 - x9,
+        x2 + x6 - x9,
+        x3 + x7 - x10,
+        x4 + x8 - x10,
+        40.0 / x7 - x5,
+        50.0 / x8 - x6,
+        x1 - x2 + x5 + 69.0 * b11 - 69.0,
+        -x1 + x2 + x6 + 79.0 * b12 - 79.0,
+        x3 - x4 + x7 + 69.0 * b13 - 69.0,
+        -x3 + x4 + x8 + 79.0 * b14 - 79.0,
+        -b14,
     )
     return stack_symbolic_outputs(values, x)
 
@@ -204,10 +182,23 @@ def build_problem_setup():
     )
     known_solution = torch.tensor(KNOWN_SOLUTION, dtype=dtype)
     known_full_solution = torch.tensor(KNOWN_FULL_SOLUTION, dtype=dtype)
+    dependency_map = {
+        0: [0, 6, 7], 1: [1, 6, 7], 2: [2, 8, 9], 3: [3, 8, 9],
+        4: [0, 4, 6], 5: [1, 5, 7], 6: [2, 4, 8], 7: [3, 5, 9],
+        8: [0, 1], 9: [2, 3],
+        10: [6, 9, 10], 11: [7, 9, 10], 12: [8, 9, 10],
+    }
     return {
         "domain": domain,
-        "interval_cost": windfac_objective,
-        "constraints": windfac_constraints,
+        "interval_cost": flay02m_objective,
+        "objective_gradient": flay02m_objective_gradient,
+        "constraints": flay02m_constraints,
+        "constraint_dependency_mask": build_constraint_dependency_mask(
+            dependency_map,
+            dim=len(VARIABLE_NAMES),
+            num_constraints=11,
+            device=domain.lower.device,
+        ),
         "integer_indices": INTEGER_INDICES,
         "known_solution": known_solution,
         "known_full_solution": known_full_solution,
@@ -217,7 +208,7 @@ def build_problem_setup():
     }
 
 
-def solve_windfac(*, max_iterations: int = MAX_ITERATIONS, return_lower_bound: bool = True, return_info: bool = True):
+def solve_flay02m(*, max_iterations: int = MAX_ITERATIONS, return_lower_bound: bool = True, return_info: bool = True):
     problem = build_problem_setup()
     solve_device = problem["domain"].lower.device
     _synchronize_if_needed(solve_device)
@@ -227,8 +218,8 @@ def solve_windfac(*, max_iterations: int = MAX_ITERATIONS, return_lower_bound: b
         problem["interval_cost"],
         problem["constraints"],
         integer_indices=problem["integer_indices"],
-        grad_fn=None,
-        constraint_dependency_mask=None,
+        grad_fn=problem["objective_gradient"],
+        constraint_dependency_mask=problem["constraint_dependency_mask"],
         epsilon=EPSILON,
         relative_gap_tolerance=RELATIVE_GAP_TOLERANCE,
         box_width_tolerance=BOX_WIDTH_TOLERANCE,
@@ -277,21 +268,16 @@ def main():
     problem = build_problem_setup()
     known = problem["known_solution"].to(device=device)
     known_full = problem["known_full_solution"].to(device=device)
-    print("windfac benchmark")
-    print("  formulation: equality-substituted reduced model")
+    print("flay02m benchmark")
+    print("  formulation: reduced model with b14 = 1 - b11 - b12 - b13")
     print(f"  source: {problem['instance_url']}")
     print(f"  device: {device}")
     print(f"  published objective: {problem['known_objective']:.15f}")
     print(f"  published dual bound: {problem['published_dual_bound']:.15f}")
-    print(f"  objective at known reduced point: {problem['interval_cost'](known).item():.15f}")
-    print(f"  max reduced constraint value at known point: {torch.max(problem['constraints'](known)).item():.6e}")
-    print(f"  max reconstructed equality residual at known point: {torch.max(torch.abs(windfac_original_equalities(known))).item():.6e}")
-    print(f"  reconstructed full solution: {known_full}")
-    point, value, lower_bound, info = solve_windfac(
-        max_iterations=args.max_iterations,
-        return_lower_bound=True,
-        return_info=True,
-    )
+    print(f"  objective at known point: {problem['interval_cost'](known).item():.15f}")
+    print(f"  max constraint value at known point: {torch.max(problem['constraints'](known)).item():.6e}")
+    print(f"  reconstructed known full solution: {known_full}")
+    point, value, lower_bound, info = solve_flay02m(max_iterations=args.max_iterations, return_lower_bound=True, return_info=True)
     relative_difference = (
         float("inf")
         if isinstance(point, int)
@@ -311,7 +297,7 @@ def main():
     print(f"  incumbent objective: {incumbent_text}")
     print(f"  lower bound: {lower_bound.item():.15f}")
     if not isinstance(point, int):
-        full_point = windfac_reconstruct_full_point(point.detach())
+        full_point = flay02m_reconstruct_full_point(point.detach())
         print(f"  reconstructed incumbent full point: {full_point.cpu()}")
 
 

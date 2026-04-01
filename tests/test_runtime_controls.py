@@ -1,7 +1,11 @@
 import torch
 
 from interval_analysis.interval_tensor import IntervalTensor
-from utils import feasibility_via_points, get_convergence_checker, rule_out_domains
+from utilities.utils import (
+    feasibility_via_points,
+    get_convergence_checker,
+    rule_out_domains,
+)
 
 
 torch.set_default_dtype(torch.float64)

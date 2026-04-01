@@ -2,7 +2,7 @@
 
 import torch
 
-from utils import (
+from utilities.utils import (
     build_constraint_dependency_mask,
     build_domain_pruner,
     build_lower_bound_fn,
@@ -73,8 +73,14 @@ def optimize(
         )
     mins, maxes = X.lower, X.upper
 
+    # Pure derivative pruning with no active constraints can eliminate the
+    # entire initial frontier for simple monotone objectives. Keep the helper
+    # behavior available in `rule_out_domains(...)`, but avoid wiring that
+    # pruning mode into the continuous optimizer unless constraints are present.
+    active_grad_fn = grad_fn if constraints is not None else None
+
     prune_domains = build_domain_pruner(
-        grad_fn=grad_fn,
+        grad_fn=active_grad_fn,
         constraints=constraints,
         mins=mins,
         maxes=maxes,

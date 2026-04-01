@@ -3,23 +3,41 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
 
 import torch
 
-from MINLP import optimize
-from chimera_mgw_c8_507_onc8_common import (
-    INTEGER_INDICES,
-    LOWER_BOUNDS,
-    NUM_VARIABLES,
-    UPPER_BOUNDS,
-    build_binary_solution,
-    build_reference_pyomo_model as _build_reference_pyomo_model,
-    chimera_minimization_objective,
-    evaluate_reference_pyomo_objective,
-    instance_data,
-)
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from optimizer.MINLP import optimize
 from interval_analysis import IntervalTensor
+if __package__ in (None, ""):
+    from examples.chimera_mgw_c8_507_onc8_common import (
+        INTEGER_INDICES,
+        LOWER_BOUNDS,
+        NUM_VARIABLES,
+        UPPER_BOUNDS,
+        build_binary_solution,
+        build_reference_pyomo_model as _build_reference_pyomo_model,
+        chimera_minimization_objective,
+        evaluate_reference_pyomo_objective,
+        instance_data,
+    )
+else:
+    from .chimera_mgw_c8_507_onc8_common import (
+        INTEGER_INDICES,
+        LOWER_BOUNDS,
+        NUM_VARIABLES,
+        UPPER_BOUNDS,
+        build_binary_solution,
+        build_reference_pyomo_model as _build_reference_pyomo_model,
+        chimera_minimization_objective,
+        evaluate_reference_pyomo_objective,
+        instance_data,
+    )
 
 BENCHMARK_NAME = "chimera_mgw-c8-507-onc8-01"
 MINLPLIB_INSTANCE_URL = "https://www.minlplib.org/chimera_mgw-c8-507-onc8-01.html"

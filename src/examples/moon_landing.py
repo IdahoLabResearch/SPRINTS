@@ -9,13 +9,18 @@ published optimization model in the same style as the other benchmark files.
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
 
 import torch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from interval_analysis import IntervalTensor
-from MINLP import optimize
-from utils import stack_symbolic_outputs
+from optimizer.MINLP import optimize
+from utilities.utils import stack_symbolic_outputs
 
 VARIABLE_NAMES = (
     "x1",

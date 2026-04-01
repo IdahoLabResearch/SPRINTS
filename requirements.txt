@@ -1,5 +1,7 @@
 pycalphad
+pyomo
 pytest
+pytest-cov
 pytest-sugar
 sympy
 torch

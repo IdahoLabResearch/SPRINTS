@@ -1,147 +1,149 @@
 # AGENTS.md
 
-Keep `README.md`, `docs/DESIGN.md`, and this file aligned with the code that actually exists in `src/`.
+Keep the repository-facing docs aligned with the code that actually exists today:
 
-## Repository State
+- [`../README.md`](../README.md)
+- [`DESIGN.md`](DESIGN.md)
+- [`CALPHAD.md`](CALPHAD.md)
+- [`MINLP.md`](MINLP.md)
+- [`PYOMO.md`](PYOMO.md)
+- [`BENCHMARKS.md`](BENCHMARKS.md)
+- [`REPO_LAYOUT.md`](REPO_LAYOUT.md)
+- [`TESTING.md`](TESTING.md)
+- this file
 
-This repository is a reduced CALPHAD Gibbs-energy optimization prototype in PyTorch. The current implementation is centered on:
+Do not describe workflows, packaging, or abstractions that are not present in `src/`.
 
-- symbolic model construction and equality elimination in [`../src/tdb.py`](../src/tdb.py)
-- interval arithmetic in [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
-- McCormick relaxations in [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
-- shared propagation, pruning, splitting, incumbent search, and lower-bound helpers in [`../src/utils.py`](../src/utils.py)
-- branch-and-bound orchestration in [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
-- one experiment-style entrypoint in [`../src/main.py`](../src/main.py)
+## Repository Truths
 
-Do not document files or workflows that are absent from `src/`.
+This codebase has two solver-facing paths:
+
+- a reduced CALPHAD workflow built around [`../src/calphad/main.py`](../src/calphad/main.py), [`../src/calphad/tdb.py`](../src/calphad/tdb.py), and [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py),
+- a generic MINLP workflow built around [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py) and the problem scripts in [`../src/examples`](../src/examples).
+
+Both paths reuse:
+
+- [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
+- [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
+- [`../src/utilities/utils.py`](../src/utilities/utils.py)
+
+Pyomo is only used in the Chimera benchmark bridge. It is not the repository's primary optimizer interface.
 
 ## Global Guardrails
 
 - Use `torch.float64` unless there is a strong reason not to.
-- Preserve deterministic behavior in existing seeded paths.
-- Prefer vectorized tensor operations in hot numerical code.
+- Preserve deterministic behavior in benchmark scripts that currently seed torch and enable deterministic algorithms.
 - Keep pruning conservative. A lower bound must remain valid before a box is discarded.
-- Keep symbolic CALPHAD logic in `tdb.py`, not in optimizer files.
-- Update docs when workflow, file layout, or solver behavior changes.
+- Keep symbolic CALPHAD logic in [`../src/calphad/tdb.py`](../src/calphad/tdb.py), not in the optimizer loops.
+- Keep benchmark formulations auditable inside their own files.
+- Update the docs when solver behavior, file layout, or user-facing workflow changes.
 
-## Current Layout
+## What Each Area Owns
 
-- [`../src/main.py`](../src/main.py)
-  Defines the current experiment constants, builds the reduced problem, propagates the initial domain, and runs the optimizer.
+### CALPHAD
 
-- [`../src/tdb.py`](../src/tdb.py)
-  Builds fixed-`T,P` symbolic Gibbs expressions, eliminates solvable equalities, and records deferred constraints.
-
-- [`../src/utils.py`](../src/utils.py)
-  Holds shared numerical helpers, including:
-  - constraint bundling
-  - affine constraint propagation
-  - interval and derivative pruning
-  - lower-bound construction
-  - box splitting
-  - incumbent search
-  - convergence checks
-  - the custom `LBFGSB`
-
+- [`../src/calphad/main.py`](../src/calphad/main.py)
+  - runtime configuration, fixed thermodynamic constants, problem setup, and CLI.
+- [`../src/calphad/tdb.py`](../src/calphad/tdb.py)
+  - symbolic CALPHAD model construction, `T,P,R` freezing, and conservative elimination.
 - [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
-  Runs the active-set branch-and-bound loop over lower corners `A`, upper corners `B`, and scalar lower bounds `C`.
+  - continuous branch-and-bound loop for the reduced CALPHAD problem.
 
+### Generic MINLP
+
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py)
+  - mixed-integer branch-and-bound, branching, termination, and lower-bound selection.
+- benchmark/problem files in [`../src/examples`](../src/examples)
+  - explicit benchmark encodings, reference metadata, and script-local solver defaults.
+
+### Shared numerical layer
+
+- [`../src/utilities/utils.py`](../src/utilities/utils.py)
+  - numerical glue and correctness-sensitive helpers.
 - [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
-  Implements outward-rounded interval arithmetic with torch dispatch.
-
+  - interval arithmetic primitives.
 - [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
-  Implements McCormick convex and concave relaxations.
+  - McCormick primitives and compiled relaxations.
 
-- [`../tests`](../tests)
-  Holds the current regression tests.
+## Doc Update Rules
 
-## How The Solver Works Today
+When code changes, update the matching docs:
 
-1. [`build_problem_setup(...)`](../src/main.py) creates a reduced CALPHAD problem and compiles the objective and constraints.
-2. [`build_constraint_bundle(...)`](../src/utils.py) converts deferred equalities into paired inequalities and extracts affine rows for propagation.
-3. [`propagate_constraint_boxes(...)`](../src/utils.py) tightens:
-   - the initial reduced domain
-   - the first split batch
-   - every newly created child batch
-4. [`optimize(...)`](../src/optimizer/optimization_loop.py) repeatedly:
-   - selects the lowest-bound active boxes
-   - samples or locally optimizes for a better incumbent
-   - splits the selected boxes
-   - propagates and prunes the children
-   - computes scalar lower bounds
-   - concatenates surviving children back into the active set once per iteration
+- repository shape or install instructions: [`../README.md`](../README.md)
+- architecture or file responsibilities: [`DESIGN.md`](DESIGN.md)
+- CALPHAD workflow or runtime controls: [`CALPHAD.md`](CALPHAD.md)
+- `optimizer.MINLP.optimize(...)` contract or benchmark-authoring pattern: [`MINLP.md`](MINLP.md)
+- Chimera/Pyomo bridge behavior: [`PYOMO.md`](PYOMO.md)
+- added or changed problem scripts: [`BENCHMARKS.md`](BENCHMARKS.md)
+- moved files or changed responsibilities: [`REPO_LAYOUT.md`](REPO_LAYOUT.md)
+- changed validation guidance: [`TESTING.md`](TESTING.md)
 
-## What Is True Right Now
+## Correctness-Sensitive Areas
 
-- The main entrypoint is `src/main.py`.
-- Runtime overrides currently include `--tdb-path`, `--bound-method`, and `--epsilon`.
-- Deferred equalities are enforced as paired inequalities with tolerance.
-- Affine constraint propagation only uses the affine subset of deferred constraints.
-- Nonlinear deferred constraints are still handled by interval pruning, not symbolic propagation.
-- The active optimization loop currently uses scalar interval or scalar McCormick lower bounds. It does not carry affine cut state from parent boxes to children.
-- The propagation helper internally chunks affine rows for memory safety and runs in local mode.
-
-## File-Specific Guidance
-
-### `src/tdb.py`
+### `src/calphad/tdb.py`
 
 - Preserve deterministic reduced-symbol ordering.
-- Be cautious with `sp.simplify(...)` in hot setup paths.
-- Re-check deferred constraints and reduced variable order after any elimination change.
+- Be cautious with symbolic simplification in setup paths.
+- Re-check deferred constraints, senses, and reduced variable order after elimination changes.
 
-### `src/utils.py`
+### `src/utilities/utils.py`
 
-- Treat this as the main numerical glue layer.
-- Keep propagation and pruning conservative.
-- Prefer improving batching and tensor shape hygiene here before changing the optimizer loop.
+- Treat this as the main conservative-pruning layer.
 - Be careful with:
   - `propagate_affine_box_domains(...)`
   - `rule_out_domains(...)`
   - `compute_mc_lower_bounds(...)`
-  - `split_boxes_multidim(...)`
+  - `build_constraint_bundle(...)`
   - `select_local_min_candidate(...)`
 
 ### `src/optimizer/optimization_loop.py`
 
-- Keep `A[i]`, `B[i]`, and `C[i]` aligned at every step.
-- Preserve the current semantics of pruning, incumbent updates, and convergence checks.
-- Avoid adding unnecessary host synchronization in the hot loop.
+- Keep `A`, `B`, and `C` aligned.
+- Preserve incumbent and convergence semantics.
+- Avoid extra host synchronization in hot loops.
+
+### `src/optimizer/MINLP.py`
+
+- Keep integer canonicalization and branching semantics stable unless the benchmark tests are updated with a clear reason.
+- Preserve the documented callable contract for objectives and constraints.
+- Be explicit about sign conventions when a source problem is originally a maximization model.
 
 ### `src/interval_analysis/interval_tensor.py`
 
-- Conservative enclosure matters more than cosmetic tightness.
-- Prefer masked tensor code over host branching when practical.
-- Keep NaN and domain-edge handling conservative.
+- Conservative enclosures matter more than cosmetically tight intervals.
+- Keep domain-edge and NaN handling conservative.
 
 ### `src/mccormick/mccormick.py`
 
-- Lower-bound validity is more important than aggressive cuts.
-- Any new cut or anchor logic must remain certified.
-- Keep hot operator paths tensor-friendly.
+- Lower-bound validity matters more than aggressive cuts.
+- Any new compiled or traced path must preserve certification or fall back safely.
 
 ## Safe Change Patterns
 
-- Good targets:
-  - vectorizing hot tensor kernels
-  - reducing Python overhead in pruning and propagation helpers
-  - improving documentation and diagnostics
-  - tightening validation around shapes, devices, and tolerances
+- documentation, benchmark cataloging, and PR tooling,
+- better validation around shapes, devices, and tolerances,
+- vectorization or batching improvements that do not change solver semantics,
+- clearer benchmark metadata and runtime diagnostics.
 
-- High-risk targets:
-  - symbolic elimination changes in `tdb.py`
-  - deferred-constraint semantics
-  - pruning logic that can incorrectly discard feasible boxes
-  - active-set bookkeeping in the optimizer loop
-  - McCormick bound validity
+## High-Risk Change Patterns
 
-## Suggested Validation After Changes
+- symbolic elimination policy in [`../src/calphad/tdb.py`](../src/calphad/tdb.py)
+- deferred-constraint semantics
+- pruning rules that could discard feasible domains
+- active-set bookkeeping in either optimizer loop
+- McCormick lower-bound validity
 
-```bash
-python -m py_compile src/main.py src/utils.py src/optimizer/optimization_loop.py src/tdb.py src/interval_analysis/interval_tensor.py src/mccormick/mccormick.py
-```
-
-When numerical behavior changes:
+## Suggested Validation
 
 ```bash
-pytest
+python -m py_compile \
+  src/calphad/main.py \
+  src/optimizer/MINLP.py \
+  src/utilities/utils.py \
+  src/calphad/tdb.py \
+  src/optimizer/optimization_loop.py \
+  src/interval_analysis/interval_tensor.py \
+  src/mccormick/mccormick.py
 ```
+
+Run `pytest` after numerical changes.

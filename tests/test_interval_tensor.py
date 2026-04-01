@@ -4,7 +4,7 @@ import math
 from decimal import Decimal, getcontext
 from pathlib import Path
 
-import main as main_module
+import calphad.main as main_module
 import pytest
 import torch
 from interval_analysis.interval_tensor import IntervalBool, IntervalTensor
@@ -17,8 +17,8 @@ from mccormick.mccormick import (
 import optimizer.optimization_loop as optimization_loop_module
 from optimizer.optimization_loop import optimize
 import sympy as sp
-import utils as utils_module
-from utils import (
+import utilities.utils as utils_module
+from utilities.utils import (
     build_constraint_dependency_mask,
     build_lower_bound_fn,
     compute_mc_lower_bounds,
@@ -2426,7 +2426,7 @@ def test_build_problem_setup_uses_shared_constraint_tightening(monkeypatch):
 
     monkeypatch.setattr(main_module, "propagate_constraint_boxes", tracking_screen)
 
-    tdb_path = Path(__file__).resolve().parents[1] / "src" / "CrFe_Jacob.tdb"
+    tdb_path = Path(__file__).resolve().parents[1] / "src" / "calphad" / "CrFe_Jacob.tdb"
     setup = main_module.build_problem_setup(str(tdb_path))
 
     assert recorded["called"]

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
 import torch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from interval_analysis import IntervalTensor
-from MINLP import optimize
-from utils import stack_symbolic_outputs
+from optimizer.MINLP import optimize
+from utilities.utils import stack_symbolic_outputs
 
 VARIABLE_NAMES = (
     "i1",
@@ -61,7 +66,7 @@ SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "uniform"
+SPLIT_STRATEGY = "golden"
 TOP_K_BOXES = 10000
 NPOINTS = 1000
 MAX_ITERATIONS = 200000
@@ -505,13 +510,13 @@ def build_problem_setup(
     *,
     device: torch.device | str | None = None,
 ):
-    """Build the `nvs20` problem in the format expected by `MINLP.optimize`.
+    """Build the `nvs20` problem in the format expected by `optimizer.MINLP.optimize`.
 
     For a different benchmark, the reusable pattern is:
     1. create an `IntervalTensor` domain,
     2. write an objective callable that supports point tensors and interval tuples,
     3. write constraints as `g(x) <= 0`,
-    4. pass the integer coordinate indices to `MINLP.optimize`.
+    4. pass the integer coordinate indices to `optimizer.MINLP.optimize`.
     """
     tensor_kwargs = {"dtype": torch.get_default_dtype()}
     if device is not None:

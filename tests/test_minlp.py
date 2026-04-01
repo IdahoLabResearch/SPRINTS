@@ -14,25 +14,25 @@ import pytest
 import torch
 from pyomo.environ import value as pyomo_value
 
-import MINLP as minlp_module
-from MINLP import optimize
-from chimera_mgw_c8_507_onc8_01 import (
+import optimizer.MINLP as minlp_module
+from optimizer.MINLP import optimize
+from examples.chimera_mgw_c8_507_onc8_01 import (
     BEST_PRIMAL_OBJECTIVE as CHIMERA_01_BEST_PRIMAL_OBJECTIVE,
     build_problem_setup as build_chimera_01_problem_setup,
 )
-from chimera_mgw_c8_507_onc8_02 import (
+from examples.chimera_mgw_c8_507_onc8_02 import (
     BEST_PRIMAL_OBJECTIVE as CHIMERA_02_BEST_PRIMAL_OBJECTIVE,
     build_problem_setup as build_chimera_02_problem_setup,
 )
-from flay02m import (
+from examples.flay02m import (
     KNOWN_BEST_OBJECTIVE as FLAY02M_KNOWN_BEST_OBJECTIVE,
     build_problem_setup as build_flay02m_problem_setup,
     flay02m_reconstruct_full_point,
 )
 from interval_analysis import IntervalTensor
-from moon_landing import build_problem_setup as build_moon_landing_problem_setup
-from nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
-from utils import compute_interval_lower_bounds
+from examples.moon_landing import build_problem_setup as build_moon_landing_problem_setup
+from examples.nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
+from utilities.utils import compute_interval_lower_bounds
 
 torch.set_default_dtype(torch.float64)
 
