@@ -5,6 +5,7 @@ from decimal import Decimal, getcontext
 from pathlib import Path
 
 import calphad.main as main_module
+import interval_analysis.interval_tensor as interval_tensor_module
 import pytest
 import torch
 from interval_analysis.interval_tensor import IntervalBool, IntervalTensor
@@ -14,6 +15,7 @@ from mccormick.mccormick import (
     create_mc_tuple,
     evaluate_compiled_mccormick_cuts,
 )
+import mccormick.mccormick as mccormick_module
 import optimizer.optimization_loop as optimization_loop_module
 from optimizer.optimization_loop import optimize
 import sympy as sp
@@ -35,6 +37,19 @@ from utilities.utils import (
 torch.set_default_dtype(torch.float64)
 # High precision so Decimal arithmetic on exact float values is reliable.
 getcontext().prec = 120
+
+
+def test_torch_function_registry_aliases_remain_compatible():
+    assert (
+        interval_tensor_module._TORCH_FUNCTION_IMPLEMENTATIONS
+        is interval_tensor_module._TORCH_DISPATCH
+    )
+    assert (
+        mccormick_module._TORCH_FUNCTION_IMPLEMENTATIONS_MC
+        is mccormick_module._TORCH_DISPATCH_MC
+    )
+    assert interval_tensor_module.implements is interval_tensor_module.register_torch_function_impl
+    assert mccormick_module.implements_mc is mccormick_module.register_mc_torch_function_impl
 
 
 def D(x: float) -> Decimal:

@@ -6,7 +6,7 @@ import torch
 from dataclasses import dataclass
 from typing import Any, Dict, Callable, Tuple, Union, Sequence
 
-_TORCH_DISPATCH_MC: Dict[Callable[..., Any], Callable[..., Any]] = {}
+_TORCH_FUNCTION_IMPLEMENTATIONS_MC: Dict[Callable[..., Any], Callable[..., Any]] = {}
 _COMPILED_MC_CACHE: Dict[tuple[int, int, tuple[int, ...]], "CompiledMcCormickProgram"] = {}
 
 
@@ -81,7 +81,7 @@ class McCormickTensor:
             return NotImplemented
         if "out" in kwargs and kwargs["out"] is not None:
             return NotImplemented
-        impl = _TORCH_DISPATCH_MC.get(func)
+        impl = _TORCH_FUNCTION_IMPLEMENTATIONS_MC.get(func)
         if impl is None:
             return NotImplemented
         return impl(*args, **kwargs)
@@ -594,14 +594,19 @@ class McCormickTensor:
 
 
 
-def implements_mc(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+def register_mc_torch_function_impl(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-        _TORCH_DISPATCH_MC[torch_func] = fn
+        _TORCH_FUNCTION_IMPLEMENTATIONS_MC[torch_func] = fn
         return fn
     return decorator
 
 
-@implements_mc(torch.reciprocal)
+# Backward-compatible aliases for older internal names.
+_TORCH_DISPATCH_MC = _TORCH_FUNCTION_IMPLEMENTATIONS_MC
+implements_mc = register_mc_torch_function_impl
+
+
+@register_mc_torch_function_impl(torch.reciprocal)
 def _torch_reciprocal(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo, hi = _reciprocal_bounds(x.lower, x.upper)
@@ -633,7 +638,7 @@ def _torch_reciprocal(x: Any, *args, **kwargs):
     return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=x.x_input)
 
 
-@implements_mc(torch.exp)
+@register_mc_torch_function_impl(torch.exp)
 def _torch_exp(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo = torch.exp(x.lower)
@@ -654,12 +659,12 @@ def _torch_exp(x: Any, *args, **kwargs):
     return McCormickTensor(lower=lo, upper=hi, x=f0, cv=cv, cc=cc, gcv=gcv, gcc=gcc, x_input=x.x_input)
 
 
-@implements_mc(torch.log)
+@register_mc_torch_function_impl(torch.log)
 def _torch_log(x: Any, *args, **kwargs):
     return _require_mc(x).log_safe(eps=1e-20)
 
 
-@implements_mc(torch.sin)
+@register_mc_torch_function_impl(torch.sin)
 def _torch_sin(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo, hi = _sin_bounds(x.lower, x.upper)
@@ -668,7 +673,7 @@ def _torch_sin(x: Any, *args, **kwargs):
     return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z, x_input=x.x_input)
 
 
-@implements_mc(torch.cos)
+@register_mc_torch_function_impl(torch.cos)
 def _torch_cos(x: Any, *args, **kwargs):
     x = _require_mc(x)
     lo, hi = _cos_bounds(x.lower, x.upper)
@@ -677,7 +682,7 @@ def _torch_cos(x: Any, *args, **kwargs):
     return McCormickTensor(lower=lo, upper=hi, x=f0, cv=lo, cc=hi, gcv=z, gcc=z, x_input=x.x_input)
 
 
-@implements_mc(torch.add)
+@register_mc_torch_function_impl(torch.add)
 def _torch_add(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
     a = input if isinstance(input, McCormickTensor) else None
     b = other
@@ -688,7 +693,7 @@ def _torch_add(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
     return a + b
 
 
-@implements_mc(torch.sub)
+@register_mc_torch_function_impl(torch.sub)
 def _torch_sub(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
     a = input if isinstance(input, McCormickTensor) else None
     b = other
@@ -699,58 +704,58 @@ def _torch_sub(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
     return a - b
 
 
-@implements_mc(torch.mul)
+@register_mc_torch_function_impl(torch.mul)
 def _torch_mul(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return input * other
     return _require_mc(other) * input
 
 
-@implements_mc(torch.true_divide)
+@register_mc_torch_function_impl(torch.true_divide)
 def _torch_true_divide(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return input / other
     return input / _require_mc(other)
 
 
-@implements_mc(torch.div)
+@register_mc_torch_function_impl(torch.div)
 def _torch_div(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return input / other
     return input / _require_mc(other)
 
 
-@implements_mc(torch.neg)
+@register_mc_torch_function_impl(torch.neg)
 def _torch_neg(input: Any, **kwargs):
     return -_require_mc(input)
 
 
-@implements_mc(torch.pow)
+@register_mc_torch_function_impl(torch.pow)
 def _torch_pow(x: Any, other: Any, *args, **kwargs):
     return _require_mc(x) ** other
 
 
-@implements_mc(torch.abs)
+@register_mc_torch_function_impl(torch.abs)
 def _torch_abs(input: Any, **kwargs):
     return abs(_require_mc(input))
 
 
-@implements_mc(torch.floor)
+@register_mc_torch_function_impl(torch.floor)
 def _torch_floor(input: Any, **kwargs):
     return _require_mc(input).floor()
 
 
-@implements_mc(torch.tanh)
+@register_mc_torch_function_impl(torch.tanh)
 def _torch_tanh(input: Any, **kwargs):
     return _require_mc(input).tanh()
 
 
-@implements_mc(torch.sqrt)
+@register_mc_torch_function_impl(torch.sqrt)
 def _torch_sqrt(input: Any, **kwargs):
     return _require_mc(input).sqrt()
 
 
-@implements_mc(torch.gt)
+@register_mc_torch_function_impl(torch.gt)
 def _torch_gt(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return _require_mc(input).gt(other)
@@ -759,7 +764,7 @@ def _torch_gt(input: Any, other: Any, **kwargs):
     return NotImplemented
 
 
-@implements_mc(torch.lt)
+@register_mc_torch_function_impl(torch.lt)
 def _torch_lt(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return _require_mc(input).lt(other)
@@ -768,7 +773,7 @@ def _torch_lt(input: Any, other: Any, **kwargs):
     return NotImplemented
 
 
-@implements_mc(torch.le)
+@register_mc_torch_function_impl(torch.le)
 def _torch_le(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return _require_mc(input).le(other)
@@ -777,7 +782,7 @@ def _torch_le(input: Any, other: Any, **kwargs):
     return NotImplemented
 
 
-@implements_mc(torch.ge)
+@register_mc_torch_function_impl(torch.ge)
 def _torch_ge(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return _require_mc(input).ge(other)
@@ -786,7 +791,7 @@ def _torch_ge(input: Any, other: Any, **kwargs):
     return NotImplemented
 
 
-@implements_mc(torch.logical_and)
+@register_mc_torch_function_impl(torch.logical_and)
 def _torch_logical_and(input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return _require_mc(input).logical_and(other)
@@ -795,7 +800,7 @@ def _torch_logical_and(input: Any, other: Any, **kwargs):
     return NotImplemented
 
 
-@implements_mc(torch.where)
+@register_mc_torch_function_impl(torch.where)
 def _torch_where(condition: Any, input: Any, other: Any, **kwargs):
     if isinstance(input, McCormickTensor):
         return _require_mc(input).where(condition, other)
@@ -814,7 +819,7 @@ def _torch_where(condition: Any, input: Any, other: Any, **kwargs):
     return NotImplemented
 
 
-_TORCH_DISPATCH_MC = {
+_TORCH_FUNCTION_IMPLEMENTATIONS_MC = {
     torch.abs: _torch_abs,
     torch.sin: _torch_sin,
     torch.cos: _torch_cos,
@@ -838,6 +843,8 @@ _TORCH_DISPATCH_MC = {
     torch.le: _torch_le,
     torch.ge: _torch_ge,
 }
+
+_TORCH_DISPATCH_MC = _TORCH_FUNCTION_IMPLEMENTATIONS_MC
 
 
 def _require_mc(x: Any) -> McCormickTensor:

@@ -5,16 +5,21 @@ import math
 
 from typing import Any, Dict, Callable,Tuple
 
-_TORCH_DISPATCH: Dict[Callable[..., Any], Callable[..., Any]] = {}
+_TORCH_FUNCTION_IMPLEMENTATIONS: Dict[Callable[..., Any], Callable[..., Any]] = {}
 
-def implements(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator to register an IntervalTensor implementation for a torch function."""
+def register_torch_function_impl(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Register one torch overload implementation for IntervalTensor/IntervalBool."""
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-        _TORCH_DISPATCH[torch_func] = fn
+        _TORCH_FUNCTION_IMPLEMENTATIONS[torch_func] = fn
         return fn
 
     return decorator
+
+
+# Backward-compatible aliases for older internal names.
+_TORCH_DISPATCH = _TORCH_FUNCTION_IMPLEMENTATIONS
+implements = register_torch_function_impl
 
 
 class IntervalBool:
@@ -75,7 +80,7 @@ class IntervalBool:
         if "out" in kwargs and kwargs["out"] is not None:
             return NotImplemented
 
-        impl = _TORCH_DISPATCH.get(func)
+        impl = _TORCH_FUNCTION_IMPLEMENTATIONS.get(func)
         if impl is None:
             return NotImplemented
         return impl(*args, **kwargs)
@@ -168,7 +173,7 @@ class IntervalTensor:
         if "out" in kwargs and kwargs["out"] is not None:
             return NotImplemented
 
-        impl = _TORCH_DISPATCH.get(func)
+        impl = _TORCH_FUNCTION_IMPLEMENTATIONS.get(func)
         if impl is None:
             return NotImplemented
         return impl(*args, **kwargs)
