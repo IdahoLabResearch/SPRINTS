@@ -511,6 +511,8 @@ class IntervalTensor:
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = self._as_tensor_like(other, self.lower)
+            if t.shape != self.lower.shape:
+                t = torch.broadcast_to(t, self.lower.shape)
             rlo, rhi = self._reciprocal_interval(t, t)
             return self * IntervalTensor(rlo, rhi, piecewise_mask=self.piecewise_mask)
         return NotImplemented
@@ -521,8 +523,10 @@ class IntervalTensor:
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = self._as_tensor_like(other, self.lower)
+            if t.shape != self.lower.shape:
+                t = torch.broadcast_to(t, self.lower.shape)
             rlo, rhi = self._reciprocal_interval(t, t)
-            return torch.floor(self * IntervalTensor(rlo, rhi))
+            return torch.floor(self * IntervalTensor(rlo, rhi, piecewise_mask=self.piecewise_mask))
         return NotImplemented
 
     def __rtruediv__(self, other):

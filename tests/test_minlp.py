@@ -1,4 +1,8 @@
+import ast
+import inspect
+import math
 import os
+import textwrap
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl-cache")
 os.environ.setdefault("KMP_USE_SHM", "0")
@@ -8,13 +12,127 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import pytest
 import torch
+from pyomo.environ import value as pyomo_value
 
 import MINLP as minlp_module
 from MINLP import optimize
+from chimera_mgw_c8_507_onc8_01 import (
+    BEST_PRIMAL_OBJECTIVE as CHIMERA_01_BEST_PRIMAL_OBJECTIVE,
+    build_problem_setup as build_chimera_01_problem_setup,
+)
+from chimera_mgw_c8_507_onc8_02 import (
+    BEST_PRIMAL_OBJECTIVE as CHIMERA_02_BEST_PRIMAL_OBJECTIVE,
+    build_problem_setup as build_chimera_02_problem_setup,
+)
+from flay02m import (
+    KNOWN_BEST_OBJECTIVE as FLAY02M_KNOWN_BEST_OBJECTIVE,
+    build_problem_setup as build_flay02m_problem_setup,
+    flay02m_reconstruct_full_point,
+)
 from interval_analysis import IntervalTensor
+from moon_landing import build_problem_setup as build_moon_landing_problem_setup
 from nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
+from utils import compute_interval_lower_bounds
 
 torch.set_default_dtype(torch.float64)
+
+
+def _reference_uniform_split_once(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    integer_mask: torch.Tensor,
+    split_points: int,
+    epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    child_count = max(int(split_points), 1) + 1
+    dim = lower.shape[1]
+    keep_lower: list[list[float]] = []
+    keep_upper: list[list[float]] = []
+    child_lower: list[list[float]] = []
+    child_upper: list[list[float]] = []
+    integer_flags = integer_mask.tolist()
+
+    for box_lower_tensor, box_upper_tensor in zip(lower, upper):
+        box_lower = [float(value) for value in box_lower_tensor.tolist()]
+        box_upper = [float(value) for value in box_upper_tensor.tolist()]
+        widths = [hi - lo for lo, hi in zip(box_lower, box_upper)]
+        branchable = [
+            (is_integer and width >= 1.0) or ((not is_integer) and width > float(epsilon))
+            for width, is_integer in zip(widths, integer_flags)
+        ]
+        if not any(branchable):
+            keep_lower.append(box_lower)
+            keep_upper.append(box_upper)
+            continue
+
+        split_dim = max(
+            range(dim),
+            key=lambda idx: widths[idx] if branchable[idx] else float("-inf"),
+        )
+        lo = box_lower[split_dim]
+        hi = box_upper[split_dim]
+        if integer_flags[split_dim]:
+            integer_count = max(hi - lo + 1.0, 0.0)
+            segment_bounds = [
+                (
+                    lo + math.floor(integer_count * code / child_count),
+                    lo + math.floor(integer_count * (code + 1.0) / child_count) - 1.0,
+                )
+                for code in range(child_count)
+            ]
+        else:
+            segment_width = (hi - lo) / child_count
+            segment_bounds = [
+                (
+                    lo + segment_width * code,
+                    lo + segment_width * (code + 1.0),
+                )
+                for code in range(child_count)
+            ]
+
+        for seg_lo, seg_hi in segment_bounds:
+            next_lower = list(box_lower)
+            next_upper = list(box_upper)
+            next_lower[split_dim] = seg_lo
+            next_upper[split_dim] = seg_hi
+            child_lower.append(next_lower)
+            child_upper.append(next_upper)
+
+    def _as_tensor(rows: list[list[float]]) -> torch.Tensor:
+        if not rows:
+            return torch.empty((0, dim), dtype=lower.dtype, device=lower.device)
+        return torch.tensor(rows, dtype=lower.dtype, device=lower.device)
+
+    return (
+        _as_tensor(keep_lower + child_lower),
+        _as_tensor(keep_upper + child_upper),
+    )
+
+
+def _reference_uniform_split_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    integer_mask: torch.Tensor,
+    n: int,
+    split_points: int,
+    epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    child_lower = lower
+    child_upper = upper
+    for _ in range(max(int(n), 0)):
+        next_lower, next_upper = _reference_uniform_split_once(
+            child_lower,
+            child_upper,
+            integer_mask=integer_mask,
+            split_points=split_points,
+            epsilon=epsilon,
+        )
+        if next_lower.shape == child_lower.shape and next_upper.shape == child_upper.shape:
+            break
+        child_lower, child_upper = next_lower, next_upper
+    return child_lower, child_upper
 
 
 @pytest.mark.parametrize("bound_method", ["interval", "mccormick"])
@@ -55,6 +173,81 @@ def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem
     assert info["log_every"] == 0
     assert info["frontier_variable_spans"].shape == (1,)
     assert info["max_box_width"].item() >= 0.0
+    if bound_method == "mccormick":
+        assert info["mc_backend"] == "auto"
+        assert info["mc_stats"] is not None
+        assert info["mc_stats"]["compiled_attempts"] >= 1
+
+
+def test_minlp_prunes_selected_boxes_before_sampling(monkeypatch):
+    sampled_box_counts: list[int] = []
+    prune_calls = {"count": 0}
+
+    def fake_build_domain_pruner(**kwargs):
+        def _pruner(lower, upper):
+            prune_calls["count"] += 1
+            keep_mask = torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
+            if prune_calls["count"] == 3 and len(lower) > 1:
+                keep_mask[1:] = False
+            return lower[keep_mask], upper[keep_mask], keep_mask
+
+        return _pruner
+
+    def fake_select_local_min_candidate(selected_lower, selected_upper, **kwargs):
+        sampled_box_counts.append(int(selected_lower.shape[0]))
+        return -1
+
+    def fake_expand_selected_boxes(selected_lower, selected_upper, selected_bounds, **kwargs):
+        dim = selected_lower.shape[1]
+        dtype = kwargs["dtype"]
+        device = kwargs["device"]
+        empty_boxes = torch.empty((0, dim), dtype=dtype, device=device)
+        empty_bounds = torch.empty((0,), dtype=dtype, device=device)
+        return (
+            empty_boxes,
+            empty_boxes,
+            empty_bounds,
+            empty_boxes,
+            empty_boxes,
+            empty_bounds,
+        )
+
+    monkeypatch.setattr(minlp_module, "build_domain_pruner", fake_build_domain_pruner)
+    monkeypatch.setattr(
+        minlp_module,
+        "_select_local_min_candidate",
+        fake_select_local_min_candidate,
+    )
+    monkeypatch.setattr(
+        minlp_module,
+        "_expand_selected_boxes",
+        fake_expand_selected_boxes,
+    )
+
+    def objective(x):
+        return (x[0] - 1.0) ** 2 + (x[1] - 2.0) ** 2
+
+    domain = IntervalTensor(
+        torch.tensor([0.0, 0.0], dtype=torch.float64),
+        torch.tensor([4.0, 4.0], dtype=torch.float64),
+    )
+
+    optimize(
+        domain,
+        objective,
+        constraints=None,
+        grad_fn=objective,
+        epsilon=1e-6,
+        split_dimensions=1,
+        initial_split_dimensions=1,
+        top_k_boxes=2,
+        npoints=16,
+        log_every=0,
+        max_iterations=1,
+    )
+
+    assert prune_calls["count"] >= 3
+    assert sampled_box_counts == [1]
 
 
 def test_minlp_uniform_split_points_create_multiple_mixed_children():
@@ -83,6 +276,106 @@ def test_minlp_uniform_split_points_create_multiple_mixed_children():
     assert child_upper.shape == (3, 2)
     assert torch.equal(child_lower[:, 0], torch.tensor([0.0, 2.0, 4.0], dtype=torch.float64))
     assert torch.equal(child_upper[:, 0], torch.tensor([1.0, 3.0, 5.0], dtype=torch.float64))
+
+
+def test_split_once_mixed_uniform_split_points_matches_reference_for_batched_boxes():
+    lower = torch.tensor(
+        [
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [2.0, 1.0],
+            [4.0, 0.0],
+        ],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [
+            [5.0, 3.0],
+            [2.0, 8.0],
+            [7.0, 5.0],
+            [4.0, 0.25],
+        ],
+        dtype=torch.float64,
+    )
+    integer_mask = torch.tensor([True, False], dtype=torch.bool)
+    epsilon = 0.5
+
+    child_lower, child_upper = minlp_module._split_once_mixed(
+        lower,
+        upper,
+        integer_mask=integer_mask,
+        strategy="uniform",
+        split_points=2,
+        grad_fn=None,
+        epsilon=epsilon,
+    )
+    ref_lower, ref_upper = _reference_uniform_split_once(
+        lower,
+        upper,
+        integer_mask=integer_mask,
+        split_points=2,
+        epsilon=epsilon,
+    )
+
+    assert torch.allclose(child_lower, ref_lower)
+    assert torch.allclose(child_upper, ref_upper)
+
+
+def test_split_boxes_mixed_uniform_split_points_match_reference_across_rounds():
+    lower = torch.tensor(
+        [
+            [0.0, 0.0],
+            [5.0, 2.0],
+        ],
+        dtype=torch.float64,
+    )
+    upper = torch.tensor(
+        [
+            [26.0, 18.0],
+            [23.0, 14.0],
+        ],
+        dtype=torch.float64,
+    )
+    integer_mask = torch.tensor([True, False], dtype=torch.bool)
+    epsilon = 1e-9
+
+    child_lower, child_upper = minlp_module._split_boxes_mixed(
+        lower,
+        upper,
+        integer_mask=integer_mask,
+        n=2,
+        strategy="uniform",
+        split_points=2,
+        grad_fn=None,
+        epsilon=epsilon,
+    )
+    ref_lower, ref_upper = _reference_uniform_split_boxes(
+        lower,
+        upper,
+        integer_mask=integer_mask,
+        n=2,
+        split_points=2,
+        epsilon=epsilon,
+    )
+
+    assert torch.allclose(child_lower, ref_lower)
+    assert torch.allclose(child_upper, ref_upper)
+
+
+def test_uniform_split_implementation_has_no_explicit_python_loops():
+    functions = (
+        minlp_module._split_integer_uniform_segments,
+        minlp_module._split_continuous_uniform_segments,
+        minlp_module._split_once_mixed,
+    )
+
+    for function in functions:
+        source = textwrap.dedent(inspect.getsource(function))
+        tree = ast.parse(source)
+        assert not any(
+            isinstance(node, (ast.For, ast.While, ast.AsyncFor))
+            for node in ast.walk(tree)
+        ), function.__name__
 
 
 def test_minlp_golden_split_points_must_equal_one():
@@ -278,3 +571,74 @@ def test_nvs20_smoke_supports_both_bound_methods(bound_method):
         )
         assert torch.max(problem["constraints"](point)).item() <= 1e-8
         assert lower_bound.item() <= value.item() + 1e-8
+
+
+def test_flay02m_reduced_model_preserves_known_solution():
+    problem = build_flay02m_problem_setup()
+    known_point = problem["known_solution"]
+    known_value = problem["interval_cost"](known_point)
+    known_constraints = problem["constraints"](known_point)
+    known_full = problem["known_full_solution"]
+    reconstructed = flay02m_reconstruct_full_point(known_point)
+
+    assert known_point.shape == (13,)
+    assert known_full.shape == (14,)
+    assert known_value.item() == pytest.approx(FLAY02M_KNOWN_BEST_OBJECTIVE, rel=0.0, abs=1e-8)
+    assert torch.max(known_constraints).item() <= 1e-10
+    assert torch.allclose(reconstructed, known_full)
+    assert reconstructed[10:14].sum().item() == pytest.approx(1.0, abs=1e-12)
+
+
+def test_moon_landing_reference_point_matches_published_interval_and_interval_bounds_work():
+    problem = build_moon_landing_problem_setup()
+    known_point = problem["known_solution"]
+    known_value = problem["interval_cost"](known_point)
+    known_constraints = problem["constraints"](known_point)
+
+    lower = problem["domain"].lower.unsqueeze(0)
+    upper = problem["domain"].upper.unsqueeze(0)
+    lower_bounds = compute_interval_lower_bounds(
+        lower,
+        upper,
+        problem["interval_cost"],
+    )
+
+    published_lower, published_upper = problem["known_objective_interval"]
+    assert known_point.shape == (13,)
+    assert published_lower <= known_value.item() <= published_upper
+    assert torch.max(known_constraints).item() <= 1e-5
+    assert lower_bounds.shape == (1,)
+    assert torch.isfinite(lower_bounds).all()
+    assert lower_bounds.item() <= known_value.item()
+
+
+def test_chimera_mgw_c8_507_onc8_01_reference_solution_matches_best_primal_and_pyomo():
+    problem = build_chimera_01_problem_setup()
+    known_point = problem["known_solution"]
+    known_value = problem["interval_cost"](known_point)
+    pyomo_model = problem["pyomo_model_builder"]()
+
+    for idx, entry in enumerate(known_point.tolist()):
+        pyomo_model.b[idx].set_value(float(entry))
+
+    assert known_point.shape == (508,)
+    assert torch.all((known_point == 0.0) | (known_point == 1.0))
+    assert problem["constraints"] is None
+    assert known_value.item() == pytest.approx(-CHIMERA_01_BEST_PRIMAL_OBJECTIVE, rel=0.0, abs=1e-12)
+    assert pyomo_value(pyomo_model.obj) == pytest.approx(CHIMERA_01_BEST_PRIMAL_OBJECTIVE, rel=0.0, abs=1e-12)
+
+
+def test_chimera_mgw_c8_507_onc8_02_reference_solution_matches_best_primal_and_pyomo():
+    problem = build_chimera_02_problem_setup()
+    known_point = problem["known_solution"]
+    known_value = problem["interval_cost"](known_point)
+    pyomo_model = problem["pyomo_model_builder"]()
+
+    for idx, entry in enumerate(known_point.tolist()):
+        pyomo_model.b[idx].set_value(float(entry))
+
+    assert known_point.shape == (508,)
+    assert torch.all((known_point == 0.0) | (known_point == 1.0))
+    assert problem["constraints"] is None
+    assert known_value.item() == pytest.approx(-CHIMERA_02_BEST_PRIMAL_OBJECTIVE, rel=0.0, abs=1e-12)
+    assert pyomo_value(pyomo_model.obj) == pytest.approx(CHIMERA_02_BEST_PRIMAL_OBJECTIVE, rel=0.0, abs=1e-12)

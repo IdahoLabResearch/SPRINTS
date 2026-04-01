@@ -8,8 +8,12 @@ import main as main_module
 import pytest
 import torch
 from interval_analysis.interval_tensor import IntervalBool, IntervalTensor
-from mccormick.mccormick import create_mc_tuple
-from mccormick.mccormick import McCormickTensor
+from mccormick.mccormick import (
+    McCormickTensor,
+    compile_mccormick_program,
+    create_mc_tuple,
+    evaluate_compiled_mccormick_cuts,
+)
 import optimizer.optimization_loop as optimization_loop_module
 from optimizer.optimization_loop import optimize
 import sympy as sp
@@ -1137,6 +1141,85 @@ def test_compute_mc_lower_bounds_is_deterministic():
     )
 
     assert torch.allclose(first_bounds, second_bounds)
+
+
+def test_compiled_mc_lower_bounds_match_legacy_on_supported_objective():
+    lower = torch.tensor([[0.0, 0.0], [0.1, 0.2]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 0.5], [0.8, 0.9]], dtype=torch.float64)
+
+    def interval_cost(values):
+        return (values[0] - 1.0) ** 2 + values[0] * values[1] + torch.exp(values[1])
+
+    program = compile_mccormick_program(interval_cost, dim=2)
+
+    assert program.supported
+    legacy_bounds = compute_mc_lower_bounds(
+        lower,
+        upper,
+        interval_cost,
+        mc_backend="legacy",
+    )
+    compiled_bounds = compute_mc_lower_bounds(
+        lower,
+        upper,
+        interval_cost,
+        mc_artifacts=program,
+        mc_backend="compiled",
+    )
+
+    assert torch.allclose(compiled_bounds, legacy_bounds)
+
+
+def test_compiled_mc_auto_backend_falls_back_to_legacy_for_where_objective():
+    lower = torch.tensor([[-1.0, -1.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    def interval_cost(values):
+        return torch.where(torch.gt(values[0], 0), values[0], values[1])
+
+    program = compile_mccormick_program(interval_cost, dim=2)
+
+    assert not program.supported
+    auto_bounds = compute_mc_lower_bounds(
+        lower,
+        upper,
+        interval_cost,
+        mc_backend="auto",
+    )
+    legacy_bounds = compute_mc_lower_bounds(
+        lower,
+        upper,
+        interval_cost,
+        mc_backend="legacy",
+    )
+
+    assert torch.allclose(auto_bounds, legacy_bounds)
+
+
+def test_compiled_mc_integer_term_collapse_stays_certified_on_mixed_box():
+    lower = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
+    upper = torch.tensor([[2.0, 3.0]], dtype=torch.float64)
+
+    def interval_cost(values):
+        return values[0] * values[1] + (values[0] - 0.5) ** 2
+
+    program = compile_mccormick_program(
+        interval_cost,
+        dim=2,
+        continuous_indices=(0,),
+    )
+    bundle = evaluate_compiled_mccormick_cuts(
+        program,
+        lower,
+        upper,
+    )
+
+    assert bundle.cut_a.shape == (1, 1, 1)
+    xs = torch.linspace(0.0, 2.0, steps=33, dtype=torch.float64)
+    cut_values = bundle.cut_a[0, 0, 0] * xs + bundle.cut_b[0, 0]
+    for integer_value in (1.0, 2.0, 3.0):
+        true_values = xs * integer_value + (xs - 0.5) ** 2
+        assert torch.all(cut_values <= true_values + 1e-12)
 
 
 def test_piecewise_symbolic_objective_uses_scalar_mc_path_without_interval_fallback(monkeypatch):

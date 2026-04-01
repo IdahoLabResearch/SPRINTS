@@ -1,13 +1,20 @@
 """Shared numerical utilities for interval and constrained optimization."""
 
 import math
+import time
 from functools import lru_cache, partial, reduce
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 import sympy as sp
 import torch
 from interval_analysis import IntervalTensor
-from mccormick.mccormick import McCormickTensor, create_mc_tuple
+from mccormick.mccormick import (
+    CompiledMcCormickProgram,
+    McCormickTensor,
+    compile_mccormick_program,
+    create_mc_tuple,
+    evaluate_compiled_mccormick_cuts,
+)
 from torch.optim.optimizer import Optimizer
 
 
@@ -1600,7 +1607,52 @@ def _sanitize_mc_candidate_bounds(
     return torch.maximum(safe_bounds, fallback_lb)
 
 
-def compute_mc_lower_bounds(
+def _normalize_index_tuple(
+    indices: Sequence[int] | torch.Tensor | None,
+    *,
+    dim: int,
+) -> tuple[int, ...]:
+    if indices is None:
+        return ()
+    if isinstance(indices, torch.Tensor):
+        tensor = indices.reshape(-1)
+        if tensor.dtype == torch.bool:
+            if tensor.numel() != dim:
+                raise ValueError(
+                    f"Boolean index mask must have length {dim}, got {tensor.numel()}."
+                )
+            return tuple(torch.nonzero(tensor, as_tuple=False).flatten().tolist())
+        raw = tensor.to(dtype=torch.long).tolist()
+    else:
+        raw = list(indices)
+        if len(raw) == dim and all(isinstance(value, bool) for value in raw):
+            return tuple(index for index, flag in enumerate(raw) if flag)
+
+    if len(raw) == 0:
+        return ()
+    normalized = tuple(sorted({int(index) for index in raw}))
+    if normalized[0] < 0 or normalized[-1] >= dim:
+        raise ValueError(
+            f"indices must lie in [0, {dim - 1}] for dim={dim}, got {normalized}"
+        )
+    return normalized
+
+
+def _complement_indices(dim: int, indices: Sequence[int]) -> tuple[int, ...]:
+    active = set(int(index) for index in indices)
+    return tuple(index for index in range(dim) if index not in active)
+
+
+def _update_mc_stats(mc_stats: dict[str, Any] | None, key: str, value: Any = 1) -> None:
+    if mc_stats is None:
+        return
+    if isinstance(value, (int, float)) and key in mc_stats and isinstance(mc_stats[key], (int, float)):
+        mc_stats[key] += value
+        return
+    mc_stats[key] = value
+
+
+def _compute_legacy_mc_lower_bounds(
     lower: torch.Tensor,
     upper: torch.Tensor,
     interval_cost: Callable,
@@ -1627,6 +1679,110 @@ def compute_mc_lower_bounds(
     )
 
 
+def compute_compiled_mc_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    *,
+    mc_artifacts: CompiledMcCormickProgram | None = None,
+    integer_indices: Sequence[int] | torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute compiled batched McCormick lower bounds for one objective."""
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device)
+
+    dim = lower.shape[1]
+    integer_tuple = _normalize_index_tuple(integer_indices, dim=dim)
+    continuous_indices = _complement_indices(dim, integer_tuple)
+    program = mc_artifacts
+    if program is None:
+        program = compile_mccormick_program(
+            interval_cost,
+            dim=dim,
+            continuous_indices=continuous_indices,
+        )
+    if not isinstance(program, CompiledMcCormickProgram):
+        raise TypeError(
+            f"mc_artifacts must be a CompiledMcCormickProgram or None, got {type(program)!r}."
+        )
+    if program.continuous_indices != continuous_indices:
+        raise ValueError(
+            "Compiled McCormick program continuous_indices do not match the current integer_indices."
+        )
+    if not program.supported:
+        raise NotImplementedError(
+            program.unsupported_reason or "Compiled McCormick program is unsupported."
+        )
+
+    bundle = evaluate_compiled_mccormick_cuts(
+        program,
+        lower,
+        upper,
+    )
+    fallback = bundle.interval_lower.unsqueeze(1).expand_as(bundle.candidate_lower)
+    safe_candidate = _sanitize_mc_candidate_bounds(
+        bundle.cut_a,
+        bundle.cut_b,
+        bundle.candidate_lower,
+        fallback,
+    )
+    return safe_candidate.max(dim=1).values
+
+
+def compute_mc_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    *,
+    mc_artifacts: CompiledMcCormickProgram | None = None,
+    mc_backend: str = "auto",
+    integer_indices: Sequence[int] | torch.Tensor | None = None,
+    mc_stats: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Compute scalar certified McCormick lower bounds with compiled fallback logic."""
+    backend = mc_backend.lower()
+    if backend not in {"auto", "compiled", "legacy"}:
+        raise ValueError(
+            f"Unsupported mc_backend {mc_backend!r}. Expected 'auto', 'compiled', or 'legacy'."
+        )
+
+    if backend != "legacy":
+        start = time.perf_counter()
+        _update_mc_stats(mc_stats, "compiled_attempts")
+        try:
+            compiled_bounds = compute_compiled_mc_lower_bounds(
+                lower,
+                upper,
+                interval_cost,
+                mc_artifacts=mc_artifacts,
+                integer_indices=integer_indices,
+            )
+        except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
+            elapsed = time.perf_counter() - start
+            _update_mc_stats(mc_stats, "compiled_failures")
+            _update_mc_stats(mc_stats, "compiled_time_seconds", elapsed)
+            _update_mc_stats(mc_stats, "last_compiled_failure", f"{type(exc).__name__}: {exc}")
+            if backend == "compiled":
+                raise
+        else:
+            elapsed = time.perf_counter() - start
+            _update_mc_stats(mc_stats, "compiled_successes")
+            _update_mc_stats(mc_stats, "compiled_time_seconds", elapsed)
+            _update_mc_stats(mc_stats, "backend", "compiled")
+            return compiled_bounds
+
+    start = time.perf_counter()
+    legacy_bounds = _compute_legacy_mc_lower_bounds(
+        lower,
+        upper,
+        interval_cost,
+    )
+    _update_mc_stats(mc_stats, "legacy_calls")
+    _update_mc_stats(mc_stats, "legacy_time_seconds", time.perf_counter() - start)
+    _update_mc_stats(mc_stats, "backend", "legacy")
+    return legacy_bounds
+
+
 def compute_interval_lower_bounds(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1644,15 +1800,59 @@ def compute_interval_lower_bounds(
 def build_lower_bound_fn(
     interval_cost: Callable,
     bound_method: str = "mccormick",
+    *,
+    mc_artifacts: CompiledMcCormickProgram | None = None,
+    mc_backend: str = "auto",
+    integer_indices: Sequence[int] | torch.Tensor | None = None,
+    mc_stats: dict[str, Any] | None = None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Create one reusable lower-bound callable for the optimization loop."""
     if bound_method == "interval":
         return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
     if bound_method == "mccormick":
-        return partial(
-            compute_mc_lower_bounds,
-            interval_cost=interval_cost,
-        )
+        if (
+            mc_artifacts is None
+            and mc_backend == "auto"
+            and integer_indices is None
+            and mc_stats is None
+        ):
+            return partial(
+                compute_mc_lower_bounds,
+                interval_cost=interval_cost,
+            )
+
+        compiled_artifacts = mc_artifacts
+
+        def lower_bound_fn(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+            nonlocal compiled_artifacts
+            if (
+                compiled_artifacts is None
+                and mc_backend != "legacy"
+                and lower.ndim == 2
+                and lower.shape[1] > 0
+            ):
+                integer_tuple = _normalize_index_tuple(
+                    integer_indices,
+                    dim=lower.shape[1],
+                )
+                compiled_artifacts = compile_mccormick_program(
+                    interval_cost,
+                    dim=lower.shape[1],
+                    continuous_indices=_complement_indices(lower.shape[1], integer_tuple),
+                )
+            return compute_mc_lower_bounds(
+                lower,
+                upper,
+                interval_cost,
+                mc_artifacts=compiled_artifacts,
+                mc_backend=mc_backend,
+                integer_indices=integer_indices,
+                mc_stats=mc_stats,
+            )
+
+        lower_bound_fn.mc_stats = mc_stats
+        lower_bound_fn.mc_backend = mc_backend
+        return lower_bound_fn
     raise ValueError(
         f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
     )

@@ -54,19 +54,19 @@ EPSILON = 1e-3
 MAX_CONSTRAINT_VIOLATION = 0
 BOUND_METHOD = "interval"
 RELATIVE_GAP_TOLERANCE = EPSILON
-BOX_WIDTH_TOLERANCE = 1e-2
+BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
-INITIAL_SPLIT_DIMENSIONS = 16
-SPLIT_DIMENSIONS = 6
+INITIAL_SPLIT_DIMENSIONS = 17
+SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 10000
-NPOINTS = 10000
+NPOINTS = 1000
 MAX_ITERATIONS = 200000
 SAMPLING_BATCH_TARGET_BYTES = 0
-LOG_EVERY = 25
+LOG_EVERY = 0
 LOG_FULL_VARIABLE_SPANS = False
 
 OBJECTIVE_LINEAR_COEFFS = (
@@ -716,6 +716,10 @@ def _format_frontier_ranges(
     return "\n".join(rows)
 
 
+def _relative_difference_from_known_bound(reference_value: float, known_value: float) -> float:
+    return abs(reference_value - known_value) / max(abs(known_value), 1.0)
+
+
 def main():
     """Run the benchmark and report the solver's status."""
     args = parse_args()
@@ -762,6 +766,22 @@ def main():
         return_lower_bound=True,
         return_info=True,
     )
+
+    relative_difference = (
+        float("inf")
+        if isinstance(point, int)
+        else _relative_difference_from_known_bound(value.item(), problem["known_objective"])
+    )
+    incumbent_text = "inf" if isinstance(point, int) else f"{value.item():.15f}"
+
+    print("\ntermination summary")
+    print(f"  iterations: {info['iterations']}")
+    print(f"  relative difference from known bound: {relative_difference:.6e}")
+    print(f"  number of domains explored: {info['total_domains_analyzed']}")
+    print(f"  number of frontier domains: {info['active_boxes']}")
+    print(f"  time (s): {info['optimization_time_seconds']:.6f}")
+    print(f"  incumbent: {incumbent_text}")
+    print(f"  certified: {info['certified']}")
 
     print("\nsolver result")
     print(f"  bound method: {info['bound_method']}")
@@ -820,11 +840,11 @@ def main():
         )
     ).item()
 
-    print(f"  incumbent objective: {value.item():.15f}")
+    print(f"  incumbent objective: {incumbent_text}")
     print(f"  lower bound: {lower_bound.item():.15f}")
     print(
-        "  objective gap vs MINLPLib best known: "
-        f"{(value.item() - problem['known_objective']):.6e}"
+        "  relative difference from known bound: "
+        f"{relative_difference:.6e}"
     )
     print(
         "  max constraint value (should be <= 0): "

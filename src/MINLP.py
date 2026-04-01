@@ -170,17 +170,27 @@ def _filter_by_interval_constraints(
     *,
     constraints: Callable | None,
     max_constraint_violation: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_keep_mask: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Drop boxes that are interval-certifiably infeasible for `g(x) <= 0`."""
     if len(lower) == 0 or constraints is None:
+        if return_keep_mask:
+            keep_mask = torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
+            return lower, upper, keep_mask
         return lower, upper
 
     try:
         values = constraints(create_tensor_tuple(lower, upper))
     except (AttributeError, NotImplementedError, TypeError):
+        if return_keep_mask:
+            keep_mask = torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
+            return lower, upper, keep_mask
         return lower, upper
 
     if values is None:
+        if return_keep_mask:
+            keep_mask = torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
+            return lower, upper, keep_mask
         return lower, upper
 
     lowered = _constraint_lower_matrix(values, num_boxes=lower.shape[0])
@@ -190,7 +200,11 @@ def _filter_by_interval_constraints(
         device=lowered.device,
     )
     keep_mask = torch.all(lowered <= tol, dim=0)
-    return lower[keep_mask], upper[keep_mask]
+    kept_lower = lower[keep_mask]
+    kept_upper = upper[keep_mask]
+    if return_keep_mask:
+        return kept_lower, kept_upper, keep_mask
+    return kept_lower, kept_upper
 
 
 def _expand_small_integer_boxes(
@@ -277,8 +291,10 @@ def _filter_box_batch(
     constraints: Callable | None,
     domain_pruner: Callable | None,
     max_constraint_violation: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_keep_mask: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply the MINLP-safe box filters used everywhere in the loop."""
+    original_count = lower.shape[0]
     lower, upper, feasible_mask = _canonicalize_integer_bounds(
         lower,
         upper,
@@ -287,13 +303,43 @@ def _filter_box_batch(
     lower = lower[feasible_mask]
     upper = upper[feasible_mask]
     if SMALL_INTEGER_ENUMERATION_WIDTH >= 1:
+        if return_keep_mask:
+            raise RuntimeError(
+                "return_keep_mask=True is unsupported when small integer enumeration is enabled."
+            )
         lower, upper = _expand_small_integer_boxes(
             lower,
             upper,
             integer_mask=integer_mask,
         )
     if domain_pruner is not None:
-        return domain_pruner(lower, upper)
+        pruned = domain_pruner(lower, upper)
+        if not isinstance(pruned, tuple) or len(pruned) not in (2, 3):
+            raise RuntimeError("Domain pruner must return (lower, upper) or (lower, upper, keep_mask).")
+        if return_keep_mask:
+            if len(pruned) != 3:
+                raise RuntimeError(
+                    "return_keep_mask=True requires a domain pruner that returns keep_mask."
+                )
+            kept_lower, kept_upper, inner_keep_mask = pruned
+            keep_mask = torch.zeros((original_count,), dtype=torch.bool, device=lower.device)
+            keep_mask[feasible_mask] = inner_keep_mask
+            return kept_lower, kept_upper, keep_mask
+        if len(pruned) == 3:
+            kept_lower, kept_upper, _ = pruned
+            return kept_lower, kept_upper
+        return pruned
+    if return_keep_mask:
+        kept_lower, kept_upper, inner_keep_mask = _filter_by_interval_constraints(
+            lower,
+            upper,
+            constraints=constraints,
+            max_constraint_violation=max_constraint_violation,
+            return_keep_mask=True,
+        )
+        keep_mask = torch.zeros((original_count,), dtype=torch.bool, device=lower.device)
+        keep_mask[feasible_mask] = inner_keep_mask
+        return kept_lower, kept_upper, keep_mask
     return _filter_by_interval_constraints(
         lower,
         upper,
@@ -344,7 +390,7 @@ def _boxes_splittable(
 
 def _continuous_cut(lower: torch.Tensor, upper: torch.Tensor, *, strategy: str) -> torch.Tensor:
     """Return the continuous split point for one box column."""
-    if strategy == "uniform":
+    if strategy in ("uniform", "smear"):
         return (lower + upper) / 2.0
     if strategy == "golden":
         tau = torch.tensor(
@@ -354,7 +400,7 @@ def _continuous_cut(lower: torch.Tensor, upper: torch.Tensor, *, strategy: str) 
         )
         return lower + tau * (upper - lower)
     raise ValueError(
-        f"Unsupported split strategy {strategy!r}. Expected 'golden' or 'uniform'."
+        f"Unsupported split strategy {strategy!r}. Expected 'golden', 'uniform', or 'smear'."
     )
 
 
@@ -366,7 +412,7 @@ def _resolve_split_points(
 ) -> int:
     """Validate split-point settings for the requested strategy."""
     resolved = max(int(split_points), 1)
-    if strategy == "uniform":
+    if strategy in ("uniform", "smear"):
         return resolved
     if strategy == "golden":
         if resolved != 1:
@@ -375,8 +421,65 @@ def _resolve_split_points(
             )
         return resolved
     raise ValueError(
-        f"Unsupported split strategy {strategy!r}. Expected 'golden' or 'uniform'."
+        f"Unsupported split strategy {strategy!r}. Expected 'golden', 'uniform', or 'smear'."
     )
+
+
+def _gradient_smear_scores(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    grad_fn: Callable | None,
+) -> torch.Tensor | None:
+    """Compute batched smear scores `width * max(|grad|)` for active boxes.
+
+    This is the standard smear-branching idea adapted to the current GPU-friendly
+    tensor layout: estimate how much the objective can vary over each coordinate
+    by combining interval width with interval gradient magnitude.
+    """
+    if grad_fn is None or len(lower) == 0:
+        return None
+
+    try:
+        grad_values = grad_fn(*create_tensor_tuple(lower, upper))
+    except (AttributeError, NotImplementedError, TypeError, ValueError):
+        try:
+            grad_values = grad_fn(create_tensor_tuple(lower, upper))
+        except (AttributeError, NotImplementedError, TypeError, ValueError):
+            return None
+
+    if isinstance(grad_values, IntervalTensor):
+        grad_lower = grad_values.lower
+        grad_upper = grad_values.upper
+    elif isinstance(grad_values, torch.Tensor):
+        grad_lower = grad_values
+        grad_upper = grad_values
+    elif isinstance(grad_values, (tuple, list)) and len(grad_values) > 0:
+        stacked = stack_constraint_values(tuple(grad_values), like=lower)
+        if isinstance(stacked, IntervalTensor):
+            grad_lower = stacked.lower
+            grad_upper = stacked.upper
+        else:
+            grad_lower = stacked
+            grad_upper = stacked
+    else:
+        return None
+
+    if grad_lower.ndim == 1:
+        grad_lower = grad_lower.reshape(-1, 1)
+        grad_upper = grad_upper.reshape(-1, 1)
+    if grad_lower.shape[0] == lower.shape[0] and grad_lower.shape[-1] != lower.shape[0]:
+        grad_lower = grad_lower.transpose(0, 1)
+        grad_upper = grad_upper.transpose(0, 1)
+    if grad_lower.shape[-1] != lower.shape[0]:
+        grad_lower = grad_lower.reshape(-1, lower.shape[0])
+        grad_upper = grad_upper.reshape(-1, lower.shape[0])
+
+    widths = (upper - lower).transpose(0, 1)
+    grad_magnitude = torch.maximum(torch.abs(grad_lower), torch.abs(grad_upper))
+    if grad_magnitude.shape != widths.shape:
+        return None
+    return (widths * grad_magnitude).transpose(0, 1)
 
 
 def _split_integer_uniform_segments(
@@ -419,9 +522,10 @@ def _split_once_mixed(
     integer_mask: torch.Tensor,
     strategy: str,
     split_points: int,
+    grad_fn: Callable | None,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Binary split each box along one branchable dimension."""
+    """Split each eligible box along one branchable dimension in one batched pass."""
     if len(lower) == 0:
         return lower, upper
 
@@ -434,7 +538,18 @@ def _split_once_mixed(
         return lower, upper
 
     neg_inf = torch.full_like(widths, float("-inf"))
-    split_scores = torch.where(branchable, widths, neg_inf)
+    if strategy == "smear":
+        smear_scores = _gradient_smear_scores(
+            lower,
+            upper,
+            grad_fn=grad_fn,
+        )
+        if smear_scores is not None:
+            split_scores = torch.where(branchable, smear_scores, neg_inf)
+        else:
+            split_scores = torch.where(branchable, widths, neg_inf)
+    else:
+        split_scores = torch.where(branchable, widths, neg_inf)
     split_dims = torch.argmax(split_scores, dim=1)
     can_split = branchable.gather(1, split_dims.unsqueeze(1)).squeeze(1)
     if not bool(can_split.any().item()):
@@ -465,23 +580,19 @@ def _split_once_mixed(
         child_upper[child_row_idx[left_mask], child_dim_idx[left_mask]] = repeated_cut[left_mask]
         child_lower[child_row_idx[right_mask], child_dim_idx[right_mask]] = repeated_cut[right_mask]
     else:
-        codes = torch.arange(child_count, dtype=lower.dtype, device=lower.device).unsqueeze(0)
-        lo_column = lo.unsqueeze(1)
-        hi_column = hi.unsqueeze(1)
-        is_integer = integer_mask[split_dim_idx].unsqueeze(1)
-
-        integer_count = (hi_column - lo_column + 1.0).clamp_min(0.0)
-        int_seg_lower = lo_column + torch.floor(integer_count * codes / child_count)
-        int_seg_upper = (
-            lo_column
-            + torch.floor(integer_count * (codes + 1.0) / child_count)
-            - 1.0
+        # Build all candidate child segments for the selected boxes at once,
+        # then choose the integer or continuous partition row-wise.
+        int_seg_lower, int_seg_upper = _split_integer_uniform_segments(
+            lo,
+            hi,
+            segments=child_count,
         )
-
-        segment_width = (hi_column - lo_column) / child_count
-        cont_seg_lower = lo_column + segment_width * codes
-        cont_seg_upper = cont_seg_lower + segment_width
-
+        cont_seg_lower, cont_seg_upper = _split_continuous_uniform_segments(
+            lo,
+            hi,
+            segments=child_count,
+        )
+        is_integer = integer_mask[split_dim_idx].unsqueeze(1)
         seg_lower = torch.where(is_integer, int_seg_lower, cont_seg_lower).reshape(-1)
         seg_upper = torch.where(is_integer, int_seg_upper, cont_seg_upper).reshape(-1)
         child_lower[child_row_idx, child_dim_idx] = seg_lower
@@ -502,6 +613,7 @@ def _split_boxes_mixed(
     n: int,
     strategy: str,
     split_points: int,
+    grad_fn: Callable | None,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply up to `n` rounds of one-dimension mixed splitting."""
@@ -515,6 +627,7 @@ def _split_boxes_mixed(
             integer_mask=integer_mask,
             strategy=strategy,
             split_points=split_points,
+            grad_fn=grad_fn,
             epsilon=epsilon,
         )
         if next_lower.shape == child_lower.shape and next_upper.shape == child_upper.shape:
@@ -738,10 +851,32 @@ def _compute_mccormick_lower_bounds_with_fallback(
             dtype=lower.dtype,
             device=lower.device,
         )
+        valid_mask = torch.isfinite(mc_bounds)
     except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError):
-        return interval_bounds
+        mc_bounds = interval_bounds.clone()
+        valid_mask = torch.zeros(len(lower), dtype=torch.bool, device=lower.device)
 
-    valid_mask = torch.isfinite(mc_bounds)
+    missing_mask = ~valid_mask
+    if bool(missing_mask.any().item()):
+        missing_indices = torch.nonzero(missing_mask, as_tuple=False).flatten()
+        for box_index in missing_indices.tolist():
+            try:
+                single_bounds = mc_lower_bound_fn(
+                    lower[box_index : box_index + 1],
+                    upper[box_index : box_index + 1],
+                )
+                single_bounds = _normalize_lower_bound_values(
+                    single_bounds,
+                    num_boxes=1,
+                    dtype=lower.dtype,
+                    device=lower.device,
+                )
+            except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError):
+                continue
+            if bool(torch.isfinite(single_bounds[0]).item()):
+                mc_bounds[box_index] = single_bounds[0]
+                valid_mask[box_index] = True
+
     merged_bounds = interval_bounds.clone()
     if bool(valid_mask.any().item()):
         merged_bounds[valid_mask] = torch.maximum(
@@ -755,8 +890,12 @@ def _build_minlp_lower_bound_fn(
     interval_cost: Callable,
     *,
     bound_method: str,
+    integer_indices: Sequence[int] | torch.Tensor | None = None,
+    mc_artifacts: object | None = None,
+    mc_backend: str = "auto",
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Create the MINLP lower-bound function used by the branch-and-bound loop."""
+    mc_stats: dict[str, object] | None = None
     interval_lower_bound_fn = build_lower_bound_fn(
         interval_cost,
         bound_method="interval",
@@ -764,9 +903,14 @@ def _build_minlp_lower_bound_fn(
     if bound_method == "interval":
         return interval_lower_bound_fn
     if bound_method == "mccormick":
+        mc_stats = {}
         mc_lower_bound_fn = build_lower_bound_fn(
             interval_cost,
             bound_method="mccormick",
+            mc_artifacts=mc_artifacts,
+            mc_backend=mc_backend,
+            integer_indices=integer_indices,
+            mc_stats=mc_stats,
         )
 
         def lower_bound_fn(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
@@ -777,6 +921,8 @@ def _build_minlp_lower_bound_fn(
                 mc_lower_bound_fn=mc_lower_bound_fn,
             )
 
+        lower_bound_fn.mc_stats = mc_stats
+        lower_bound_fn.mc_backend = mc_backend
         return lower_bound_fn
     raise ValueError(
         f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
@@ -1017,6 +1163,7 @@ def _split_root_boxes(
     initial_split_dimensions: int,
     initial_split_strategy: str,
     initial_split_points: int,
+    grad_fn: Callable | None,
     epsilon: float,
     constraints: Callable | None,
     domain_pruner: Callable | None,
@@ -1033,6 +1180,7 @@ def _split_root_boxes(
         n=initial_split_dimensions,
         strategy=initial_split_strategy,
         split_points=initial_split_points,
+        grad_fn=grad_fn,
         epsilon=epsilon,
     )
     return _filter_box_batch(
@@ -1054,6 +1202,7 @@ def _expand_selected_boxes(
     split_dimensions: int,
     split_strategy: str,
     split_points: int,
+    grad_fn: Callable | None,
     epsilon: float,
     constraints: Callable | None,
     domain_pruner: Callable | None,
@@ -1102,6 +1251,7 @@ def _expand_selected_boxes(
         n=split_dimensions,
         strategy=split_strategy,
         split_points=split_points,
+        grad_fn=grad_fn,
         epsilon=epsilon,
     )
     child_lower, child_upper = _filter_box_batch(
@@ -1225,6 +1375,8 @@ def optimize(
     npoints: int = 128,
     sampling_batch_target_bytes: int | None = None,
     bound_method: str = "interval",
+    mc_artifacts: object | None = None,
+    mc_backend: str = "auto",
     log_every: int = 0,
     log_full_variable_spans: bool = True,
     catch_feasible: bool = False,
@@ -1266,6 +1418,11 @@ def optimize(
         Objective lower-bound method. ``"interval"`` uses interval arithmetic
         directly, while ``"mccormick"`` uses McCormick relaxations with per-box
         interval fallback when the McCormick path is unusable.
+    mc_backend:
+        Internal McCormick engine selection. ``"auto"`` prefers the compiled
+        batched cut backend and falls back to the legacy object-based path when
+        tracing or operator support fails. ``"compiled"`` requires the compiled
+        backend, and ``"legacy"`` disables compilation.
     sampling_batch_target_bytes:
         Target point-sampling batch size in bytes. When omitted, the solver uses
         a CUDA-friendly default on GPU and a smaller default on CPU.
@@ -1335,6 +1492,7 @@ def optimize(
             maxes=X.upper,
             constraint_dependency_mask=resolved_dependency_mask,
             prunable_mask=~integer_mask,
+            return_keep_mask=True,
         )
     check_termination = _build_termination_checker(
         dim=dim,
@@ -1348,6 +1506,9 @@ def optimize(
     lower_bound_fn = _build_minlp_lower_bound_fn(
         interval_cost,
         bound_method=bound_method,
+        integer_indices=integer_indices,
+        mc_artifacts=mc_artifacts,
+        mc_backend=mc_backend,
     )
 
     root_lower, root_upper = _normalize_box_batch(X.lower, X.upper, dim=dim)
@@ -1372,6 +1533,7 @@ def optimize(
         initial_split_dimensions=root_split_dimensions,
         initial_split_strategy=initial_split_strategy,
         initial_split_points=root_split_points,
+        grad_fn=grad_fn,
         epsilon=epsilon,
         constraints=constraints,
         domain_pruner=domain_pruner,
@@ -1437,6 +1599,16 @@ def optimize(
         selected_lower = A[selected_indices]
         selected_upper = B[selected_indices]
         selected_bounds = C[selected_indices]
+        selected_lower, selected_upper, selected_keep_mask = _filter_box_batch(
+            selected_lower,
+            selected_upper,
+            integer_mask=integer_mask,
+            constraints=constraints,
+            domain_pruner=domain_pruner,
+            max_constraint_violation=max_constraint_violation,
+            return_keep_mask=True,
+        )
+        selected_bounds = selected_bounds[selected_keep_mask]
 
         local_result = _select_local_min_candidate(
             selected_lower,
@@ -1484,6 +1656,7 @@ def optimize(
             split_dimensions=split_dimensions,
             split_strategy=split_strategy,
             split_points=split_points,
+            grad_fn=grad_fn,
             epsilon=epsilon,
             constraints=constraints,
             domain_pruner=domain_pruner,
@@ -1535,6 +1708,19 @@ def optimize(
             else torch.empty((0, dim), dtype=dtype, device=device)
         )
 
+    incumbent_constraint_values = None
+    if not isinstance(point, int) and constraints is not None:
+        incumbent_constraint_values = stack_constraint_values(constraints, point)
+        if isinstance(incumbent_constraint_values, IntervalTensor):
+            incumbent_constraint_values = incumbent_constraint_values.lower
+        incumbent_constraint_values = incumbent_constraint_values.detach().clone()
+
+    if termination_reason == "terminal_frontier" and not isinstance(point, int):
+        print("terminal frontier incumbent")
+        print(f"  point: {point.detach().cpu()}")
+        if incumbent_constraint_values is not None:
+            print(f"  constraint values: {incumbent_constraint_values.detach().cpu()}")
+
     info = None
     if return_info:
         info = {
@@ -1550,6 +1736,8 @@ def optimize(
             "lower_bound": current_lb,
             "upper_bound": gub,
             "bound_method": bound_method,
+            "mc_backend": mc_backend,
+            "mc_stats": getattr(lower_bound_fn, "mc_stats", None),
             "sampling_batch_target_bytes": sampling_batch_target_bytes,
             "log_every": int(log_every),
             "log_full_variable_spans": bool(log_full_variable_spans),
@@ -1567,6 +1755,7 @@ def optimize(
             "frontier_variable_maxima": termination_metrics["frontier_variable_maxima"],
             "frontier_variable_spans": termination_metrics["frontier_variable_spans"],
             "max_frontier_variable_span": termination_metrics["max_frontier_variable_span"],
+            "incumbent_constraint_values": incumbent_constraint_values,
         }
 
     return _build_result(

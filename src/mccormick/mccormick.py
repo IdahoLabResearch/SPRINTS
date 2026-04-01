@@ -3,9 +3,11 @@ warnings.simplefilter("ignore")
 
 import math
 import torch
-from typing import Any, Dict, Callable, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, Dict, Callable, Tuple, Union, Sequence
 
 _TORCH_DISPATCH_MC: Dict[Callable[..., Any], Callable[..., Any]] = {}
+_COMPILED_MC_CACHE: Dict[tuple[int, int, tuple[int, ...]], "CompiledMcCormickProgram"] = {}
 
 
 class McCormickTensor:
@@ -1176,4 +1178,902 @@ def create_mc_tuple(lower: torch.Tensor, upper: torch.Tensor, x0: torch.Tensor) 
             x_input=x0,
         )
         for i in range(n)
+    )
+
+
+@dataclass(frozen=True)
+class McCormickCutBundle:
+    """Batched affine underestimators emitted by the compiled backend."""
+
+    cut_a: torch.Tensor
+    cut_b: torch.Tensor
+    candidate_lower: torch.Tensor
+    interval_lower: torch.Tensor
+    anchor: torch.Tensor
+    backend: str = "compiled"
+
+
+@dataclass(frozen=True)
+class CompiledMcCormickProgram:
+    """Flat topologically ordered McCormick operator program."""
+
+    dim: int
+    continuous_indices: tuple[int, ...]
+    ops: tuple[str, ...]
+    left_indices: tuple[int, ...]
+    right_indices: tuple[int, ...]
+    aux_values: tuple[Any, ...]
+    output_index: int
+    supported: bool = True
+    unsupported_reason: str | None = None
+
+    @property
+    def factor_count(self) -> int:
+        return len(self.ops)
+
+
+class _TraceCompileError(RuntimeError):
+    """Raised when the lightweight McCormick tracer sees an unsupported op."""
+
+
+def _normalize_continuous_indices(
+    continuous_indices: Sequence[int] | torch.Tensor | None,
+    *,
+    dim: int,
+) -> tuple[int, ...]:
+    if continuous_indices is None:
+        return tuple(range(dim))
+
+    if isinstance(continuous_indices, torch.Tensor):
+        tensor = continuous_indices.reshape(-1)
+        if tensor.dtype == torch.bool:
+            if tensor.numel() != dim:
+                raise ValueError(
+                    f"Boolean continuous mask must have length {dim}, got {tensor.numel()}."
+                )
+            return tuple(torch.nonzero(tensor, as_tuple=False).flatten().tolist())
+        raw = tensor.to(dtype=torch.long).tolist()
+    else:
+        raw = list(continuous_indices)
+        if len(raw) == dim and all(isinstance(value, bool) for value in raw):
+            return tuple(index for index, flag in enumerate(raw) if flag)
+
+    if len(raw) == 0:
+        return ()
+    normalized = tuple(sorted({int(index) for index in raw}))
+    if normalized[0] < 0 or normalized[-1] >= dim:
+        raise ValueError(
+            f"continuous_indices must lie in [0, {dim - 1}] for dim={dim}, got {normalized}"
+        )
+    return normalized
+
+
+def _complement_indices(dim: int, indices: Sequence[int]) -> tuple[int, ...]:
+    active = set(int(index) for index in indices)
+    return tuple(index for index in range(dim) if index not in active)
+
+
+def _as_scalar_float(value: Any) -> float:
+    if isinstance(value, bool):
+        raise _TraceCompileError("Boolean constants are not supported by the compiled McCormick tracer.")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, torch.Tensor):
+        if value.ndim == 0 or value.numel() == 1:
+            return float(value.reshape(()).item())
+    raise _TraceCompileError(
+        f"Only scalar numeric constants are supported by the compiled McCormick tracer, got {type(value)!r}."
+    )
+
+
+def _midpoint_anchor(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    return (lower + upper) / 2.0
+
+
+def _canonicalize_anchor_tensor(
+    anchor: torch.Tensor | None,
+    *,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> torch.Tensor:
+    if lower.ndim != 2 or upper.ndim != 2:
+        raise ValueError(
+            f"lower and upper must be rank-2 box batches, got {tuple(lower.shape)} and {tuple(upper.shape)}."
+        )
+    if lower.shape != upper.shape:
+        raise ValueError(
+            f"lower and upper must have identical shapes, got {tuple(lower.shape)} and {tuple(upper.shape)}."
+        )
+
+    if anchor is None:
+        return _midpoint_anchor(lower, upper).unsqueeze(1)
+
+    anchor = anchor.to(dtype=lower.dtype, device=lower.device)
+    if anchor.ndim == 1:
+        if anchor.numel() != lower.shape[1]:
+            raise ValueError(
+                f"Rank-1 anchor must have length {lower.shape[1]}, got {anchor.numel()}."
+            )
+        return anchor.reshape(1, 1, -1).expand(lower.shape[0], 1, -1)
+    if anchor.ndim == 2:
+        if anchor.shape != lower.shape:
+            raise ValueError(
+                f"Rank-2 anchor must have shape {tuple(lower.shape)}, got {tuple(anchor.shape)}."
+            )
+        return anchor.unsqueeze(1)
+    if anchor.ndim == 3:
+        if anchor.shape[0] != lower.shape[0] or anchor.shape[-1] != lower.shape[1]:
+            raise ValueError(
+                "Rank-3 anchor must have shape (num_boxes, num_anchors, dim)."
+            )
+        return anchor
+    raise ValueError(
+        f"anchor must have rank 1, 2, or 3, got shape {tuple(anchor.shape)}."
+    )
+
+
+@dataclass(frozen=True)
+class _RecordedFactor:
+    """Trace-time symbolic handle used to compile one flat operator program."""
+
+    builder: "_TraceBuilder"
+    factor_index: int
+
+    def __add__(self, other: Any):
+        return self.builder.record_binary("add", self, other)
+
+    def __radd__(self, other: Any):
+        return self.builder.record_binary("add", other, self)
+
+    def __sub__(self, other: Any):
+        return self.builder.record_binary("sub", self, other)
+
+    def __rsub__(self, other: Any):
+        return self.builder.record_binary("sub", other, self)
+
+    def __mul__(self, other: Any):
+        return self.builder.record_binary("mul", self, other)
+
+    def __rmul__(self, other: Any):
+        return self.builder.record_binary("mul", other, self)
+
+    def __truediv__(self, other: Any):
+        reciprocal = self.builder.record_unary("reciprocal", other)
+        return self.builder.record_binary("mul", self, reciprocal)
+
+    def __rtruediv__(self, other: Any):
+        reciprocal = self.builder.record_unary("reciprocal", self)
+        return self.builder.record_binary("mul", other, reciprocal)
+
+    def __neg__(self):
+        return self.builder.record_unary("neg", self)
+
+    def __pow__(self, exponent: Any):
+        if isinstance(exponent, int):
+            if exponent == 0:
+                return self.builder.record_constant(1.0)
+            if exponent == 1:
+                return self
+            if exponent < 0:
+                positive = self.builder.record_power(self, -exponent)
+                return self.builder.record_unary("reciprocal", positive)
+            return self.builder.record_power(self, exponent)
+        if isinstance(exponent, float) and float(exponent).is_integer():
+            return self.__pow__(int(exponent))
+        raise _TraceCompileError(
+            f"Unsupported power exponent {exponent!r}; the compiled backend only supports integer powers."
+        )
+
+    def __abs__(self):
+        raise _TraceCompileError("abs is not supported by the compiled McCormick backend yet.")
+
+    def __lt__(self, other: Any):
+        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+
+    def __le__(self, other: Any):
+        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+
+    def __gt__(self, other: Any):
+        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+
+    def __ge__(self, other: Any):
+        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+
+    @classmethod
+    def __torch_function__(
+        cls,
+        func: Callable[..., Any],
+        types: Tuple[type, ...],
+        args: Tuple[Any, ...] = (),
+        kwargs: Dict[str, Any] | None = None,
+    ):
+        if kwargs is None:
+            kwargs = {}
+        if not any(issubclass(t, _RecordedFactor) for t in types):
+            return NotImplemented
+        impl = _TORCH_DISPATCH_TRACE.get(func)
+        if impl is None:
+            raise _TraceCompileError(
+                f"Unsupported torch op {getattr(func, '__name__', repr(func))} in compiled McCormick trace."
+            )
+        return impl(*args, **kwargs)
+
+
+class _TraceBuilder:
+    """Build a flat operator table from one traced scalar objective."""
+
+    def __init__(self, dim: int):
+        self.dim = int(dim)
+        self.ops: list[str] = []
+        self.left_indices: list[int] = []
+        self.right_indices: list[int] = []
+        self.aux_values: list[Any] = []
+        self.input_factors = tuple(self._append("input", aux=index) for index in range(dim))
+
+    def _append(
+        self,
+        op: str,
+        *,
+        left: int = -1,
+        right: int = -1,
+        aux: Any = None,
+    ) -> _RecordedFactor:
+        self.ops.append(op)
+        self.left_indices.append(int(left))
+        self.right_indices.append(int(right))
+        self.aux_values.append(aux)
+        return _RecordedFactor(self, len(self.ops) - 1)
+
+    def _coerce_operand(self, value: Any) -> _RecordedFactor:
+        if isinstance(value, _RecordedFactor):
+            if value.builder is not self:
+                raise _TraceCompileError("Cannot mix compiled-trace factors from different builders.")
+            return value
+        return self.record_constant(value)
+
+    def record_constant(self, value: Any) -> _RecordedFactor:
+        return self._append("const", aux=_as_scalar_float(value))
+
+    def record_unary(self, op: str, operand: Any) -> _RecordedFactor:
+        child = self._coerce_operand(operand)
+        return self._append(op, left=child.factor_index)
+
+    def record_binary(self, op: str, left: Any, right: Any) -> _RecordedFactor:
+        left_factor = self._coerce_operand(left)
+        right_factor = self._coerce_operand(right)
+        return self._append(
+            op,
+            left=left_factor.factor_index,
+            right=right_factor.factor_index,
+        )
+
+    def record_power(self, base: Any, exponent: int) -> _RecordedFactor:
+        child = self._coerce_operand(base)
+        return self._append("int_pow", left=child.factor_index, aux=int(exponent))
+
+    def build_program(
+        self,
+        output: _RecordedFactor,
+        *,
+        continuous_indices: tuple[int, ...],
+    ) -> CompiledMcCormickProgram:
+        if output.builder is not self:
+            raise _TraceCompileError("Compiled McCormick output came from a different builder.")
+        return CompiledMcCormickProgram(
+            dim=self.dim,
+            continuous_indices=continuous_indices,
+            ops=tuple(self.ops),
+            left_indices=tuple(self.left_indices),
+            right_indices=tuple(self.right_indices),
+            aux_values=tuple(self.aux_values),
+            output_index=output.factor_index,
+        )
+
+
+def _trace_add(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
+    del kwargs
+    if alpha != 1:
+        other = other * alpha
+    if isinstance(input, _RecordedFactor):
+        return input + other
+    if isinstance(other, _RecordedFactor):
+        return other + input
+    raise _TraceCompileError("torch.add did not receive a traced McCormick operand.")
+
+
+def _trace_sub(input: Any, other: Any, *, alpha: Any = 1, **kwargs):
+    del kwargs
+    if alpha != 1:
+        other = other * alpha
+    if isinstance(input, _RecordedFactor):
+        return input - other
+    if isinstance(other, _RecordedFactor):
+        return other.__rsub__(input)
+    raise _TraceCompileError("torch.sub did not receive a traced McCormick operand.")
+
+
+def _trace_mul(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input * other
+    if isinstance(other, _RecordedFactor):
+        return other * input
+    raise _TraceCompileError("torch.mul did not receive a traced McCormick operand.")
+
+
+def _trace_true_divide(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input / other
+    if isinstance(other, _RecordedFactor):
+        return other.__rtruediv__(input)
+    raise _TraceCompileError("torch.div did not receive a traced McCormick operand.")
+
+
+def _trace_neg(input: Any, **kwargs):
+    del kwargs
+    if not isinstance(input, _RecordedFactor):
+        raise _TraceCompileError("torch.neg did not receive a traced McCormick operand.")
+    return -input
+
+
+def _trace_exp(input: Any, **kwargs):
+    del kwargs
+    if not isinstance(input, _RecordedFactor):
+        raise _TraceCompileError("torch.exp did not receive a traced McCormick operand.")
+    return input.builder.record_unary("exp", input)
+
+
+def _trace_log(input: Any, **kwargs):
+    del kwargs
+    if not isinstance(input, _RecordedFactor):
+        raise _TraceCompileError("torch.log did not receive a traced McCormick operand.")
+    return input.builder.record_unary("log", input)
+
+
+def _trace_reciprocal(input: Any, **kwargs):
+    del kwargs
+    if not isinstance(input, _RecordedFactor):
+        raise _TraceCompileError("torch.reciprocal did not receive a traced McCormick operand.")
+    return input.builder.record_unary("reciprocal", input)
+
+
+def _trace_pow(input: Any, other: Any, *args, **kwargs):
+    del args, kwargs
+    if not isinstance(input, _RecordedFactor):
+        raise _TraceCompileError("torch.pow only supports a traced base operand in the compiled backend.")
+    return input ** other
+
+
+_TORCH_DISPATCH_TRACE: Dict[Callable[..., Any], Callable[..., Any]] = {
+    torch.add: _trace_add,
+    torch.sub: _trace_sub,
+    torch.mul: _trace_mul,
+    torch.div: _trace_true_divide,
+    torch.true_divide: _trace_true_divide,
+    torch.neg: _trace_neg,
+    torch.exp: _trace_exp,
+    torch.log: _trace_log,
+    torch.reciprocal: _trace_reciprocal,
+    torch.pow: _trace_pow,
+}
+
+
+def compile_mccormick_program(
+    fn: Callable,
+    *,
+    dim: int,
+    continuous_indices: Sequence[int] | torch.Tensor | None = None,
+    use_cache: bool = True,
+) -> CompiledMcCormickProgram:
+    """Trace one scalar objective into a compiled flat McCormick program."""
+    normalized_continuous = _normalize_continuous_indices(
+        continuous_indices,
+        dim=dim,
+    )
+    cache_key = (id(fn), int(dim), normalized_continuous)
+    if use_cache and cache_key in _COMPILED_MC_CACHE:
+        return _COMPILED_MC_CACHE[cache_key]
+
+    builder = _TraceBuilder(dim)
+    traced_inputs = builder.input_factors
+    try:
+        output = fn(traced_inputs)
+        if not isinstance(output, _RecordedFactor):
+            raise _TraceCompileError(
+                f"Compiled McCormick tracing expects a scalar factor output, got {type(output)!r}."
+            )
+        program = builder.build_program(
+            output,
+            continuous_indices=normalized_continuous,
+        )
+    except _TraceCompileError as exc:
+        program = CompiledMcCormickProgram(
+            dim=int(dim),
+            continuous_indices=normalized_continuous,
+            ops=(),
+            left_indices=(),
+            right_indices=(),
+            aux_values=(),
+            output_index=-1,
+            supported=False,
+            unsupported_reason=str(exc),
+        )
+    except Exception as exc:  # pragma: no cover - conservative fallback guard
+        program = CompiledMcCormickProgram(
+            dim=int(dim),
+            continuous_indices=normalized_continuous,
+            ops=(),
+            left_indices=(),
+            right_indices=(),
+            aux_values=(),
+            output_index=-1,
+            supported=False,
+            unsupported_reason=f"{type(exc).__name__}: {exc}",
+        )
+
+    if use_cache:
+        _COMPILED_MC_CACHE[cache_key] = program
+    return program
+
+
+def _evaluate_compiled_forward(
+    program: CompiledMcCormickProgram,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    anchor: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run one batched McCormick forward pass over a compiled flat program."""
+    if not program.supported:
+        raise NotImplementedError(
+            program.unsupported_reason or "Compiled McCormick program is unsupported."
+        )
+    if lower.ndim != 2 or upper.ndim != 2:
+        raise ValueError(
+            f"lower and upper must have rank 2, got {tuple(lower.shape)} and {tuple(upper.shape)}."
+        )
+    if lower.shape != upper.shape:
+        raise ValueError(
+            f"lower and upper must have identical shapes, got {tuple(lower.shape)} and {tuple(upper.shape)}."
+        )
+    if lower.shape[1] != program.dim:
+        raise ValueError(
+            f"Expected box dimension {program.dim}, got {lower.shape[1]}."
+        )
+
+    anchor = _canonicalize_anchor_tensor(anchor, lower=lower, upper=upper)
+    num_boxes, num_anchors, dim = anchor.shape
+    factor_count = program.factor_count
+
+    lower_values = torch.empty(
+        (num_boxes, num_anchors, factor_count),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    upper_values = torch.empty_like(lower_values)
+    x_values = torch.empty_like(lower_values)
+    cv_values = torch.empty_like(lower_values)
+    cc_values = torch.empty_like(lower_values)
+    gcv_values = torch.zeros(
+        (num_boxes, num_anchors, factor_count, dim),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    gcc_values = torch.zeros_like(gcv_values)
+
+    ones = torch.ones((num_boxes, num_anchors), dtype=lower.dtype, device=lower.device)
+
+    for factor_index, op in enumerate(program.ops):
+        left_index = program.left_indices[factor_index]
+        right_index = program.right_indices[factor_index]
+        aux_value = program.aux_values[factor_index]
+
+        if op == "input":
+            variable_index = int(aux_value)
+            lo = lower[:, variable_index].unsqueeze(1).expand(num_boxes, num_anchors)
+            hi = upper[:, variable_index].unsqueeze(1).expand(num_boxes, num_anchors)
+            x_val = anchor[:, :, variable_index]
+
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+            x_values[:, :, factor_index] = x_val
+            cv_values[:, :, factor_index] = x_val
+            cc_values[:, :, factor_index] = x_val
+            gcv_values[:, :, factor_index, variable_index] = 1.0
+            gcc_values[:, :, factor_index, variable_index] = 1.0
+            continue
+
+        if op == "const":
+            const = torch.full_like(ones, float(aux_value))
+            lower_values[:, :, factor_index] = const
+            upper_values[:, :, factor_index] = const
+            x_values[:, :, factor_index] = const
+            cv_values[:, :, factor_index] = const
+            cc_values[:, :, factor_index] = const
+            continue
+
+        left_lower = lower_values[:, :, left_index]
+        left_upper = upper_values[:, :, left_index]
+        left_x = x_values[:, :, left_index]
+        left_cv = cv_values[:, :, left_index]
+        left_cc = cc_values[:, :, left_index]
+        left_gcv = gcv_values[:, :, left_index, :]
+        left_gcc = gcc_values[:, :, left_index, :]
+
+        if right_index >= 0:
+            right_lower = lower_values[:, :, right_index]
+            right_upper = upper_values[:, :, right_index]
+            right_x = x_values[:, :, right_index]
+            right_cv = cv_values[:, :, right_index]
+            right_cc = cc_values[:, :, right_index]
+            right_gcv = gcv_values[:, :, right_index, :]
+            right_gcc = gcc_values[:, :, right_index, :]
+
+        if op == "add":
+            lower_values[:, :, factor_index] = left_lower + right_lower
+            upper_values[:, :, factor_index] = left_upper + right_upper
+            x_values[:, :, factor_index] = left_x + right_x
+            cv_values[:, :, factor_index] = left_cv + right_cv
+            cc_values[:, :, factor_index] = left_cc + right_cc
+            gcv_values[:, :, factor_index, :] = left_gcv + right_gcv
+            gcc_values[:, :, factor_index, :] = left_gcc + right_gcc
+            continue
+
+        if op == "sub":
+            lower_values[:, :, factor_index] = left_lower - right_upper
+            upper_values[:, :, factor_index] = left_upper - right_lower
+            x_values[:, :, factor_index] = left_x - right_x
+            cv_values[:, :, factor_index] = left_cv - right_cc
+            cc_values[:, :, factor_index] = left_cc - right_cv
+            gcv_values[:, :, factor_index, :] = left_gcv - right_gcc
+            gcc_values[:, :, factor_index, :] = left_gcc - right_gcv
+            continue
+
+        if op == "neg":
+            lower_values[:, :, factor_index] = -left_upper
+            upper_values[:, :, factor_index] = -left_lower
+            x_values[:, :, factor_index] = -left_x
+            cv_values[:, :, factor_index] = -left_cc
+            cc_values[:, :, factor_index] = -left_cv
+            gcv_values[:, :, factor_index, :] = -left_gcc
+            gcc_values[:, :, factor_index, :] = -left_gcv
+            continue
+
+        if op == "mul":
+            ll = left_lower * right_lower
+            lu = left_lower * right_upper
+            ul = left_upper * right_lower
+            uu = left_upper * right_upper
+            lower_values[:, :, factor_index] = torch.min(
+                torch.stack((ll, lu, ul, uu), dim=0),
+                dim=0,
+            ).values
+            upper_values[:, :, factor_index] = torch.max(
+                torch.stack((ll, lu, ul, uu), dim=0),
+                dim=0,
+            ).values
+
+            u1 = left_lower * right_x + right_lower * left_x - left_lower * right_lower
+            u2 = left_upper * right_x + right_upper * left_x - left_upper * right_upper
+            o1 = left_upper * right_x + right_lower * left_x - left_upper * right_lower
+            o2 = left_lower * right_x + right_upper * left_x - left_lower * right_upper
+
+            use_u1 = u1 >= u2
+            use_o1 = o1 <= o2
+            cv_values[:, :, factor_index] = torch.where(use_u1, u1, u2)
+            cc_values[:, :, factor_index] = torch.where(use_o1, o1, o2)
+            gcv_values[:, :, factor_index, :] = torch.where(
+                use_u1.unsqueeze(-1),
+                right_lower.unsqueeze(-1) * left_gcv + left_lower.unsqueeze(-1) * right_gcv,
+                right_upper.unsqueeze(-1) * left_gcv + left_upper.unsqueeze(-1) * right_gcv,
+            )
+            gcc_values[:, :, factor_index, :] = torch.where(
+                use_o1.unsqueeze(-1),
+                right_lower.unsqueeze(-1) * left_gcc + left_upper.unsqueeze(-1) * right_gcc,
+                right_upper.unsqueeze(-1) * left_gcc + left_lower.unsqueeze(-1) * right_gcc,
+            )
+            x_values[:, :, factor_index] = left_x * right_x
+            continue
+
+        if op == "reciprocal":
+            lo, hi = _reciprocal_bounds(left_lower, left_upper)
+            spans_zero = (left_lower <= 0) & (left_upper >= 0)
+            safe_x = _clamp_away_from_zero(left_x)
+            f0 = 1.0 / safe_x
+            fp0 = -1.0 / (safe_x * safe_x)
+            safe_lo = torch.where(spans_zero, ones, left_lower)
+            safe_hi = torch.where(spans_zero, ones, left_upper)
+            f_lo = 1.0 / safe_lo
+            f_hi = 1.0 / safe_hi
+            denom = left_upper - left_lower
+            slope = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
+
+            positive = left_lower > 0
+            unsafe = spans_zero
+            base_cv = torch.where(positive, f0, f_lo + slope * (left_x - left_lower))
+            base_cc = torch.where(positive, f_lo + slope * (left_x - left_lower), f0)
+            base_gcv = torch.where(
+                positive.unsqueeze(-1),
+                fp0.unsqueeze(-1) * left_gcv,
+                slope.unsqueeze(-1) * left_gcv,
+            )
+            base_gcc = torch.where(
+                positive.unsqueeze(-1),
+                slope.unsqueeze(-1) * left_gcc,
+                fp0.unsqueeze(-1) * left_gcc,
+            )
+            zeros = torch.zeros_like(left_gcv)
+
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+            x_values[:, :, factor_index] = f0
+            cv_values[:, :, factor_index] = torch.where(unsafe, lo, base_cv)
+            cc_values[:, :, factor_index] = torch.where(unsafe, hi, base_cc)
+            gcv_values[:, :, factor_index, :] = torch.where(
+                unsafe.unsqueeze(-1),
+                zeros,
+                base_gcv,
+            )
+            gcc_values[:, :, factor_index, :] = torch.where(
+                unsafe.unsqueeze(-1),
+                zeros,
+                base_gcc,
+            )
+            continue
+
+        if op == "exp":
+            lo = torch.exp(left_lower)
+            hi = torch.exp(left_upper)
+            f0 = torch.exp(left_x)
+            denom = left_upper - left_lower
+            slope = torch.where(denom == 0, f0, (hi - lo) / denom)
+
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+            x_values[:, :, factor_index] = f0
+            cv_values[:, :, factor_index] = f0
+            cc_values[:, :, factor_index] = lo + slope * (left_x - left_lower)
+            gcv_values[:, :, factor_index, :] = f0.unsqueeze(-1) * left_gcv
+            gcc_values[:, :, factor_index, :] = slope.unsqueeze(-1) * left_gcc
+            continue
+
+        if op == "log":
+            eps = 1e-20
+            eps_t = torch.full_like(left_lower, eps)
+            log_eps = torch.log(eps_t)
+
+            safe = left_lower > eps_t
+            all_bad = left_upper <= eps_t
+            crosses = (~safe) & (~all_bad)
+            safe_lo = torch.where(safe, left_lower, ones)
+            safe_hi = torch.where(safe | crosses, left_upper, eps_t)
+            lo = torch.where(safe, torch.log(safe_lo), log_eps)
+            hi = torch.where(all_bad, log_eps, torch.log(safe_hi))
+
+            safe_x = torch.clamp(left_x, min=eps)
+            f0 = torch.log(safe_x)
+            fp0 = 1.0 / safe_x
+            f_lo = torch.log(safe_lo)
+            f_hi = torch.log(safe_hi)
+            denom = left_upper - left_lower
+            slope = torch.where(denom == 0, fp0, (f_hi - f_lo) / denom)
+            unsafe = left_lower <= eps_t
+            zeros = torch.zeros_like(left_gcv)
+
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+            x_values[:, :, factor_index] = f0
+            cv_values[:, :, factor_index] = torch.where(
+                unsafe,
+                lo,
+                f_lo + slope * (left_x - left_lower),
+            )
+            cc_values[:, :, factor_index] = torch.where(unsafe, hi, f0)
+            gcv_values[:, :, factor_index, :] = torch.where(
+                unsafe.unsqueeze(-1),
+                zeros,
+                slope.unsqueeze(-1) * left_gcv,
+            )
+            gcc_values[:, :, factor_index, :] = torch.where(
+                unsafe.unsqueeze(-1),
+                zeros,
+                fp0.unsqueeze(-1) * left_gcc,
+            )
+            continue
+
+        if op == "int_pow":
+            exponent = int(aux_value)
+            if exponent < 1:
+                raise ValueError(f"int_pow expects a positive exponent, got {exponent}.")
+
+            lo_end = torch.pow(left_lower, exponent)
+            hi_end = torch.pow(left_upper, exponent)
+            x_val = torch.pow(left_x, exponent)
+            zeros = torch.zeros_like(left_gcv)
+
+            if exponent % 2 == 0:
+                lower_out = torch.where(
+                    (left_lower <= 0) & (left_upper >= 0),
+                    torch.zeros_like(left_lower),
+                    torch.minimum(lo_end, hi_end),
+                )
+                upper_out = torch.maximum(lo_end.abs(), hi_end.abs())
+                deriv_lo = exponent * torch.pow(left_lower, exponent - 1)
+                deriv_hi = exponent * torch.pow(left_upper, exponent - 1)
+                tang_lo = lo_end + deriv_lo * (left_x - left_lower)
+                tang_hi = hi_end + deriv_hi * (left_x - left_upper)
+                use_hi = tang_hi > tang_lo
+                secant_slope = torch.where(
+                    left_upper == left_lower,
+                    exponent * torch.pow(left_x, exponent - 1),
+                    (hi_end - lo_end) / (left_upper - left_lower),
+                )
+
+                lower_values[:, :, factor_index] = lower_out
+                upper_values[:, :, factor_index] = upper_out
+                x_values[:, :, factor_index] = x_val
+                cv_values[:, :, factor_index] = torch.where(use_hi, tang_hi, tang_lo)
+                cc_values[:, :, factor_index] = lo_end + secant_slope * (left_x - left_lower)
+                gcv_values[:, :, factor_index, :] = torch.where(
+                    use_hi.unsqueeze(-1),
+                    deriv_hi.unsqueeze(-1) * left_gcv,
+                    deriv_lo.unsqueeze(-1) * left_gcv,
+                )
+                gcc_values[:, :, factor_index, :] = secant_slope.unsqueeze(-1) * left_gcc
+                continue
+
+            positive = left_lower >= 0
+            negative = left_upper <= 0
+            deriv_lo = exponent * torch.pow(left_lower, exponent - 1)
+            deriv_hi = exponent * torch.pow(left_upper, exponent - 1)
+            tang_lo = lo_end + deriv_lo * (left_x - left_lower)
+            tang_hi = hi_end + deriv_hi * (left_x - left_upper)
+            use_hi = tang_hi > tang_lo
+            secant_slope = torch.where(
+                left_upper == left_lower,
+                exponent * torch.pow(left_x, exponent - 1),
+                (hi_end - lo_end) / (left_upper - left_lower),
+            )
+            secant = lo_end + secant_slope * (left_x - left_lower)
+
+            lower_values[:, :, factor_index] = torch.minimum(lo_end, hi_end)
+            upper_values[:, :, factor_index] = torch.maximum(lo_end, hi_end)
+            x_values[:, :, factor_index] = x_val
+            cv_values[:, :, factor_index] = torch.where(
+                positive,
+                torch.where(use_hi, tang_hi, tang_lo),
+                torch.where(negative, secant, lower_values[:, :, factor_index]),
+            )
+            cc_values[:, :, factor_index] = torch.where(
+                positive,
+                secant,
+                torch.where(
+                    negative,
+                    torch.where(use_hi, tang_hi, tang_lo),
+                    upper_values[:, :, factor_index],
+                ),
+            )
+            gcv_values[:, :, factor_index, :] = torch.where(
+                positive.unsqueeze(-1),
+                torch.where(
+                    use_hi.unsqueeze(-1),
+                    deriv_hi.unsqueeze(-1) * left_gcv,
+                    deriv_lo.unsqueeze(-1) * left_gcv,
+                ),
+                torch.where(
+                    negative.unsqueeze(-1),
+                    secant_slope.unsqueeze(-1) * left_gcv,
+                    zeros,
+                ),
+            )
+            gcc_values[:, :, factor_index, :] = torch.where(
+                positive.unsqueeze(-1),
+                secant_slope.unsqueeze(-1) * left_gcc,
+                torch.where(
+                    negative.unsqueeze(-1),
+                    torch.where(
+                        use_hi.unsqueeze(-1),
+                        deriv_hi.unsqueeze(-1) * left_gcc,
+                        deriv_lo.unsqueeze(-1) * left_gcc,
+                    ),
+                    zeros,
+                ),
+            )
+            continue
+
+        raise NotImplementedError(f"Unsupported compiled McCormick op {op!r}.")
+
+    return (
+        lower_values,
+        upper_values,
+        x_values,
+        cv_values,
+        cc_values,
+        gcv_values,
+        gcc_values,
+    )
+
+
+def _collapse_integer_cut_terms(
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    continuous_indices: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Minimize affine integer terms into the intercept, leaving continuous cuts."""
+    dim = cut_a.shape[-1]
+    continuous = tuple(int(index) for index in continuous_indices)
+    integer = _complement_indices(dim, continuous)
+
+    if len(integer) == 0:
+        return cut_a[..., continuous], cut_b
+    if len(continuous) == 0:
+        continuous_cut = cut_a[..., :0]
+    else:
+        continuous_cut = cut_a[..., continuous]
+
+    integer_cut = cut_a[..., integer]
+    integer_lower = lower[:, integer].unsqueeze(1)
+    integer_upper = upper[:, integer].unsqueeze(1)
+    minimizing_integer_point = torch.where(
+        integer_cut >= 0,
+        integer_lower,
+        integer_upper,
+    )
+    collapsed_intercept = cut_b + (integer_cut * minimizing_integer_point).sum(dim=-1)
+    return continuous_cut, collapsed_intercept
+
+
+def evaluate_compiled_mccormick_cuts(
+    program: CompiledMcCormickProgram,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    anchor: torch.Tensor | None = None,
+) -> McCormickCutBundle:
+    """Evaluate one compiled objective and emit batched affine underestimators."""
+    anchor_tensor = _canonicalize_anchor_tensor(anchor, lower=lower, upper=upper)
+    (
+        lower_values,
+        _upper_values,
+        _x_values,
+        cv_values,
+        _cc_values,
+        gcv_values,
+        _gcc_values,
+    ) = _evaluate_compiled_forward(program, lower, upper, anchor_tensor)
+
+    output_index = program.output_index
+    full_cut_a = gcv_values[:, :, output_index, :]
+    full_cut_b = cv_values[:, :, output_index] - (
+        full_cut_a * anchor_tensor
+    ).sum(dim=-1)
+    cut_a, cut_b = _collapse_integer_cut_terms(
+        full_cut_a,
+        full_cut_b,
+        lower,
+        upper,
+        continuous_indices=program.continuous_indices,
+    )
+
+    continuous_indices = tuple(int(index) for index in program.continuous_indices)
+    if len(continuous_indices) == 0:
+        candidate_lower = cut_b
+    else:
+        candidate_lower = McCormickTensor._affine_min_over_box(
+            cut_a,
+            cut_b,
+            lower[:, continuous_indices].unsqueeze(1),
+            upper[:, continuous_indices].unsqueeze(1),
+        )
+
+    interval_lower = lower_values[:, 0, output_index]
+    return McCormickCutBundle(
+        cut_a=cut_a,
+        cut_b=cut_b,
+        candidate_lower=candidate_lower,
+        interval_lower=interval_lower,
+        anchor=anchor_tensor,
     )
