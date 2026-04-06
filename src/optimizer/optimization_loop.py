@@ -12,6 +12,9 @@ from utilities.utils import (
     split_boxes_multidim,
     split_boxes_multidim_golden,
     sympy_grad_lambdas,
+    sympy_constraint_hessian_lambdas,
+    sympy_constraint_jacobian_lambdas,
+    sympy_hessian_lambdas,
 )
 
 
@@ -48,6 +51,9 @@ def optimize(
     npoints: int = 100,
     bound_method: str = "mccormick",
     grad_fn=None,
+    hessian_fn=None,
+    constraint_jacobian_fn=None,
+    constraint_hessian_fn=None,
     constraint_dependency_mask: torch.Tensor | None = None,
     catch_feasible: bool = False,
     return_lower_bound: bool = False,
@@ -60,6 +66,24 @@ def optimize(
 
     if grad_fn is None:
         _, grad_fn = sympy_grad_lambdas(sp_function, sp_symbols)
+    if hessian_fn is None:
+        _, hessian_fn = sympy_hessian_lambdas(sp_function, sp_symbols)
+    if constraints is not None and constraint_jacobian_fn is None:
+        constraint_exprs = getattr(constraints, "constraint_exprs", None)
+        constraint_symbols = getattr(constraints, "constraint_symbols", None)
+        if constraint_exprs is not None and constraint_symbols is not None:
+            _, constraint_jacobian_fn = sympy_constraint_jacobian_lambdas(
+                constraint_exprs,
+                constraint_symbols,
+            )
+    if constraints is not None and constraint_hessian_fn is None:
+        constraint_exprs = getattr(constraints, "constraint_exprs", None)
+        constraint_symbols = getattr(constraints, "constraint_symbols", None)
+        if constraint_exprs is not None and constraint_symbols is not None:
+            _, constraint_hessian_fn = sympy_constraint_hessian_lambdas(
+                constraint_exprs,
+                constraint_symbols,
+            )
     if constraint_dependency_mask is None:
         constraint_dependency_mask = build_constraint_dependency_mask(
             constraint_map,
@@ -141,6 +165,12 @@ def optimize(
             max_constraint_violation=max_constraint_violation,
             npoints=npoints,
             catch_feasible=catch_feasible,
+            grad_fn=grad_fn,
+            hessian_fn=hessian_fn,
+            constraint_jacobian_fn=constraint_jacobian_fn,
+            constraint_hessian_fn=constraint_hessian_fn,
+            integer_mask=None,
+            sampling_batch_target_bytes=None,
         )
         if catch_feasible:
             local_min, feasible_points = local_result

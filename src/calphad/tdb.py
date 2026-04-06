@@ -18,12 +18,23 @@ def _piecewise_torch(*pairs):
         out = torch.where(cond_i, expr_i, out)
     return out
 
+
+def _log_safe_torch(x, eps: float = 1e-20):
+    """Finite-safe log dispatcher for torch, IntervalTensor, and McCormickTensor values."""
+    if hasattr(x, "log_safe"):
+        return x.log_safe(eps=eps)
+    if isinstance(x, torch.Tensor):
+        eps_t = torch.full_like(x, eps)
+        return torch.log(torch.clamp(x, min=eps_t))
+    return torch.log(torch.clamp(torch.as_tensor(x), min=eps))
+
+
 TORCH_MODULES_FOR_LAMBDIFY = {
     # unary
     "Abs": torch.abs,
     "sin": torch.sin,
     "cos": torch.cos,
-    "log": torch.log,
+    "log": _log_safe_torch,
     "sqrt": torch.sqrt,
     "exp": torch.exp,
     "tanh": torch.tanh,

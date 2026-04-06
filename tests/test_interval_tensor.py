@@ -1621,6 +1621,36 @@ def test_optim_loop_quadratic():
     assert(torch.allclose(lower,torch.tensor([-27.]),1e-2))
 
 
+def test_optim_loop_accepts_newton_rule_for_simple_quadratic():
+    symbol = sp.symbols("x", real=True)
+    domain = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([5.0], dtype=torch.float64),
+    )
+
+    point, value = optimize(
+        X=domain,
+        sp_symbols=(symbol,),
+        sp_function=(symbol - 2) ** 2,
+        interval_cost=lambda x: (x[0] - 2.0) ** 2,
+        constraints=None,
+        constraint_map={0: []},
+        optimizer_rule="newton",
+        epsilon=1e-6,
+        split_dimensions=1,
+        split_points=1,
+        initial_split_points=1,
+        initial_split_strategy="uniform",
+        split_strategy="uniform",
+        top_k_boxes=8,
+        npoints=16,
+        bound_method="interval",
+    )
+
+    assert point[0].item() == pytest.approx(2.0, abs=1e-6)
+    assert value.item() == pytest.approx(0.0, abs=1e-8)
+
+
 def test_rule_out_domains_combines_constraint_and_derivative_pruning():
     x, y = sp.symbols("x y", real=True)
     _, grad_fn = sympy_grad_lambdas(x**2 + y**2, (x, y))

@@ -53,7 +53,7 @@ SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 10000
 NPOINTS = 1000
 MAX_ITERATIONS = 200000
-SAMPLING_BATCH_TARGET_BYTES = 0
+SAMPLING_BATCH_TARGET_BYTES = 10000000000
 LOG_EVERY = 1
 LOG_FULL_VARIABLE_SPANS = False
 
@@ -118,6 +118,8 @@ def flay02m_reconstruct_full_point(point: torch.Tensor) -> torch.Tensor:
 
 
 def flay02m_objective(x):
+    if isinstance(x, torch.Tensor):
+        return 2.0 * x[8] + 2.0 * x[9]
     return 2.0 * x[8] + 2.0 * x[9]
 
 
@@ -132,12 +134,21 @@ def flay02m_objective_gradient(*x):
     if len(x) == 1 and isinstance(x[0], torch.Tensor):
         tensor = x[0]
         if tensor.ndim == 1:
-            tensor = tensor.unsqueeze(1)
-            squeeze = True
-        else:
-            squeeze = False
-        grads = stack_symbolic_outputs(_flay02m_objective_gradient_raw(*tensor), (tensor,))
-        return grads[:, 0] if squeeze else grads
+            grads = torch.zeros((len(VARIABLE_NAMES),), dtype=tensor.dtype, device=tensor.device)
+            grads[8] = 2.0
+            grads[9] = 2.0
+            return grads
+        grads = torch.zeros((len(VARIABLE_NAMES), tensor.shape[1]), dtype=tensor.dtype, device=tensor.device)
+        grads[8] = 2.0
+        grads[9] = 2.0
+        return grads
+    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
+        lower = torch.zeros((len(VARIABLE_NAMES), x[0].lower.shape[0]), dtype=x[0].lower.dtype, device=x[0].lower.device)
+        upper = torch.zeros_like(lower)
+        lower[8] = 2.0
+        lower[9] = 2.0
+        upper.copy_(lower)
+        return IntervalTensor(lower, upper)
     return stack_symbolic_outputs(_flay02m_objective_gradient_raw(*x), x)
 
 

@@ -20,6 +20,8 @@ from utilities.utils import (
     build_domain_pruner,
     build_lower_bound_fn,
     create_tensor_tuple,
+    feasibility_via_points,
+    select_newton_min_candidate,
     stack_constraint_values,
 )
 
@@ -691,127 +693,67 @@ def _sample_feasible_candidates(
     catch_feasible: bool,
 ):
     """Sample candidate points in selected boxes and return the best feasible one."""
-    num_boxes, dim = selected_lower.shape
-    if num_boxes == 0:
-        empty = torch.empty((0, dim), dtype=selected_lower.dtype, device=selected_lower.device)
-        return (-1, empty) if catch_feasible else -1
-
-    samples_per_box = max(int(npoints), 1)
-    tol = torch.as_tensor(
-        max_constraint_violation,
-        dtype=selected_lower.dtype,
-        device=selected_lower.device,
+    return feasibility_via_points(
+        selected_lower,
+        selected_upper,
+        constraints,
+        interval_cost,
+        npoints=npoints,
+        max_constraint_violation=max_constraint_violation,
+        catch_feasible=catch_feasible,
+        integer_mask=integer_mask,
+        sampling_batch_target_bytes=sampling_batch_target_bytes,
     )
-
-    best_point = None
-    best_cost = torch.full(
-        (),
-        float("inf"),
-        dtype=selected_lower.dtype,
-        device=selected_lower.device,
-    )
-    feasible_chunks: list[torch.Tensor] = []
-
-    midpoint_points = (selected_lower + selected_upper) / 2.0
-    if bool(integer_mask.any().item()):
-        int_idx = torch.nonzero(integer_mask, as_tuple=False).flatten()
-        midpoint_points[:, int_idx] = torch.round(midpoint_points[:, int_idx])
-        midpoint_points[:, int_idx] = torch.minimum(
-            torch.maximum(midpoint_points[:, int_idx], selected_lower[:, int_idx]),
-            selected_upper[:, int_idx],
-        )
-
-    midpoint_values = stack_constraint_values(constraints, midpoint_points.T)
-    midpoint_values = _constraint_value_matrix(
-        midpoint_values,
-        num_points=midpoint_points.shape[0],
-    )
-    midpoint_feasible = torch.all(midpoint_values <= tol, dim=0)
-    if bool(midpoint_feasible.any().item()):
-        feasible_points = midpoint_points[midpoint_feasible]
-        if catch_feasible:
-            feasible_chunks.append(feasible_points.detach())
-        feasible_costs = interval_cost(feasible_points.T).reshape(-1)
-        best_idx = feasible_costs.argmin(dim=0)
-        best_cost = feasible_costs[best_idx]
-        best_point = feasible_points[best_idx]
-
-    bytes_per_element = torch.empty((), dtype=selected_lower.dtype).element_size()
-    if sampling_batch_target_bytes is None:
-        target_bytes = 256 * 1024 * 1024 if selected_lower.device.type == "cuda" else 24 * 1024 * 1024
-    else:
-        target_bytes = max(int(sampling_batch_target_bytes), 1)
-    bytes_per_box = max(samples_per_box * dim * bytes_per_element, 1)
-    box_batch_size = max(1, target_bytes // bytes_per_box)
-    box_batch_size = min(num_boxes, box_batch_size)
-
-    for start in range(0, num_boxes, box_batch_size):
-        end = min(start + box_batch_size, num_boxes)
-        batch_lower = selected_lower[start:end]
-        batch_upper = selected_upper[start:end]
-        points = _draw_mixed_points(
-            batch_lower,
-            batch_upper,
-            integer_mask=integer_mask,
-            num_samples_per_box=samples_per_box,
-        )
-        flat_points = points.reshape(-1, dim)
-
-        values = stack_constraint_values(constraints, flat_points.T)
-        values = _constraint_value_matrix(values, num_points=flat_points.shape[0])
-        feasible_mask = torch.all(values <= tol, dim=0)
-        if not bool(feasible_mask.any().item()):
-            continue
-
-        feasible_points = flat_points[feasible_mask]
-        if catch_feasible:
-            feasible_chunks.append(feasible_points.detach())
-
-        feasible_costs = interval_cost(feasible_points.T).reshape(-1)
-        best_idx = feasible_costs.argmin(dim=0)
-        candidate_cost = feasible_costs[best_idx]
-        if bool(candidate_cost < best_cost):
-            best_cost = candidate_cost
-            best_point = feasible_points[best_idx]
-
-    if catch_feasible:
-        captured = (
-            torch.cat(feasible_chunks, dim=0)
-            if feasible_chunks
-            else torch.empty((0, dim), dtype=selected_lower.dtype, device=selected_lower.device)
-        )
-        if best_point is None:
-            return -1, captured
-        return best_point, captured
-
-    if best_point is None:
-        return -1
-    return best_point
 
 
 def _select_local_min_candidate(
     selected_lower: torch.Tensor,
     selected_upper: torch.Tensor,
     *,
+    optimizer_rule: str,
     integer_mask: torch.Tensor,
     interval_cost: Callable,
     constraints: Callable | None,
+    grad_fn: Callable | None,
+    hessian_fn: Callable | None,
+    constraint_jacobian_fn: Callable | None,
+    constraint_hessian_fn: Callable | None,
     npoints: int,
     sampling_batch_target_bytes: int | None,
     max_constraint_violation: float,
     catch_feasible: bool,
 ):
     """Return the best sampled feasible incumbent inside the selected boxes."""
-    return _sample_feasible_candidates(
-        selected_lower,
-        selected_upper,
-        integer_mask=integer_mask,
-        interval_cost=interval_cost,
-        constraints=constraints,
-        npoints=npoints,
-        sampling_batch_target_bytes=sampling_batch_target_bytes,
-        max_constraint_violation=max_constraint_violation,
-        catch_feasible=catch_feasible,
+    if optimizer_rule == "points":
+        return _sample_feasible_candidates(
+            selected_lower,
+            selected_upper,
+            integer_mask=integer_mask,
+            interval_cost=interval_cost,
+            constraints=constraints,
+            npoints=npoints,
+            sampling_batch_target_bytes=sampling_batch_target_bytes,
+            max_constraint_violation=max_constraint_violation,
+            catch_feasible=catch_feasible,
+        )
+    if optimizer_rule == "newton":
+        return select_newton_min_candidate(
+            selected_lower,
+            selected_upper,
+            interval_cost=interval_cost,
+            constraints=constraints,
+            max_constraint_violation=max_constraint_violation,
+            grad_fn=grad_fn,
+            hessian_fn=hessian_fn,
+            constraint_jacobian_fn=constraint_jacobian_fn,
+            constraint_hessian_fn=constraint_hessian_fn,
+            npoints=npoints,
+            integer_mask=integer_mask,
+            catch_feasible=catch_feasible,
+            return_stats=True,
+        )
+    raise ValueError(
+        f"Unsupported optimizer_rule {optimizer_rule!r}. Expected 'points' or 'newton'."
     )
 
 
@@ -1368,7 +1310,11 @@ def optimize(
     constraints=None,
     *,
     integer_indices: Sequence[int] | torch.Tensor | None = None,
+    optimizer_rule: str = "points",
     grad_fn: Callable | None = None,
+    hessian_fn: Callable | None = None,
+    constraint_jacobian_fn: Callable | None = None,
+    constraint_hessian_fn: Callable | None = None,
     constraint_dependency_mask: torch.Tensor | None = None,
     epsilon: float = 1e-4,
     relative_gap_tolerance: float | None = None,
@@ -1411,6 +1357,9 @@ def optimize(
         ``IntervalTensor`` rather than a plain Python tuple.
     integer_indices:
         Integer coordinates, supplied either as indices or as a dense boolean mask.
+    optimizer_rule:
+        Local incumbent search rule. ``"points"`` samples feasible points,
+        while ``"newton"`` attempts interval-Newton refinement with fallback.
     epsilon:
         Continuous branching threshold. Boxes with continuous widths at or below
         this value are no longer split.
@@ -1459,6 +1408,10 @@ def optimize(
     dim = int(X.lower.numel())
     device = X.lower.device
     dtype = X.lower.dtype
+    if optimizer_rule not in {"points", "newton"}:
+        raise ValueError(
+            f"Unsupported optimizer_rule {optimizer_rule!r}. Expected 'points' or 'newton'."
+        )
     relative_gap_tolerance = _resolve_tolerance(
         relative_gap_tolerance,
         fallback=epsilon,
@@ -1506,6 +1459,7 @@ def optimize(
             constraint_dependency_mask=resolved_dependency_mask,
             prunable_mask=~integer_mask,
             return_keep_mask=True,
+            use_mccormick=False,
         )
     check_termination = _build_termination_checker(
         dim=dim,
@@ -1562,6 +1516,17 @@ def optimize(
     initial_active_boxes = int(len(A))
     expanded_boxes_total = 0
     generated_child_boxes_total = 0
+    newton_stats = {
+        "requested": 0,
+        "attempted": 0,
+        "parallel_attempted_boxes": 0,
+        "succeeded": 0,
+        "certified_unique": 0,
+        "certified_local_minimum": 0,
+        "kkt_consistent": 0,
+        "fallback_points": 0,
+        "fallback_reasons": {},
+    }
 
     gub = torch.tensor(float("inf"), dtype=dtype, device=device)
     current_lb = C.min()
@@ -1612,34 +1577,54 @@ def optimize(
         selected_lower = A[selected_indices]
         selected_upper = B[selected_indices]
         selected_bounds = C[selected_indices]
-        selected_lower, selected_upper, selected_keep_mask = _filter_box_batch(
-            selected_lower,
-            selected_upper,
-            integer_mask=integer_mask,
-            constraints=constraints,
-            domain_pruner=domain_pruner,
-            max_constraint_violation=max_constraint_violation,
-            return_keep_mask=True,
-        )
-        selected_bounds = selected_bounds[selected_keep_mask]
 
         local_result = _select_local_min_candidate(
             selected_lower,
             selected_upper,
+            optimizer_rule=optimizer_rule,
             integer_mask=integer_mask,
             interval_cost=interval_cost,
             constraints=constraints,
+            grad_fn=grad_fn,
+            hessian_fn=hessian_fn,
+            constraint_jacobian_fn=constraint_jacobian_fn,
+            constraint_hessian_fn=constraint_hessian_fn,
             npoints=npoints,
             sampling_batch_target_bytes=sampling_batch_target_bytes,
             max_constraint_violation=max_constraint_violation,
             catch_feasible=catch_feasible,
         )
         if catch_feasible:
-            local_min, feasible_points = local_result
+            if isinstance(local_result, tuple) and len(local_result) == 3:
+                local_min, feasible_points, local_stats = local_result
+            else:
+                local_min, feasible_points = local_result
+                local_stats = None
             if feasible_points.numel() > 0:
                 captured_feasible_points.append(feasible_points)
         else:
-            local_min = local_result
+            if isinstance(local_result, tuple):
+                local_min, local_stats = local_result
+            else:
+                local_min = local_result
+                local_stats = None
+
+        if local_stats is not None:
+            for key in (
+                "requested",
+                "attempted",
+                "parallel_attempted_boxes",
+                "succeeded",
+                "certified_unique",
+                "certified_local_minimum",
+                "kkt_consistent",
+                "fallback_points",
+            ):
+                newton_stats[key] += int(local_stats.get(key, 0))
+            for reason, count in local_stats.get("fallback_reasons", {}).items():
+                newton_stats["fallback_reasons"][reason] = (
+                    newton_stats["fallback_reasons"].get(reason, 0) + int(count)
+                )
 
         if not isinstance(local_min, int):
             local_value = interval_cost(local_min)
@@ -1749,8 +1734,10 @@ def optimize(
             "lower_bound": current_lb,
             "upper_bound": gub,
             "bound_method": bound_method,
+            "optimizer_rule": optimizer_rule,
             "mc_backend": mc_backend,
             "mc_stats": getattr(lower_bound_fn, "mc_stats", None),
+            "newton_stats": newton_stats if optimizer_rule == "newton" else None,
             "sampling_batch_target_bytes": sampling_batch_target_bytes,
             "log_every": int(log_every),
             "log_full_variable_spans": bool(log_full_variable_spans),

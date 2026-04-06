@@ -18,7 +18,10 @@ from utilities.utils import (
     build_constraint_bundle,
     build_constraint_dependency_mask,
     propagate_constraint_boxes,
+    sympy_constraint_hessian_lambdas,
+    sympy_constraint_jacobian_lambdas,
     sympy_grad_lambdas,
+    sympy_hessian_lambdas,
 )
 if __package__ in (None, ""):
     from calphad.tdb import CalphadGibbsProblem
@@ -35,17 +38,17 @@ T = 800.0
 P = 1.0
 N_TOTAL = 1.0
 
-CONSTRAINT_EPS = 5e-11
+CONSTRAINT_EPS = 5e-9
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-4
-MAX_CONSTRAINT_VIOLATION = 5e-11
+MAX_CONSTRAINT_VIOLATION = 5e-9
 SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
 TOP_K_BOXES = 10000
 NPOINTS = 1000
-BOUND_METHOD = "mccormick"
+BOUND_METHOD = "interval"
 INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "golden"
+SPLIT_STRATEGY = "uniform"
 INITIAL_SPLIT_POINTS = 6
 
 
@@ -101,6 +104,15 @@ def _build_cached_problem_artifacts(
         constraint_eps,
     )
     _, grad_fn = sympy_grad_lambdas(sp_function, sp_symbols)
+    _, hessian_fn = sympy_hessian_lambdas(sp_function, sp_symbols)
+    _, constraint_jacobian_fn = sympy_constraint_jacobian_lambdas(
+        constraint_exprs,
+        sp_symbols,
+    )
+    _, constraint_hessian_fn = sympy_constraint_hessian_lambdas(
+        constraint_exprs,
+        sp_symbols,
+    )
     return {
         "problem": problem,
         "interval_cost": interval_cost,
@@ -111,6 +123,9 @@ def _build_cached_problem_artifacts(
         "constraint_exprs": constraint_exprs,
         "constraint_map": constraint_map,
         "grad_fn": grad_fn,
+        "hessian_fn": hessian_fn,
+        "constraint_jacobian_fn": constraint_jacobian_fn,
+        "constraint_hessian_fn": constraint_hessian_fn,
     }
 
 
@@ -147,6 +162,8 @@ def build_problem_setup(
     constraints = artifacts["constraints"]
     constraint_exprs = artifacts["constraint_exprs"]
     constraint_map = artifacts["constraint_map"]
+    constraints.pruning_backend = "interval_first"
+    artifacts["grad_fn"].pruning_backend = "interval_first"
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
@@ -187,6 +204,9 @@ def build_problem_setup(
         "constraint_exprs": constraint_exprs,
         "constraint_map": constraint_map,
         "grad_fn": artifacts["grad_fn"],
+        "hessian_fn": artifacts["hessian_fn"],
+        "constraint_jacobian_fn": artifacts["constraint_jacobian_fn"],
+        "constraint_hessian_fn": artifacts["constraint_hessian_fn"],
         "constraint_dependency_mask": constraint_dependency_mask,
     }
 
@@ -211,6 +231,12 @@ def parse_args():
             "Choose 'mccormick' for McCormickTensor relaxations or "
             "'interval' for IntervalTensor lower bounds."
         ),
+    )
+    parser.add_argument(
+        "--optimizer-rule",
+        choices=("points", "newton"),
+        default=os.environ.get("OPTIMIZER_RULE", OPTIMIZER_RULE),
+        help="Local incumbent selection rule used inside branch-and-bound.",
     )
     parser.add_argument(
         "--epsilon",
@@ -260,8 +286,11 @@ def main():
         constraints=setup["constraints"],
         constraint_map=setup["constraint_map"],
         grad_fn=setup["grad_fn"],
+        hessian_fn=setup["hessian_fn"],
+        constraint_jacobian_fn=setup["constraint_jacobian_fn"],
+        constraint_hessian_fn=setup["constraint_hessian_fn"],
         constraint_dependency_mask=setup["constraint_dependency_mask"],
-        optimizer_rule=OPTIMIZER_RULE,
+        optimizer_rule=args.optimizer_rule,
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
         split_dimensions=SPLIT_DIMENSIONS,

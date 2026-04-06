@@ -41,19 +41,19 @@ KNOWN_SOLUTION = (
 )
 
 EPSILON = 1e-3
-MAX_CONSTRAINT_VIOLATION = 1e-5
-BOUND_METHOD = "interval"
+MAX_CONSTRAINT_VIOLATION = 0
+BOUND_METHOD = "mccormick"
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
-INITIAL_SPLIT_DIMENSIONS = 18
-SPLIT_DIMENSIONS = 4
+INITIAL_SPLIT_DIMENSIONS = 5
+SPLIT_DIMENSIONS = 1
 SPLIT_POINTS = 1
-INITIAL_SPLIT_POINTS = 1
+INITIAL_SPLIT_POINTS = 15
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-TOP_K_BOXES = 6000
-NPOINTS = 1024
+TOP_K_BOXES = 10000
+NPOINTS = 10000
 MAX_ITERATIONS = 200000
 LOG_EVERY = 1
 LOG_FULL_VARIABLE_SPANS = False
@@ -147,6 +147,21 @@ def _himmel16_objective_gradient_raw(*x):
 
 
 def himmel16_objective_gradient(*x):
+    if len(x) == 1 and isinstance(x[0], torch.Tensor):
+        tensor = x[0]
+        if tensor.ndim == 1:
+            grads = torch.zeros((len(VARIABLE_NAMES),), dtype=tensor.dtype, device=tensor.device)
+            grads[12:] = -1.0
+            return grads
+        grads = torch.zeros((len(VARIABLE_NAMES), tensor.shape[1]), dtype=tensor.dtype, device=tensor.device)
+        grads[12:] = -1.0
+        return grads
+    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
+        lower = torch.zeros((len(VARIABLE_NAMES), x[0].lower.shape[0]), dtype=x[0].lower.dtype, device=x[0].lower.device)
+        upper = torch.zeros_like(lower)
+        lower[12:] = -1.0
+        upper[12:] = -1.0
+        return IntervalTensor(lower, upper)
     return stack_symbolic_outputs(_himmel16_objective_gradient_raw(*x), x)
 
 

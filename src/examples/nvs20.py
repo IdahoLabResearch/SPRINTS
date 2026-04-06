@@ -55,24 +55,24 @@ KNOWN_GLOBAL_SOLUTION = (
     0.0,
 )
 
-EPSILON = 1e-3
-MAX_CONSTRAINT_VIOLATION = 0
+EPSILON = 1e-4
+MAX_CONSTRAINT_VIOLATION = 2e-16
 BOUND_METHOD = "interval"
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
 INITIAL_SPLIT_DIMENSIONS = 17
-SPLIT_DIMENSIONS = 5
+SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "golden"
+SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 10000
-NPOINTS = 1000
+NPOINTS = 500
 MAX_ITERATIONS = 200000
-SAMPLING_BATCH_TARGET_BYTES = 0
-LOG_EVERY = 0
-LOG_FULL_VARIABLE_SPANS = False
+SAMPLING_BATCH_TARGET_BYTES = 100000000000000
+LOG_EVERY = 1
+LOG_FULL_VARIABLE_SPANS = True
 
 OBJECTIVE_LINEAR_COEFFS = (
     6.0,
@@ -279,6 +279,79 @@ def _quartic_block(y, linear_coeff: float, quadratic_coeff: float, influencers=(
     return value
 
 
+def _stack_interval_components(x) -> IntervalTensor:
+    """Pack a tuple of per-variable intervals into one interval tensor."""
+    return IntervalTensor(
+        torch.stack(tuple(component.lower for component in x), dim=0),
+        torch.stack(tuple(component.upper for component in x), dim=0),
+    )
+
+
+def _sum_interval(interval: IntervalTensor, dim: int) -> IntervalTensor:
+    """Sum interval entries along one dimension with outward rounding."""
+    return IntervalTensor(
+        IntervalTensor._down(interval.lower.sum(dim=dim)),
+        IntervalTensor._up(interval.upper.sum(dim=dim)),
+    )
+
+
+def _nvs20_objective_interval_tensor(x: IntervalTensor) -> IntervalTensor:
+    """Evaluate the `nvs20` objective on one interval box batch."""
+    linear, quadratic, sources, targets = _objective_coefficients(
+        dtype=x.lower.dtype,
+        device=x.lower.device,
+    )
+    linear_coeffs = linear.unsqueeze(1).expand_as(x.lower)
+    quadratic_coeffs = quadratic.unsqueeze(1).expand_as(x.lower)
+    x_sq = x * x
+    cubic_and_quartic = 2.0 * x_sq * x + x_sq * x_sq
+    z = IntervalTensor(x.lower[sources], x.upper[sources])
+    y = IntervalTensor(x.lower[targets], x.upper[targets])
+    z_sq = z * z
+    y_sq = y * y
+    coupling = z * y + z_sq * y + z * y_sq + z_sq * y_sq
+    return (
+        46.0
+        + _sum_interval(IntervalTensor(linear_coeffs, linear_coeffs) * x, dim=0)
+        + _sum_interval(IntervalTensor(quadratic_coeffs, quadratic_coeffs) * x_sq, dim=0)
+        + _sum_interval(cubic_and_quartic, dim=0)
+        + _sum_interval(coupling, dim=0)
+    )
+
+
+def _nvs20_objective_gradient_interval_tensor(x: IntervalTensor) -> IntervalTensor:
+    """Evaluate the `nvs20` objective gradient on one interval box batch."""
+    linear, quadratic, sources, targets = _objective_coefficients(
+        dtype=x.lower.dtype,
+        device=x.lower.device,
+    )
+    linear_coeffs = linear.unsqueeze(1).expand_as(x.lower)
+    quadratic_coeffs = quadratic.unsqueeze(1).expand_as(x.lower)
+    x_sq = x * x
+    grads = (
+        IntervalTensor(linear_coeffs, linear_coeffs)
+        + 2.0 * IntervalTensor(quadratic_coeffs, quadratic_coeffs) * x
+        + 6.0 * x_sq
+        + 4.0 * x_sq * x
+    )
+    z = IntervalTensor(x.lower[sources], x.upper[sources])
+    y = IntervalTensor(x.lower[targets], x.upper[targets])
+    z_sq = z * z
+    y_sq = y * y
+    source_contrib = y + 2.0 * z * y + y_sq + 2.0 * z * y_sq
+    target_contrib = z + z_sq + 2.0 * z * y + 2.0 * z_sq * y
+    grad_lower = grads.lower.clone()
+    grad_upper = grads.upper.clone()
+    grad_lower.index_add_(0, sources, source_contrib.lower)
+    grad_upper.index_add_(0, sources, source_contrib.upper)
+    grad_lower.index_add_(0, targets, target_contrib.lower)
+    grad_upper.index_add_(0, targets, target_contrib.upper)
+    return IntervalTensor(
+        IntervalTensor._down(grad_lower),
+        IntervalTensor._up(grad_upper),
+    )
+
+
 def _nvs20_objective_tensor(x: torch.Tensor) -> torch.Tensor:
     """Evaluate the `nvs20` objective on one point or a point batch."""
     linear, quadratic, sources, targets = _objective_coefficients(
@@ -391,6 +464,8 @@ def nvs20_objective(x):
     """Objective for MINLPLib instance `nvs20`."""
     if isinstance(x, torch.Tensor):
         return _nvs20_objective_tensor(x)
+    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
+        return _nvs20_objective_interval_tensor(_stack_interval_components(x))
 
     (
         i1,
@@ -435,10 +510,13 @@ def nvs20_objective_gradient(*x):
     """Return `nvs20` objective partial derivatives."""
     if len(x) == 1 and isinstance(x[0], torch.Tensor):
         return _nvs20_objective_gradient_tensor(x[0])
+    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
+        return _nvs20_objective_gradient_interval_tensor(_stack_interval_components(x))
     return stack_symbolic_outputs(_nvs20_objective_gradient_raw(*x), x)
 
 
 nvs20_objective_gradient.raw_eval = _nvs20_objective_gradient_raw
+nvs20_objective_gradient.pruning_backend = "interval_first"
 
 
 def nvs20_constraints(x):
@@ -451,6 +529,20 @@ def nvs20_constraints(x):
             return affine_a @ x + affine_b.unsqueeze(1)
         raise ValueError(
             f"`nvs20_constraints` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
+        )
+
+    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
+        affine_a, affine_b = _constraint_matrices(
+            dtype=x[0].lower.dtype,
+            device=x[0].lower.device,
+        )
+        lower = torch.stack(tuple(component.lower for component in x), dim=0)
+        upper = torch.stack(tuple(component.upper for component in x), dim=0)
+        positive = torch.clamp(affine_a, min=0.0)
+        negative = torch.clamp(affine_a, max=0.0)
+        return IntervalTensor(
+            positive @ lower + negative @ upper + affine_b.unsqueeze(1),
+            positive @ upper + negative @ lower + affine_b.unsqueeze(1),
         )
 
     (
@@ -495,6 +587,9 @@ def nvs20_constraints(x):
         -1.5 - (0.45 * i2 + 0.26 * i3 - 1.10 * i4 + 0.58 * i5 - 1.03 * x7 + 0.10 * x8 + x16),
     )
     return stack_symbolic_outputs(values, x)
+
+
+nvs20_constraints.pruning_backend = "interval_first"
 
 
 def _synchronize_if_needed(device: torch.device | str | None) -> None:

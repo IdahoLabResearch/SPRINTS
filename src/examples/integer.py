@@ -168,6 +168,16 @@ def pure_integer_objective(x):
         raise ValueError(
             f"`pure_integer_objective` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
         )
+    if len(x) == NUM_VARIABLES and isinstance(x[0], IntervalTensor):
+        lower = torch.stack(tuple(component.lower for component in x), dim=0)
+        upper = torch.stack(tuple(component.upper for component in x), dim=0)
+        costs, _ = _benchmark_tensors(dtype=lower.dtype, device=lower.device)
+        positive = torch.clamp(costs, min=0.0).unsqueeze(1)
+        negative = torch.clamp(costs, max=0.0).unsqueeze(1)
+        return IntervalTensor(
+            positive.mul(lower).sum(dim=0) + negative.mul(upper).sum(dim=0),
+            positive.mul(upper).sum(dim=0) + negative.mul(lower).sum(dim=0),
+        )
 
     costs, _ = _parse_instance_data()
     value = 0.0

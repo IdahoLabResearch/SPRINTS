@@ -32,9 +32,106 @@ from examples.flay02m import (
 from interval_analysis import IntervalTensor
 from examples.moon_landing import build_problem_setup as build_moon_landing_problem_setup
 from examples.nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
-from utilities.utils import compute_interval_lower_bounds
+from utilities.utils import compute_interval_lower_bounds, select_newton_min_candidate
 
 torch.set_default_dtype(torch.float64)
+
+
+def _quadratic_gradient(x):
+    if isinstance(x, IntervalTensor):
+        return IntervalTensor(2.0 * (x.lower - 2.0), 2.0 * (x.upper - 2.0))
+    if isinstance(x, torch.Tensor):
+        if x.ndim == 1:
+            return torch.stack((2.0 * (x[0] - 2.0),))
+        return torch.stack((2.0 * (x[0] - 2.0),), dim=0)
+    return torch.stack((2.0 * (x[0] - 2.0),), dim=0)
+
+
+def _quadratic_hessian(x):
+    if isinstance(x, IntervalTensor):
+        width = x.lower.shape[0]
+        lower = torch.full((1, 1, width), 2.0, dtype=x.lower.dtype, device=x.lower.device)
+        upper = torch.full((1, 1, width), 2.0, dtype=x.upper.dtype, device=x.upper.device)
+        return IntervalTensor(lower, upper)
+    if isinstance(x, tuple):
+        width = x[0].lower.shape[0]
+        lower = torch.full((1, 1, width), 2.0, dtype=x[0].lower.dtype, device=x[0].lower.device)
+        upper = torch.full((1, 1, width), 2.0, dtype=x[0].upper.dtype, device=x[0].upper.device)
+        return IntervalTensor(lower, upper)
+    if x.ndim == 1:
+        return torch.tensor([[2.0]], dtype=x.dtype, device=x.device)
+    return torch.full((1, 1, x.shape[1]), 2.0, dtype=x.dtype, device=x.device)
+
+
+def _saddle_gradient(x):
+    if isinstance(x, IntervalTensor):
+        return IntervalTensor(
+            torch.stack((2.0 * x.lower, -2.0 * x.upper), dim=0),
+            torch.stack((2.0 * x.upper, -2.0 * x.lower), dim=0),
+        )
+    if isinstance(x, torch.Tensor):
+        if x.ndim == 1:
+            return torch.stack((2.0 * x[0], -2.0 * x[1]))
+        return torch.stack((2.0 * x[0], -2.0 * x[1]), dim=0)
+    return torch.stack((2.0 * x[0], -2.0 * x[1]), dim=0)
+
+
+def _saddle_hessian(x):
+    matrix = torch.tensor([[2.0, 0.0], [0.0, -2.0]], dtype=torch.float64)
+    if isinstance(x, IntervalTensor):
+        width = x.lower.shape[0]
+        lower = matrix.unsqueeze(-1).expand(-1, -1, width).clone().to(dtype=x.lower.dtype, device=x.lower.device)
+        upper = matrix.unsqueeze(-1).expand(-1, -1, width).clone().to(dtype=x.upper.dtype, device=x.upper.device)
+        return IntervalTensor(lower, upper)
+    if isinstance(x, tuple):
+        width = x[0].lower.shape[0]
+        lower = matrix.unsqueeze(-1).expand(-1, -1, width).clone()
+        upper = matrix.unsqueeze(-1).expand(-1, -1, width).clone()
+        return IntervalTensor(lower, upper)
+    if x.ndim == 1:
+        return matrix.to(dtype=x.dtype, device=x.device)
+    return matrix.to(dtype=x.dtype, device=x.device).unsqueeze(-1).expand(-1, -1, x.shape[1]).clone()
+
+
+def _boundary_constraint(x):
+    if isinstance(x, IntervalTensor):
+        return IntervalTensor(2.5 - x.upper, 2.5 - x.lower)
+    if isinstance(x, torch.Tensor):
+        if x.ndim == 1:
+            return torch.stack((2.5 - x[0],))
+        return torch.stack((2.5 - x[0],), dim=0)
+    return torch.stack((2.5 - x[0],), dim=0)
+
+
+def _boundary_constraint_jacobian(x):
+    if isinstance(x, IntervalTensor):
+        width = x.lower.shape[0]
+        lower = torch.full((1, 1, width), -1.0, dtype=x.lower.dtype, device=x.lower.device)
+        upper = torch.full((1, 1, width), -1.0, dtype=x.upper.dtype, device=x.upper.device)
+        return IntervalTensor(lower, upper)
+    if isinstance(x, tuple):
+        width = x[0].lower.shape[0]
+        lower = torch.full((1, 1, width), -1.0, dtype=x[0].lower.dtype, device=x[0].lower.device)
+        upper = torch.full((1, 1, width), -1.0, dtype=x[0].upper.dtype, device=x[0].upper.device)
+        return IntervalTensor(lower, upper)
+    if x.ndim == 1:
+        return torch.tensor([[-1.0]], dtype=x.dtype, device=x.device)
+    return torch.full((1, 1, x.shape[1]), -1.0, dtype=x.dtype, device=x.device)
+
+
+def _boundary_constraint_hessian(x):
+    if isinstance(x, IntervalTensor):
+        lower = torch.zeros((1, 1, 1, x.lower.shape[0]), dtype=x.lower.dtype, device=x.lower.device)
+        upper = torch.zeros((1, 1, 1, x.upper.shape[0]), dtype=x.upper.dtype, device=x.upper.device)
+        return IntervalTensor(lower, upper)
+    if isinstance(x, tuple):
+        width = x[0].lower.shape[0]
+        lower = torch.zeros((1, 1, 1, width), dtype=x[0].lower.dtype, device=x[0].lower.device)
+        upper = torch.zeros((1, 1, 1, width), dtype=x[0].upper.dtype, device=x[0].upper.device)
+        return IntervalTensor(lower, upper)
+    if x.ndim == 1:
+        return torch.zeros((1, 1, 1), dtype=x.dtype, device=x.device)
+    return torch.zeros((1, 1, 1, x.shape[1]), dtype=x.dtype, device=x.device)
 
 
 def _reference_uniform_split_once(
@@ -177,6 +274,144 @@ def test_minlp_optimize_supports_interval_and_mccormick_for_pure_integer_problem
         assert info["mc_backend"] == "auto"
         assert info["mc_stats"] is not None
         assert info["mc_stats"]["compiled_attempts"] >= 1
+
+
+def test_minlp_newton_rule_finds_quadratic_minimizer_and_reports_stats():
+    def objective(x):
+        return (x[0] - 2.0) ** 2
+
+    domain = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([5.0], dtype=torch.float64),
+    )
+
+    point, value, lower_bound, info = optimize(
+        domain,
+        objective,
+        constraints=None,
+        optimizer_rule="newton",
+        grad_fn=_quadratic_gradient,
+        hessian_fn=_quadratic_hessian,
+        epsilon=1e-6,
+        split_dimensions=1,
+        initial_split_dimensions=1,
+        top_k_boxes=8,
+        npoints=16,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+        max_iterations=20,
+    )
+
+    assert not isinstance(point, int)
+    assert point[0].item() == pytest.approx(2.0, abs=1e-8)
+    assert value.item() == pytest.approx(0.0, abs=1e-10)
+    assert lower_bound.item() <= value.item() + 1e-10
+    assert info["optimizer_rule"] == "newton"
+    assert info["newton_stats"] is not None
+    assert info["newton_stats"]["succeeded"] >= 1
+
+
+def test_minlp_newton_rule_falls_back_without_hessian_metadata():
+    def objective(x):
+        return (x[0] - 2.0) ** 2
+
+    domain = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([5.0], dtype=torch.float64),
+    )
+
+    point, value, _, info = optimize(
+        domain,
+        objective,
+        constraints=None,
+        optimizer_rule="newton",
+        grad_fn=_quadratic_gradient,
+        hessian_fn=None,
+        epsilon=1e-6,
+        split_dimensions=1,
+        initial_split_dimensions=1,
+        top_k_boxes=8,
+        npoints=32,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+        max_iterations=20,
+    )
+
+    assert not isinstance(point, int)
+    assert value.item() >= 0.0
+    assert info["newton_stats"]["fallback_points"] >= 1
+    assert info["newton_stats"]["fallback_reasons"]["missing_derivative_metadata"] >= 1
+
+
+def test_newton_candidate_on_saddle_is_not_certified_as_local_minimum():
+    lower = torch.tensor([[-1.0, -1.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    candidate, stats = select_newton_min_candidate(
+        lower,
+        upper,
+        interval_cost=lambda x: x[0] ** 2 - x[1] ** 2,
+        constraints=None,
+        max_constraint_violation=0.0,
+        grad_fn=_saddle_gradient,
+        hessian_fn=_saddle_hessian,
+        npoints=8,
+        catch_feasible=False,
+        return_stats=True,
+    )
+
+    assert not isinstance(candidate, int)
+    assert stats["succeeded"] >= 1
+    assert stats["certified_local_minimum"] == 0
+
+
+def test_newton_candidate_skips_non_singleton_integer_boxes():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[5.0]], dtype=torch.float64)
+    integer_mask = torch.tensor([True], dtype=torch.bool)
+
+    candidate, stats = select_newton_min_candidate(
+        lower,
+        upper,
+        interval_cost=lambda x: (x[0] - 2.0) ** 2,
+        constraints=None,
+        max_constraint_violation=0.0,
+        grad_fn=_quadratic_gradient,
+        hessian_fn=_quadratic_hessian,
+        npoints=16,
+        integer_mask=integer_mask,
+        catch_feasible=False,
+        return_stats=True,
+    )
+
+    assert not isinstance(candidate, int)
+    assert stats["fallback_reasons"]["non_singleton_integer_dimensions"] >= 1
+
+
+def test_newton_candidate_can_return_kkt_consistent_feasible_point():
+    lower = torch.tensor([[2.4]], dtype=torch.float64)
+    upper = torch.tensor([[2.6]], dtype=torch.float64)
+
+    candidate, stats = select_newton_min_candidate(
+        lower,
+        upper,
+        interval_cost=lambda x: (x[0] - 2.0) ** 2,
+        constraints=_boundary_constraint,
+        max_constraint_violation=1e-8,
+        grad_fn=_quadratic_gradient,
+        hessian_fn=_quadratic_hessian,
+        constraint_jacobian_fn=_boundary_constraint_jacobian,
+        constraint_hessian_fn=_boundary_constraint_hessian,
+        npoints=8,
+        catch_feasible=False,
+        return_stats=True,
+    )
+
+    assert not isinstance(candidate, int)
+    assert candidate[0].item() >= 2.5 - 1e-6
+    assert stats["kkt_consistent"] >= 1
 
 
 def test_minlp_prunes_selected_boxes_before_sampling(monkeypatch):

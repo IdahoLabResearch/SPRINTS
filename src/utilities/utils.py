@@ -636,6 +636,105 @@ def sympy_grad_lambdas(expr, sym_vars,):
 
     grad_fn.raw_eval = grad_eval
     return grad_exprs, grad_fn
+
+
+def _symbolic_leaf_like(value, x):
+    """Broadcast one symbolic leaf to the same shape family as ``x``."""
+    first_arg = x[0]
+    if isinstance(value, McCormickTensor):
+        return value
+    if isinstance(value, IntervalTensor):
+        return value
+    if isinstance(value, torch.Tensor):
+        return value
+
+    if isinstance(first_arg, McCormickTensor):
+        return McCormickTensor.constant(value, n=first_arg.n, like=first_arg.x)
+    if isinstance(first_arg, IntervalTensor):
+        like = first_arg.lower
+        tensor_value = torch.full_like(like, float(value))
+        return IntervalTensor(tensor_value, tensor_value)
+    like = first_arg if isinstance(first_arg, torch.Tensor) else torch.as_tensor(first_arg)
+    return torch.full_like(like, float(value))
+
+
+def stack_symbolic_nested_outputs(values, x):
+    """Recursively stack nested symbolic outputs into tensor-like objects."""
+    if isinstance(values, (torch.Tensor, IntervalTensor, McCormickTensor)):
+        return values
+    if isinstance(values, (list, tuple)):
+        if len(values) == 0:
+            return None
+        stacked = [stack_symbolic_nested_outputs(value, x) for value in values]
+        first = stacked[0]
+        if isinstance(first, McCormickTensor):
+            return McCormickTensor(
+                lower=torch.stack(tuple(item.lower for item in stacked), dim=0),
+                upper=torch.stack(tuple(item.upper for item in stacked), dim=0),
+                x=torch.stack(tuple(item.x for item in stacked), dim=0),
+                cv=torch.stack(tuple(item.cv for item in stacked), dim=0),
+                cc=torch.stack(tuple(item.cc for item in stacked), dim=0),
+                gcv=torch.stack(tuple(item.gcv for item in stacked), dim=0),
+                gcc=torch.stack(tuple(item.gcc for item in stacked), dim=0),
+                x_input=first.x_input,
+            )
+        if isinstance(first, IntervalTensor):
+            return IntervalTensor(
+                torch.stack(tuple(item.lower for item in stacked), dim=0),
+                torch.stack(tuple(item.upper for item in stacked), dim=0),
+            )
+        return torch.stack(tuple(stacked), dim=0)
+    return _symbolic_leaf_like(values, x)
+
+
+def sympy_hessian_lambdas(expr, sym_vars):
+    """Return symbolic Hessian expressions and one batched torch callable."""
+    hessian_exprs = tuple(
+        tuple(sp.diff(expr, row_var, col_var) for col_var in sym_vars)
+        for row_var in sym_vars
+    )
+    hessian_eval = sp.lambdify(sym_vars, hessian_exprs, modules="torch")
+
+    def hessian_fn(*x):
+        return stack_symbolic_nested_outputs(hessian_eval(*x), x)
+
+    hessian_fn.raw_eval = hessian_eval
+    return hessian_exprs, hessian_fn
+
+
+def sympy_constraint_jacobian_lambdas(constraint_exprs, sym_vars):
+    """Return symbolic constraint Jacobian expressions and one torch callable."""
+    jacobian_exprs = tuple(
+        tuple(sp.diff(expr, var) for var in sym_vars)
+        for expr in constraint_exprs
+    )
+    jacobian_eval = sp.lambdify(sym_vars, jacobian_exprs, modules="torch")
+
+    def jacobian_fn(*x):
+        return stack_symbolic_nested_outputs(jacobian_eval(*x), x)
+
+    jacobian_fn.raw_eval = jacobian_eval
+    return jacobian_exprs, jacobian_fn
+
+
+def sympy_constraint_hessian_lambdas(constraint_exprs, sym_vars):
+    """Return symbolic per-constraint Hessians and one torch callable."""
+    hessian_exprs = tuple(
+        tuple(
+            tuple(sp.diff(expr, row_var, col_var) for col_var in sym_vars)
+            for row_var in sym_vars
+        )
+        for expr in constraint_exprs
+    )
+    hessian_eval = sp.lambdify(sym_vars, hessian_exprs, modules="torch")
+
+    def hessian_fn(*x):
+        return stack_symbolic_nested_outputs(hessian_eval(*x), x)
+
+    hessian_fn.raw_eval = hessian_eval
+    return hessian_exprs, hessian_fn
+
+
 def optim(f,constraints,bounds,init_guess = None):
     """Run a local bound-constrained optimization, optionally with penalties.
 
@@ -813,6 +912,523 @@ def _select_interval_columns(
         values.upper[..., keep_mask],
         piecewise_mask=piecewise_mask,
     )
+
+
+def _call_point_function(fn: Callable, point: torch.Tensor):
+    """Call a derivative helper on a single point with tolerant signature handling."""
+    try:
+        return fn(point)
+    except (AttributeError, TypeError, ValueError):
+        return fn(*tuple(point.unbind()))
+
+
+def _call_box_function(fn: Callable, lower: torch.Tensor, upper: torch.Tensor):
+    """Call a derivative helper on one interval box with tolerant signature handling."""
+    interval_tuple = create_tensor_tuple(lower.unsqueeze(0), upper.unsqueeze(0))
+    try:
+        return fn(*interval_tuple)
+    except (AttributeError, TypeError, ValueError):
+        return fn(interval_tuple)
+
+
+def _call_point_function_batch(fn: Callable, points: torch.Tensor):
+    """Call a derivative helper on one batch of points with tolerant signatures."""
+    points_t = points.transpose(0, 1)
+    try:
+        return fn(points_t)
+    except (AttributeError, TypeError, ValueError):
+        return fn(*tuple(points_t.unbind(dim=0)))
+
+
+def _call_box_function_batch(fn: Callable, lower: torch.Tensor, upper: torch.Tensor):
+    """Call a derivative helper on one batch of interval boxes."""
+    interval_tuple = create_tensor_tuple(lower, upper)
+    try:
+        return fn(*interval_tuple)
+    except (AttributeError, TypeError, ValueError):
+        return fn(interval_tuple)
+
+
+def _normalize_point_vector(values, *, size: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Normalize one pointwise vector output to shape ``(size,)``."""
+    if isinstance(values, IntervalTensor):
+        tensor = values.lower
+    elif isinstance(values, torch.Tensor):
+        tensor = values
+    elif isinstance(values, (tuple, list)):
+        tensor = torch.stack(
+            tuple(
+                value if isinstance(value, torch.Tensor) else torch.as_tensor(value, dtype=dtype, device=device)
+                for value in values
+            ),
+            dim=0,
+        )
+    else:
+        tensor = torch.as_tensor(values, dtype=dtype, device=device)
+    tensor = tensor.to(dtype=dtype, device=device).reshape(-1)
+    if tensor.numel() != size:
+        raise ValueError(f"Expected vector of length {size}, got {tuple(tensor.shape)}.")
+    return tensor
+
+
+def _normalize_point_matrix(
+    values,
+    *,
+    rows: int,
+    cols: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize one pointwise matrix output to shape ``(rows, cols)``."""
+    if isinstance(values, IntervalTensor):
+        tensor = values.lower
+    elif isinstance(values, torch.Tensor):
+        tensor = values
+    else:
+        tensor = torch.as_tensor(values, dtype=dtype, device=device)
+    tensor = tensor.to(dtype=dtype, device=device).reshape(rows, cols)
+    return tensor
+
+
+def _normalize_interval_vector(
+    values,
+    *,
+    size: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntervalTensor:
+    """Normalize one interval vector output to shape ``(size,)``."""
+    if not isinstance(values, IntervalTensor):
+        if isinstance(values, torch.Tensor):
+            tensor = values.to(dtype=dtype, device=device).reshape(size)
+            return IntervalTensor(tensor, tensor)
+        raise TypeError(f"Expected IntervalTensor vector output, got {type(values)!r}.")
+    lower = values.lower.to(dtype=dtype, device=device).reshape(size)
+    upper = values.upper.to(dtype=dtype, device=device).reshape(size)
+    return IntervalTensor(lower, upper)
+
+
+def _normalize_interval_matrix(
+    values,
+    *,
+    rows: int,
+    cols: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntervalTensor:
+    """Normalize one interval matrix output to shape ``(rows, cols)``."""
+    if not isinstance(values, IntervalTensor):
+        if isinstance(values, torch.Tensor):
+            tensor = values.to(dtype=dtype, device=device).reshape(rows, cols)
+            return IntervalTensor(tensor, tensor)
+        raise TypeError(f"Expected IntervalTensor matrix output, got {type(values)!r}.")
+    lower = values.lower.to(dtype=dtype, device=device).reshape(rows, cols)
+    upper = values.upper.to(dtype=dtype, device=device).reshape(rows, cols)
+    return IntervalTensor(lower, upper)
+
+
+def _normalize_interval_tensor_shape(
+    values,
+    *,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntervalTensor:
+    """Normalize one interval tensor output to the requested shape."""
+    if not isinstance(values, IntervalTensor):
+        if isinstance(values, torch.Tensor):
+            tensor = values.to(dtype=dtype, device=device).reshape(shape)
+            return IntervalTensor(tensor, tensor)
+        raise TypeError(f"Expected IntervalTensor output, got {type(values)!r}.")
+    lower = values.lower.to(dtype=dtype, device=device).reshape(shape)
+    upper = values.upper.to(dtype=dtype, device=device).reshape(shape)
+    return IntervalTensor(lower, upper)
+
+
+def _normalize_batched_point_vector(
+    values,
+    *,
+    size: int,
+    batch: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize batched vector outputs to shape ``(batch, size)``."""
+    if isinstance(values, IntervalTensor):
+        tensor = values.lower
+    elif isinstance(values, torch.Tensor):
+        tensor = values
+    else:
+        tensor = torch.as_tensor(values, dtype=dtype, device=device)
+    tensor = tensor.to(dtype=dtype, device=device)
+    if tensor.ndim == 1:
+        tensor = tensor.reshape(size, 1).expand(size, batch)
+    elif tensor.shape == (batch, size):
+        return tensor
+    elif tensor.shape != (size, batch):
+        tensor = tensor.reshape(size, batch)
+    return tensor.transpose(0, 1).contiguous()
+
+
+def _normalize_batched_point_matrix(
+    values,
+    *,
+    rows: int,
+    cols: int,
+    batch: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize batched matrix outputs to shape ``(batch, rows, cols)``."""
+    if isinstance(values, IntervalTensor):
+        tensor = values.lower
+    elif isinstance(values, torch.Tensor):
+        tensor = values
+    else:
+        tensor = torch.as_tensor(values, dtype=dtype, device=device)
+    tensor = tensor.to(dtype=dtype, device=device)
+    if tensor.ndim == 2:
+        tensor = tensor.reshape(rows, cols, 1).expand(rows, cols, batch)
+    elif tensor.ndim == 3 and tensor.shape == (batch, rows, cols):
+        return tensor
+    elif tensor.ndim != 3:
+        tensor = tensor.reshape(rows, cols, batch)
+    if tensor.shape == (rows, cols, batch):
+        return tensor.permute(2, 0, 1).contiguous()
+    return tensor.reshape(batch, rows, cols)
+
+
+def _normalize_batched_interval_vector(
+    values,
+    *,
+    size: int,
+    batch: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntervalTensor:
+    """Normalize batched interval vector outputs to shape ``(batch, size)``."""
+    normalized = _normalize_interval_vector(
+        values,
+        size=size * batch,
+        dtype=dtype,
+        device=device,
+    )
+    lower = normalized.lower.reshape(size, batch).transpose(0, 1).contiguous()
+    upper = normalized.upper.reshape(size, batch).transpose(0, 1).contiguous()
+    return IntervalTensor(lower, upper)
+
+
+def _normalize_batched_interval_matrix(
+    values,
+    *,
+    rows: int,
+    cols: int,
+    batch: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntervalTensor:
+    """Normalize batched interval matrix outputs to shape ``(batch, rows, cols)``."""
+    normalized = _normalize_interval_tensor_shape(
+        values,
+        shape=(rows, cols, batch),
+        dtype=dtype,
+        device=device,
+    )
+    return IntervalTensor(
+        normalized.lower.permute(2, 0, 1).contiguous(),
+        normalized.upper.permute(2, 0, 1).contiguous(),
+    )
+
+
+def _normalize_batched_interval_tensor_shape(
+    values,
+    *,
+    leading_shape: tuple[int, ...],
+    batch: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntervalTensor:
+    """Normalize batched interval tensor outputs with trailing box axis."""
+    normalized = _normalize_interval_tensor_shape(
+        values,
+        shape=(*leading_shape, batch),
+        dtype=dtype,
+        device=device,
+    )
+    permute_order = (len(leading_shape), *range(len(leading_shape)))
+    return IntervalTensor(
+        normalized.lower.permute(permute_order).contiguous(),
+        normalized.upper.permute(permute_order).contiguous(),
+    )
+
+
+def _batched_interval_intersection(
+    lower_a: torch.Tensor,
+    upper_a: torch.Tensor,
+    lower_b: torch.Tensor,
+    upper_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Intersect two batches of interval boxes componentwise."""
+    lower = torch.maximum(lower_a, lower_b)
+    upper = torch.minimum(upper_a, upper_b)
+    feasible = torch.all(lower <= upper, dim=1)
+    return lower, upper, feasible
+
+
+def _batched_real_matmul_interval_matrix(
+    matrix: torch.Tensor,
+    interval_matrix: IntervalTensor,
+) -> IntervalTensor:
+    """Multiply a batch of real matrices by a batch of interval matrices."""
+    positive = torch.clamp(matrix, min=0.0)
+    negative = torch.clamp(matrix, max=0.0)
+    lower = torch.matmul(positive, interval_matrix.lower) + torch.matmul(negative, interval_matrix.upper)
+    upper = torch.matmul(positive, interval_matrix.upper) + torch.matmul(negative, interval_matrix.lower)
+    return IntervalTensor(lower, upper)
+
+
+def _batched_interval_matrix_vector_product(
+    interval_matrix: IntervalTensor,
+    vector_lower: torch.Tensor,
+    vector_upper: torch.Tensor,
+) -> IntervalTensor:
+    """Multiply a batch of interval matrices by a batch of interval vectors."""
+    coeff_min = torch.minimum(interval_matrix.lower, interval_matrix.upper)
+    coeff_max = torch.maximum(interval_matrix.lower, interval_matrix.upper)
+    pos = torch.clamp(coeff_max, min=0.0)
+    neg = torch.clamp(coeff_min, max=0.0)
+    lower = torch.matmul(pos, vector_lower.unsqueeze(-1)).squeeze(-1) + torch.matmul(
+        neg, vector_upper.unsqueeze(-1)
+    ).squeeze(-1)
+    upper = torch.matmul(pos, vector_upper.unsqueeze(-1)).squeeze(-1) + torch.matmul(
+        neg, vector_lower.unsqueeze(-1)
+    ).squeeze(-1)
+    return IntervalTensor(lower, upper)
+
+
+def _interval_intersection(
+    lower_a: torch.Tensor,
+    upper_a: torch.Tensor,
+    lower_b: torch.Tensor,
+    upper_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Intersect two interval boxes componentwise."""
+    lower = torch.maximum(lower_a, lower_b)
+    upper = torch.minimum(upper_a, upper_b)
+    feasible = bool(torch.all(lower <= upper))
+    return lower, upper, feasible
+
+
+def _real_matmul_interval_matrix(
+    matrix: torch.Tensor,
+    interval_matrix: IntervalTensor,
+) -> IntervalTensor:
+    """Multiply a real matrix by an interval matrix."""
+    positive = torch.clamp(matrix, min=0.0)
+    negative = torch.clamp(matrix, max=0.0)
+    lower = positive @ interval_matrix.lower + negative @ interval_matrix.upper
+    upper = positive @ interval_matrix.upper + negative @ interval_matrix.lower
+    return IntervalTensor(lower, upper)
+
+
+def _interval_matrix_vector_product(
+    interval_matrix: IntervalTensor,
+    vector_lower: torch.Tensor,
+    vector_upper: torch.Tensor,
+) -> IntervalTensor:
+    """Multiply one interval matrix by one interval vector."""
+    positive = torch.clamp(interval_matrix.lower, min=0.0)
+    negative = torch.clamp(interval_matrix.upper, max=0.0)
+    # Use coefficient bounds that preserve containment for sign-indefinite entries.
+    coeff_min = torch.minimum(interval_matrix.lower, interval_matrix.upper)
+    coeff_max = torch.maximum(interval_matrix.lower, interval_matrix.upper)
+    pos = torch.clamp(coeff_max, min=0.0)
+    neg = torch.clamp(coeff_min, max=0.0)
+    lower = pos @ vector_lower + neg @ vector_upper
+    upper = pos @ vector_upper + neg @ vector_lower
+    return IntervalTensor(lower, upper)
+
+
+def _interval_scalar_multiply(
+    scalar_lower: torch.Tensor,
+    scalar_upper: torch.Tensor,
+    values: IntervalTensor,
+) -> IntervalTensor:
+    """Multiply a scalar interval by an interval matrix/tensor."""
+    candidates = torch.stack(
+        (
+            scalar_lower * values.lower,
+            scalar_lower * values.upper,
+            scalar_upper * values.lower,
+            scalar_upper * values.upper,
+        ),
+        dim=0,
+    )
+    return IntervalTensor(candidates.min(dim=0).values, candidates.max(dim=0).values)
+
+
+def _interval_scalar_divide(
+    numerator_lower: torch.Tensor,
+    numerator_upper: torch.Tensor,
+    denominator_lower: torch.Tensor,
+    denominator_upper: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Divide one scalar interval by another, rejecting zero-crossing denominators."""
+    if bool(((denominator_lower <= 0) & (denominator_upper >= 0)).item()):
+        return numerator_lower, numerator_upper, False
+    candidates = torch.stack(
+        (
+            numerator_lower / denominator_lower,
+            numerator_lower / denominator_upper,
+            numerator_upper / denominator_lower,
+            numerator_upper / denominator_upper,
+        ),
+        dim=0,
+    )
+    return candidates.min(dim=0).values, candidates.max(dim=0).values, True
+
+
+def _hansen_sengupta_refine(
+    midpoint: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    preconditioned_jacobian: IntervalTensor,
+    rhs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Run one diagonal Hansen-Sengupta style Gauss-Seidel refinement pass."""
+    y_lower = lower - midpoint
+    y_upper = upper - midpoint
+    next_lower = y_lower.clone()
+    next_upper = y_upper.clone()
+
+    dim = midpoint.numel()
+    for row in range(dim):
+        rhs_lower = rhs[row].clone()
+        rhs_upper = rhs[row].clone()
+        for col in range(dim):
+            if col == row:
+                continue
+            coeff_lower = preconditioned_jacobian.lower[row, col]
+            coeff_upper = preconditioned_jacobian.upper[row, col]
+            vec_lower = next_lower[col] if col < row else y_lower[col]
+            vec_upper = next_upper[col] if col < row else y_upper[col]
+            candidates = torch.stack(
+                (
+                    coeff_lower * vec_lower,
+                    coeff_lower * vec_upper,
+                    coeff_upper * vec_lower,
+                    coeff_upper * vec_upper,
+                ),
+                dim=0,
+            )
+            rhs_lower = rhs_lower - candidates.max(dim=0).values
+            rhs_upper = rhs_upper - candidates.min(dim=0).values
+
+        denom_lower = preconditioned_jacobian.lower[row, row]
+        denom_upper = preconditioned_jacobian.upper[row, row]
+        div_lower, div_upper, valid = _interval_scalar_divide(
+            rhs_lower,
+            rhs_upper,
+            denom_lower,
+            denom_upper,
+        )
+        if not valid:
+            return lower, upper, False
+        next_lower[row], next_upper[row], feasible = _interval_intersection(
+            next_lower[row: row + 1],
+            next_upper[row: row + 1],
+            div_lower.reshape(1),
+            div_upper.reshape(1),
+        )
+        if not feasible:
+            return lower, upper, False
+
+    return midpoint + next_lower, midpoint + next_upper, True
+
+
+def _batched_hansen_sengupta_refine(
+    midpoint: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    preconditioned_jacobian: IntervalTensor,
+    rhs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run one batched diagonal Hansen-Sengupta refinement pass."""
+    y_lower = lower - midpoint
+    y_upper = upper - midpoint
+    next_lower = y_lower.clone()
+    next_upper = y_upper.clone()
+    feasible = torch.ones((midpoint.shape[0],), dtype=torch.bool, device=midpoint.device)
+
+    dim = midpoint.shape[1]
+    for row in range(dim):
+        rhs_lower = rhs[:, row].clone()
+        rhs_upper = rhs[:, row].clone()
+        for col in range(dim):
+            if col == row:
+                continue
+            coeff_lower = preconditioned_jacobian.lower[:, row, col]
+            coeff_upper = preconditioned_jacobian.upper[:, row, col]
+            vec_lower = next_lower[:, col] if col < row else y_lower[:, col]
+            vec_upper = next_upper[:, col] if col < row else y_upper[:, col]
+            candidates = torch.stack(
+                (
+                    coeff_lower * vec_lower,
+                    coeff_lower * vec_upper,
+                    coeff_upper * vec_lower,
+                    coeff_upper * vec_upper,
+                ),
+                dim=0,
+            )
+            rhs_lower = rhs_lower - candidates.max(dim=0).values
+            rhs_upper = rhs_upper - candidates.min(dim=0).values
+
+        denom_lower = preconditioned_jacobian.lower[:, row, row]
+        denom_upper = preconditioned_jacobian.upper[:, row, row]
+        valid = ~((denom_lower <= 0) & (denom_upper >= 0))
+        feasible &= valid
+        safe_lower = torch.where(valid, denom_lower, torch.ones_like(denom_lower))
+        safe_upper = torch.where(valid, denom_upper, torch.ones_like(denom_upper))
+        candidates = torch.stack(
+            (
+                rhs_lower / safe_lower,
+                rhs_lower / safe_upper,
+                rhs_upper / safe_lower,
+                rhs_upper / safe_upper,
+            ),
+            dim=0,
+        )
+        div_lower = candidates.min(dim=0).values
+        div_upper = candidates.max(dim=0).values
+        next_lower[:, row] = torch.maximum(next_lower[:, row], div_lower)
+        next_upper[:, row] = torch.minimum(next_upper[:, row], div_upper)
+        feasible &= next_lower[:, row] <= next_upper[:, row]
+
+    return midpoint + next_lower, midpoint + next_upper, feasible
+
+
+def _interval_matrix_is_positive_definite(interval_matrix: IntervalTensor) -> bool:
+    """Use a Gershgorin-style sufficient test for interval positive definiteness."""
+    lower = interval_matrix.lower
+    upper = interval_matrix.upper
+    dim = lower.shape[0]
+    for row in range(dim):
+        diag_lower = lower[row, row]
+        radius = torch.sum(
+            torch.maximum(torch.abs(lower[row]), torch.abs(upper[row]))
+        ) - torch.maximum(torch.abs(lower[row, row]), torch.abs(upper[row, row]))
+        if not bool((diag_lower > radius).item()):
+            return False
+    return True
+
+
+def _interval_matrix_is_positive_definite_batch(interval_matrix: IntervalTensor) -> torch.Tensor:
+    """Batched Gershgorin-style sufficient test for interval positive definiteness."""
+    diag_lower = torch.diagonal(interval_matrix.lower, dim1=-2, dim2=-1)
+    abs_radius = torch.maximum(torch.abs(interval_matrix.lower), torch.abs(interval_matrix.upper)).sum(dim=-1)
+    abs_diag = torch.maximum(torch.abs(diag_lower), torch.abs(torch.diagonal(interval_matrix.upper, dim1=-2, dim2=-1)))
+    radius = abs_radius - abs_diag
+    return torch.all(diag_lower > radius, dim=-1)
 
 
 def build_constraint_dependency_mask(
@@ -1302,8 +1918,9 @@ def rule_out_domains(
     constraint_dependency_mask: torch.Tensor | None = None,
     prunable_mask: torch.Tensor | None = None,
     return_keep_mask: bool = False,
+    use_mccormick: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Prune boxes with one shared McCormick-aware symbolic evaluation."""
+    """Prune boxes using interval enclosures for constraints and gradients."""
     if len(lower) == 0:
         if return_keep_mask:
             keep = torch.empty((0,), dtype=torch.bool, device=lower.device)
@@ -1315,7 +1932,13 @@ def rule_out_domains(
     keep = torch.ones(num_boxes, dtype=torch.bool, device=device)
 
     consts = (
-        _evaluate_pruning_bounds(constraints, lower, upper, unpack=False)
+        _evaluate_pruning_bounds(
+            constraints,
+            lower,
+            upper,
+            unpack=False,
+            use_mccormick=use_mccormick,
+        )
         if constraints is not None
         else None
     )
@@ -1326,7 +1949,13 @@ def rule_out_domains(
     if grad_fn is not None and mins is not None and maxes is not None and bool(torch.any(keep)):
         grad_lower = lower[keep]
         grad_upper = upper[keep]
-        grads = _evaluate_pruning_bounds(grad_fn, grad_lower, grad_upper, unpack=True)
+        grads = _evaluate_pruning_bounds(
+            grad_fn,
+            grad_lower,
+            grad_upper,
+            unpack=True,
+            use_mccormick=use_mccormick,
+        )
         if grads is None:
             raise RuntimeError(
                 "McCormick and interval gradient evaluation both failed."
@@ -1387,6 +2016,7 @@ def build_domain_pruner(
     constraint_dependency_mask: torch.Tensor | None,
     prunable_mask: torch.Tensor | None = None,
     return_keep_mask: bool = False,
+    use_mccormick: bool = False,
 ) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Create one reusable box-pruning callable for the optimization loop."""
     return partial(
@@ -1398,6 +2028,7 @@ def build_domain_pruner(
         constraint_dependency_mask=constraint_dependency_mask,
         prunable_mask=prunable_mask,
         return_keep_mask=return_keep_mask,
+        use_mccormick=use_mccormick,
     )
 
 
@@ -1598,6 +2229,1351 @@ def point_is_feasible(
     return bool(torch.all(values <= tol))
 
 
+def _newton_stats_template() -> dict[str, Any]:
+    """Create one mutable stats dictionary for local Newton search."""
+    return {
+        "requested": 0,
+        "attempted": 0,
+        "parallel_attempted_boxes": 0,
+        "succeeded": 0,
+        "certified_unique": 0,
+        "certified_local_minimum": 0,
+        "kkt_consistent": 0,
+        "fallback_points": 0,
+        "fallback_reasons": {},
+    }
+
+
+def _record_newton_fallback(stats: dict[str, Any], reason: str) -> None:
+    """Accumulate one named fallback reason."""
+    stats["fallback_points"] += 1
+    stats["fallback_reasons"][reason] = stats["fallback_reasons"].get(reason, 0) + 1
+
+
+def _make_empty_feasible_points(
+    *,
+    dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Allocate an empty feasible-point capture tensor."""
+    return torch.empty((0, dim), dtype=dtype, device=device)
+
+
+def _evaluate_box_constraints(
+    constraints: Callable | None,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> IntervalTensor:
+    """Evaluate interval constraint bounds on one box."""
+    if constraints is None:
+        return IntervalTensor(
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+        )
+    raw_values = _call_box_function(constraints, lower, upper)
+    if isinstance(raw_values, IntervalTensor):
+        if raw_values.lower.ndim == 2 and raw_values.lower.shape[-1] == 1:
+            return IntervalTensor(raw_values.lower[:, 0], raw_values.upper[:, 0])
+        return _normalize_interval_vector(
+            raw_values,
+            size=int(raw_values.lower.reshape(-1).numel()),
+            dtype=lower.dtype,
+            device=lower.device,
+        )
+    stacked = stack_symbolic_outputs(raw_values, create_tensor_tuple(lower.unsqueeze(0), upper.unsqueeze(0)))
+    if stacked is None:
+        return IntervalTensor(
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+            torch.empty((0,), dtype=lower.dtype, device=lower.device),
+        )
+    return _normalize_interval_vector(
+        stacked,
+        size=int(stacked.lower.reshape(-1).numel()) if isinstance(stacked, IntervalTensor) else int(torch.as_tensor(stacked).reshape(-1).numel()),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+
+
+def _estimate_multiplier_midpoint(
+    gradient: torch.Tensor,
+    jacobian: torch.Tensor,
+    active_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Estimate one nonnegative multiplier vector from a midpoint active set."""
+    num_constraints = jacobian.shape[0]
+    multipliers = torch.zeros((num_constraints,), dtype=gradient.dtype, device=gradient.device)
+    if num_constraints == 0 or not bool(torch.any(active_mask)):
+        return multipliers
+    active_indices = torch.nonzero(active_mask, as_tuple=False).flatten()
+    active_jacobian = jacobian[active_indices]
+    try:
+        solution = torch.linalg.lstsq(active_jacobian.transpose(0, 1), -gradient.unsqueeze(1)).solution.squeeze(1)
+    except RuntimeError:
+        solution = torch.zeros((len(active_indices),), dtype=gradient.dtype, device=gradient.device)
+    multipliers[active_indices] = torch.clamp(solution, min=0.0)
+    return multipliers
+
+
+def _estimate_multiplier_midpoint_batch(
+    gradient: torch.Tensor,
+    jacobian: torch.Tensor,
+    active_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Estimate one nonnegative multiplier vector per box without Python loops."""
+    batch, num_constraints = active_mask.shape
+    if num_constraints == 0:
+        return torch.zeros((batch, 0), dtype=gradient.dtype, device=gradient.device)
+    masked_jacobian_t = jacobian.transpose(1, 2) * active_mask.unsqueeze(1).to(dtype=gradient.dtype)
+    rhs = -gradient.unsqueeze(-1)
+    try:
+        solution = torch.matmul(torch.linalg.pinv(masked_jacobian_t), rhs).squeeze(-1)
+    except RuntimeError:
+        solution = torch.zeros((batch, num_constraints), dtype=gradient.dtype, device=gradient.device)
+    return torch.clamp(solution, min=0.0) * active_mask.to(dtype=gradient.dtype)
+
+
+def _build_kkt_point_system(
+    x_mid: torch.Tensor,
+    lambda_mid: torch.Tensor,
+    slack_mid: torch.Tensor,
+    *,
+    grad_mid: torch.Tensor,
+    hessian_mid: torch.Tensor,
+    constraint_mid: torch.Tensor,
+    jacobian_mid: torch.Tensor,
+    constraint_hessian_mid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build the pointwise primal-dual KKT residual and Jacobian."""
+    dim = x_mid.numel()
+    num_constraints = constraint_mid.numel()
+
+    lagrangian_hessian = hessian_mid.clone()
+    for constraint_idx in range(num_constraints):
+        lagrangian_hessian = lagrangian_hessian + lambda_mid[constraint_idx] * constraint_hessian_mid[constraint_idx]
+
+    stationarity = grad_mid + jacobian_mid.transpose(0, 1) @ lambda_mid
+    primal = constraint_mid + slack_mid
+    complementarity = lambda_mid * slack_mid
+    residual = torch.cat((stationarity, primal, complementarity), dim=0)
+
+    jacobian = torch.zeros(
+        (dim + 2 * num_constraints, dim + 2 * num_constraints),
+        dtype=x_mid.dtype,
+        device=x_mid.device,
+    )
+    jacobian[:dim, :dim] = lagrangian_hessian
+    if num_constraints > 0:
+        jacobian[:dim, dim: dim + num_constraints] = jacobian_mid.transpose(0, 1)
+        jacobian[dim: dim + num_constraints, :dim] = jacobian_mid
+        jacobian[dim: dim + num_constraints, dim + num_constraints:] = torch.eye(
+            num_constraints,
+            dtype=x_mid.dtype,
+            device=x_mid.device,
+        )
+        jacobian[dim + num_constraints:, dim: dim + num_constraints] = torch.diag(slack_mid)
+        jacobian[dim + num_constraints:, dim + num_constraints:] = torch.diag(lambda_mid)
+    return residual, jacobian
+
+
+def _build_kkt_interval_jacobian(
+    x_lower: torch.Tensor,
+    x_upper: torch.Tensor,
+    lambda_lower: torch.Tensor,
+    lambda_upper: torch.Tensor,
+    slack_lower: torch.Tensor,
+    slack_upper: torch.Tensor,
+    *,
+    hessian_interval: IntervalTensor,
+    jacobian_interval: IntervalTensor,
+    constraint_hessian_interval: IntervalTensor,
+) -> IntervalTensor:
+    """Build one interval Jacobian enclosure for the primal-dual KKT system."""
+    dim = x_lower.numel()
+    num_constraints = lambda_lower.numel()
+    total_dim = dim + 2 * num_constraints
+    lower = torch.zeros((total_dim, total_dim), dtype=x_lower.dtype, device=x_lower.device)
+    upper = torch.zeros((total_dim, total_dim), dtype=x_lower.dtype, device=x_lower.device)
+
+    lagrangian_hessian = hessian_interval
+    for constraint_idx in range(num_constraints):
+        weighted = _interval_scalar_multiply(
+            lambda_lower[constraint_idx],
+            lambda_upper[constraint_idx],
+            IntervalTensor(
+                constraint_hessian_interval.lower[constraint_idx],
+                constraint_hessian_interval.upper[constraint_idx],
+            ),
+        )
+        lagrangian_hessian = IntervalTensor(
+            lagrangian_hessian.lower + weighted.lower,
+            lagrangian_hessian.upper + weighted.upper,
+        )
+
+    lower[:dim, :dim] = lagrangian_hessian.lower
+    upper[:dim, :dim] = lagrangian_hessian.upper
+
+    if num_constraints > 0:
+        lower[:dim, dim: dim + num_constraints] = jacobian_interval.lower.transpose(0, 1)
+        upper[:dim, dim: dim + num_constraints] = jacobian_interval.upper.transpose(0, 1)
+        lower[dim: dim + num_constraints, :dim] = jacobian_interval.lower
+        upper[dim: dim + num_constraints, :dim] = jacobian_interval.upper
+        eye = torch.eye(num_constraints, dtype=x_lower.dtype, device=x_lower.device)
+        lower[dim: dim + num_constraints, dim + num_constraints:] = eye
+        upper[dim: dim + num_constraints, dim + num_constraints:] = eye
+        lower[dim + num_constraints:, dim: dim + num_constraints] = torch.diag(slack_lower)
+        upper[dim + num_constraints:, dim: dim + num_constraints] = torch.diag(slack_upper)
+        lower[dim + num_constraints:, dim + num_constraints:] = torch.diag(lambda_lower)
+        upper[dim + num_constraints:, dim + num_constraints:] = torch.diag(lambda_upper)
+
+    return IntervalTensor(lower, upper)
+
+
+def _build_kkt_point_system_batch(
+    lambda_mid: torch.Tensor,
+    slack_mid: torch.Tensor,
+    *,
+    grad_mid: torch.Tensor,
+    hessian_mid: torch.Tensor,
+    constraint_mid: torch.Tensor,
+    jacobian_mid: torch.Tensor,
+    constraint_hessian_mid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build batched primal-dual KKT residuals and Jacobians."""
+    batch, dim = grad_mid.shape
+    num_constraints = constraint_mid.shape[1]
+    total_dim = dim + 2 * num_constraints
+
+    lagrangian_hessian = hessian_mid + torch.sum(
+        lambda_mid.unsqueeze(-1).unsqueeze(-1) * constraint_hessian_mid,
+        dim=1,
+    )
+    stationarity = grad_mid + torch.matmul(jacobian_mid.transpose(1, 2), lambda_mid.unsqueeze(-1)).squeeze(-1)
+    primal = constraint_mid + slack_mid
+    complementarity = lambda_mid * slack_mid
+    residual = torch.cat((stationarity, primal, complementarity), dim=1)
+
+    jacobian = torch.zeros((batch, total_dim, total_dim), dtype=grad_mid.dtype, device=grad_mid.device)
+    jacobian[:, :dim, :dim] = lagrangian_hessian
+    if num_constraints > 0:
+        jacobian[:, :dim, dim : dim + num_constraints] = jacobian_mid.transpose(1, 2)
+        jacobian[:, dim : dim + num_constraints, :dim] = jacobian_mid
+        jacobian[:, dim : dim + num_constraints, dim + num_constraints :] = (
+            torch.eye(num_constraints, dtype=grad_mid.dtype, device=grad_mid.device).unsqueeze(0).expand(batch, -1, -1)
+        )
+        jacobian[:, dim + num_constraints :, dim : dim + num_constraints] = torch.diag_embed(slack_mid)
+        jacobian[:, dim + num_constraints :, dim + num_constraints :] = torch.diag_embed(lambda_mid)
+    return residual, jacobian
+
+
+def _build_kkt_interval_jacobian_batch(
+    lambda_lower: torch.Tensor,
+    lambda_upper: torch.Tensor,
+    slack_lower: torch.Tensor,
+    slack_upper: torch.Tensor,
+    *,
+    hessian_interval: IntervalTensor,
+    jacobian_interval: IntervalTensor,
+    constraint_hessian_interval: IntervalTensor,
+) -> IntervalTensor:
+    """Build a batched interval Jacobian enclosure for the primal-dual KKT system."""
+    batch, dim, _ = hessian_interval.lower.shape
+    num_constraints = lambda_lower.shape[1]
+    total_dim = dim + 2 * num_constraints
+
+    if num_constraints > 0:
+        lambda_candidates = torch.stack(
+            (
+                lambda_lower.unsqueeze(-1).unsqueeze(-1) * constraint_hessian_interval.lower,
+                lambda_lower.unsqueeze(-1).unsqueeze(-1) * constraint_hessian_interval.upper,
+                lambda_upper.unsqueeze(-1).unsqueeze(-1) * constraint_hessian_interval.lower,
+                lambda_upper.unsqueeze(-1).unsqueeze(-1) * constraint_hessian_interval.upper,
+            ),
+            dim=0,
+        )
+        lagrangian_lower = hessian_interval.lower + lambda_candidates.min(dim=0).values.sum(dim=1)
+        lagrangian_upper = hessian_interval.upper + lambda_candidates.max(dim=0).values.sum(dim=1)
+    else:
+        lagrangian_lower = hessian_interval.lower
+        lagrangian_upper = hessian_interval.upper
+
+    lower = torch.zeros((batch, total_dim, total_dim), dtype=hessian_interval.lower.dtype, device=hessian_interval.lower.device)
+    upper = torch.zeros_like(lower)
+    lower[:, :dim, :dim] = lagrangian_lower
+    upper[:, :dim, :dim] = lagrangian_upper
+
+    if num_constraints > 0:
+        lower[:, :dim, dim : dim + num_constraints] = jacobian_interval.lower.transpose(1, 2)
+        upper[:, :dim, dim : dim + num_constraints] = jacobian_interval.upper.transpose(1, 2)
+        lower[:, dim : dim + num_constraints, :dim] = jacobian_interval.lower
+        upper[:, dim : dim + num_constraints, :dim] = jacobian_interval.upper
+        eye = torch.eye(num_constraints, dtype=lower.dtype, device=lower.device).unsqueeze(0).expand(batch, -1, -1)
+        lower[:, dim : dim + num_constraints, dim + num_constraints :] = eye
+        upper[:, dim : dim + num_constraints, dim + num_constraints :] = eye
+        lower[:, dim + num_constraints :, dim : dim + num_constraints] = torch.diag_embed(slack_lower)
+        upper[:, dim + num_constraints :, dim : dim + num_constraints] = torch.diag_embed(slack_upper)
+        lower[:, dim + num_constraints :, dim + num_constraints :] = torch.diag_embed(lambda_lower)
+        upper[:, dim + num_constraints :, dim + num_constraints :] = torch.diag_embed(lambda_upper)
+
+    return IntervalTensor(lower, upper)
+
+
+def _attempt_unconstrained_newton_box(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    grad_fn: Callable,
+    hessian_fn: Callable,
+) -> tuple[torch.Tensor | int, dict[str, Any]]:
+    """Attempt one Krawczyk/Hansen-Sengupta refinement on ``∇f(x)=0``."""
+    device = lower.device
+    dtype = lower.dtype
+    dim = lower.numel()
+    stats = {
+        "status": "fallback",
+        "reason": "unknown",
+        "certified_unique": False,
+        "certified_local_minimum": False,
+        "kkt_consistent": False,
+    }
+
+    gradient_box = _normalize_interval_vector(
+        _call_box_function(grad_fn, lower, upper),
+        size=dim,
+        dtype=dtype,
+        device=device,
+    )
+    if bool(torch.any((gradient_box.lower > 0) | (gradient_box.upper < 0))):
+        stats["reason"] = "no_stationary_point_in_box"
+        return -1, stats
+
+    midpoint = (lower + upper) / 2
+    gradient_mid = _normalize_point_vector(
+        _call_point_function(grad_fn, midpoint),
+        size=dim,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_mid = _normalize_point_matrix(
+        _call_point_function(hessian_fn, midpoint),
+        rows=dim,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_box = _normalize_interval_matrix(
+        _call_box_function(hessian_fn, lower, upper),
+        rows=dim,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    )
+    if not bool(torch.isfinite(hessian_box.lower).all() and torch.isfinite(hessian_box.upper).all()):
+        stats["reason"] = "nonfinite_interval_derivatives"
+        return -1, stats
+
+    try:
+        preconditioner = torch.linalg.inv(hessian_mid)
+    except RuntimeError:
+        stats["reason"] = "singular_midpoint_system"
+        return -1, stats
+
+    preconditioned_jacobian = _real_matmul_interval_matrix(preconditioner, hessian_box)
+    identity = torch.eye(dim, dtype=dtype, device=device)
+    correction_matrix = IntervalTensor(
+        identity - preconditioned_jacobian.upper,
+        identity - preconditioned_jacobian.lower,
+    )
+    shifted_box = _interval_matrix_vector_product(
+        correction_matrix,
+        lower - midpoint,
+        upper - midpoint,
+    )
+    center = midpoint - preconditioner @ gradient_mid
+    krawczyk_lower = center + shifted_box.lower
+    krawczyk_upper = center + shifted_box.upper
+    contracted_lower, contracted_upper, feasible = _interval_intersection(
+        lower,
+        upper,
+        krawczyk_lower,
+        krawczyk_upper,
+    )
+    if not feasible:
+        stats["reason"] = "krawczyk_empty_intersection"
+        return -1, stats
+
+    if bool(torch.allclose(contracted_lower, lower) and torch.allclose(contracted_upper, upper)):
+        stats["reason"] = "krawczyk_noncontraction"
+        return -1, stats
+
+    hs_lower, hs_upper, hs_feasible = _hansen_sengupta_refine(
+        midpoint,
+        contracted_lower,
+        contracted_upper,
+        preconditioned_jacobian,
+        -preconditioner @ gradient_mid,
+    )
+    if hs_feasible:
+        contracted_lower, contracted_upper, _ = _interval_intersection(
+            contracted_lower,
+            contracted_upper,
+            hs_lower,
+            hs_upper,
+        )
+
+    stats["status"] = "success"
+    stats["reason"] = "success"
+    stats["certified_unique"] = bool(
+        torch.all(krawczyk_lower > lower) and torch.all(krawczyk_upper < upper)
+    )
+    stats["certified_local_minimum"] = _interval_matrix_is_positive_definite(hessian_box)
+    candidate = (contracted_lower + contracted_upper) / 2
+    return candidate, stats
+
+
+def _attempt_kkt_newton_box(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    constraints: Callable,
+    grad_fn: Callable,
+    hessian_fn: Callable,
+    constraint_jacobian_fn: Callable,
+    constraint_hessian_fn: Callable,
+) -> tuple[torch.Tensor | int, dict[str, Any]]:
+    """Attempt one Krawczyk/Hansen-Sengupta refinement on the primal-dual KKT system."""
+    device = lower.device
+    dtype = lower.dtype
+    dim = lower.numel()
+    stats = {
+        "status": "fallback",
+        "reason": "unknown",
+        "certified_unique": False,
+        "certified_local_minimum": False,
+        "kkt_consistent": False,
+    }
+
+    def _heuristic_kkt_candidate(augmented_point: torch.Tensor) -> tuple[torch.Tensor | int, bool]:
+        x_candidate = torch.minimum(torch.maximum(augmented_point[:dim], lower), upper)
+        lambda_candidate = torch.clamp(augmented_point[dim: dim + num_constraints], min=0.0)
+        slack_candidate = torch.clamp(augmented_point[dim + num_constraints:], min=0.0)
+        if not point_is_feasible(x_candidate, constraints, max_constraint_violation=1e-6):
+            return -1, False
+        candidate_constraint_mid = _normalize_point_vector(
+            stack_constraint_values(constraints, x_candidate),
+            size=num_constraints,
+            dtype=dtype,
+            device=device,
+        )
+        candidate_grad_mid = _normalize_point_vector(
+            _call_point_function(grad_fn, x_candidate),
+            size=dim,
+            dtype=dtype,
+            device=device,
+        )
+        candidate_hessian_mid = _normalize_point_matrix(
+            _call_point_function(hessian_fn, x_candidate),
+            rows=dim,
+            cols=dim,
+            dtype=dtype,
+            device=device,
+        )
+        candidate_jacobian_mid = _normalize_point_matrix(
+            _call_point_function(constraint_jacobian_fn, x_candidate),
+            rows=num_constraints,
+            cols=dim,
+            dtype=dtype,
+            device=device,
+        )
+        candidate_constraint_hessian_mid = _normalize_point_matrix(
+            _call_point_function(constraint_hessian_fn, x_candidate),
+            rows=num_constraints * dim,
+            cols=dim,
+            dtype=dtype,
+            device=device,
+        ).reshape(num_constraints, dim, dim)
+        residual, _ = _build_kkt_point_system(
+            x_candidate,
+            lambda_candidate,
+            slack_candidate,
+            grad_mid=candidate_grad_mid,
+            hessian_mid=candidate_hessian_mid,
+            constraint_mid=candidate_constraint_mid,
+            jacobian_mid=candidate_jacobian_mid,
+            constraint_hessian_mid=candidate_constraint_hessian_mid,
+        )
+        if float(torch.max(torch.abs(residual)).item()) > 5e-2:
+            return -1, False
+        return x_candidate, True
+
+    midpoint = (lower + upper) / 2
+    constraint_mid = _normalize_point_vector(
+        stack_constraint_values(constraints, midpoint),
+        size=int(stack_constraint_values(constraints, midpoint).reshape(-1).numel()),
+        dtype=dtype,
+        device=device,
+    )
+    num_constraints = constraint_mid.numel()
+    if num_constraints == 0:
+        return _attempt_unconstrained_newton_box(
+            lower,
+            upper,
+            grad_fn=grad_fn,
+            hessian_fn=hessian_fn,
+        )
+
+    grad_mid = _normalize_point_vector(
+        _call_point_function(grad_fn, midpoint),
+        size=dim,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_mid = _normalize_point_matrix(
+        _call_point_function(hessian_fn, midpoint),
+        rows=dim,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    )
+    jacobian_mid = _normalize_point_matrix(
+        _call_point_function(constraint_jacobian_fn, midpoint),
+        rows=num_constraints,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    )
+    constraint_hessian_mid = _normalize_point_matrix(
+        _call_point_function(constraint_hessian_fn, midpoint),
+        rows=num_constraints * dim,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    ).reshape(num_constraints, dim, dim)
+
+    active_mask = constraint_mid >= -1e-6
+    lambda_mid = _estimate_multiplier_midpoint(grad_mid, jacobian_mid, active_mask)
+    slack_mid = torch.clamp(-constraint_mid, min=1e-6)
+
+    constraint_box = _evaluate_box_constraints(constraints, lower, upper)
+    jacobian_box = _normalize_interval_matrix(
+        _call_box_function(constraint_jacobian_fn, lower, upper),
+        rows=num_constraints,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_box = _normalize_interval_matrix(
+        _call_box_function(hessian_fn, lower, upper),
+        rows=dim,
+        cols=dim,
+        dtype=dtype,
+        device=device,
+    )
+    constraint_hessian_box = _normalize_interval_tensor_shape(
+        _call_box_function(constraint_hessian_fn, lower, upper),
+        shape=(num_constraints, dim, dim),
+        dtype=dtype,
+        device=device,
+    )
+    if not bool(torch.isfinite(jacobian_box.lower).all() and torch.isfinite(jacobian_box.upper).all()):
+        stats["reason"] = "nonfinite_interval_derivatives"
+        return -1, stats
+
+    lambda_upper = torch.maximum(2.0 * lambda_mid + 1.0, torch.ones_like(lambda_mid))
+    slack_upper = torch.maximum(
+        torch.maximum(torch.clamp(-constraint_box.lower, min=0.0), 2.0 * slack_mid),
+        torch.ones_like(slack_mid),
+    )
+
+    residual_mid, jacobian_mid_kkt = _build_kkt_point_system(
+        midpoint,
+        lambda_mid,
+        slack_mid,
+        grad_mid=grad_mid,
+        hessian_mid=hessian_mid,
+        constraint_mid=constraint_mid,
+        jacobian_mid=jacobian_mid,
+        constraint_hessian_mid=constraint_hessian_mid,
+    )
+    try:
+        preconditioner = torch.linalg.inv(jacobian_mid_kkt)
+    except RuntimeError:
+        stats["reason"] = "singular_midpoint_system"
+        return -1, stats
+
+    kkt_box = _build_kkt_interval_jacobian(
+        lower,
+        upper,
+        torch.zeros_like(lambda_mid),
+        lambda_upper,
+        torch.zeros_like(slack_mid),
+        slack_upper,
+        hessian_interval=hessian_box,
+        jacobian_interval=jacobian_box,
+        constraint_hessian_interval=constraint_hessian_box,
+    )
+    if not bool(torch.isfinite(kkt_box.lower).all() and torch.isfinite(kkt_box.upper).all()):
+        stats["reason"] = "nonfinite_interval_derivatives"
+        return -1, stats
+
+    augmented_midpoint = torch.cat((midpoint, lambda_mid, slack_mid), dim=0)
+    augmented_lower = torch.cat(
+        (lower, torch.zeros_like(lambda_mid), torch.zeros_like(slack_mid)),
+        dim=0,
+    )
+    augmented_upper = torch.cat((upper, lambda_upper, slack_upper), dim=0)
+
+    preconditioned_jacobian = _real_matmul_interval_matrix(preconditioner, kkt_box)
+    identity = torch.eye(augmented_midpoint.numel(), dtype=dtype, device=device)
+    correction_matrix = IntervalTensor(
+        identity - preconditioned_jacobian.upper,
+        identity - preconditioned_jacobian.lower,
+    )
+    shifted_box = _interval_matrix_vector_product(
+        correction_matrix,
+        augmented_lower - augmented_midpoint,
+        augmented_upper - augmented_midpoint,
+    )
+    center = augmented_midpoint - preconditioner @ residual_mid
+    krawczyk_lower = center + shifted_box.lower
+    krawczyk_upper = center + shifted_box.upper
+    contracted_lower, contracted_upper, feasible = _interval_intersection(
+        augmented_lower,
+        augmented_upper,
+        krawczyk_lower,
+        krawczyk_upper,
+    )
+    if not feasible:
+        heuristic_candidate, heuristic_ok = _heuristic_kkt_candidate(center)
+        if heuristic_ok:
+            stats["status"] = "success"
+            stats["reason"] = "heuristic_kkt_newton"
+            stats["kkt_consistent"] = True
+            return heuristic_candidate, stats
+        stats["reason"] = "krawczyk_empty_intersection"
+        return -1, stats
+
+    if bool(torch.allclose(contracted_lower, augmented_lower) and torch.allclose(contracted_upper, augmented_upper)):
+        heuristic_candidate, heuristic_ok = _heuristic_kkt_candidate(center)
+        if heuristic_ok:
+            stats["status"] = "success"
+            stats["reason"] = "heuristic_kkt_newton"
+            stats["kkt_consistent"] = True
+            return heuristic_candidate, stats
+        stats["reason"] = "krawczyk_noncontraction"
+        return -1, stats
+
+    hs_lower, hs_upper, hs_feasible = _hansen_sengupta_refine(
+        augmented_midpoint,
+        contracted_lower,
+        contracted_upper,
+        preconditioned_jacobian,
+        -preconditioner @ residual_mid,
+    )
+    if hs_feasible:
+        contracted_lower, contracted_upper, _ = _interval_intersection(
+            contracted_lower,
+            contracted_upper,
+            hs_lower,
+            hs_upper,
+        )
+
+    candidate = (contracted_lower[:dim] + contracted_upper[:dim]) / 2
+    candidate_lambda = (contracted_lower[dim: dim + num_constraints] + contracted_upper[dim: dim + num_constraints]) / 2
+    candidate_slack = (contracted_lower[dim + num_constraints:] + contracted_upper[dim + num_constraints:]) / 2
+    candidate_constraints = _normalize_point_vector(
+        stack_constraint_values(constraints, candidate),
+        size=num_constraints,
+        dtype=dtype,
+        device=device,
+    )
+    stats["status"] = "success"
+    stats["reason"] = "success"
+    stats["certified_unique"] = bool(
+        torch.all(krawczyk_lower > augmented_lower) and torch.all(krawczyk_upper < augmented_upper)
+    )
+    stats["kkt_consistent"] = bool(
+        torch.all(candidate_lambda >= -1e-8)
+        and torch.all(candidate_slack >= -1e-8)
+        and torch.max(torch.abs(candidate_constraints + candidate_slack)).item() <= 1e-5
+    )
+    return candidate, stats
+
+
+def _point_feasibility_mask_batch(
+    points: torch.Tensor,
+    constraints: Callable | None,
+    *,
+    max_constraint_violation: float,
+) -> torch.Tensor:
+    """Return one feasibility mask for a batch of point candidates."""
+    if constraints is None:
+        return torch.ones((points.shape[0],), dtype=torch.bool, device=points.device)
+    values = stack_constraint_values(constraints, points.transpose(0, 1))
+    if isinstance(values, IntervalTensor):
+        values = values.lower
+    values = values.to(dtype=points.dtype, device=points.device)
+    if values.ndim == 1:
+        values = values.reshape(1, -1)
+    if values.shape[0] == points.shape[0]:
+        values = values.transpose(0, 1)
+    tol = torch.as_tensor(max_constraint_violation, dtype=values.dtype, device=values.device)
+    return torch.all(values <= tol, dim=0)
+
+
+def _fast_point_constraint_values(
+    constraints: Callable | None,
+    points_t: torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate point constraints with affine metadata when available."""
+    if constraints is None:
+        return torch.empty((0, points_t.shape[1]), dtype=points_t.dtype, device=points_t.device)
+
+    affine_a = getattr(constraints, "affine_a", None)
+    affine_b = getattr(constraints, "affine_b", None)
+    if affine_a is not None and affine_b is not None:
+        matrix = torch.as_tensor(affine_a, dtype=points_t.dtype, device=points_t.device)
+        bias = torch.as_tensor(affine_b, dtype=points_t.dtype, device=points_t.device).reshape(-1)
+        if matrix.ndim == 1:
+            matrix = matrix.unsqueeze(0)
+        if matrix.ndim == 2 and matrix.shape[1] == points_t.shape[0]:
+            return matrix @ points_t + bias.unsqueeze(1)
+
+    values = stack_constraint_values(constraints, points_t)
+    if isinstance(values, IntervalTensor):
+        return values.lower
+    return values
+
+
+def _draw_point_samples(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    integer_mask: torch.Tensor | None,
+    num_samples_per_box: int,
+) -> torch.Tensor:
+    """Draw one batched set of random sample points for each active box."""
+    batch_boxes, dim = lower.shape
+    samples = torch.rand(
+        (batch_boxes, max(int(num_samples_per_box), 1), dim),
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    points = lower.unsqueeze(1) + samples * (upper - lower).unsqueeze(1)
+    if integer_mask is not None and bool(integer_mask.any().item()):
+        idx = torch.nonzero(integer_mask, as_tuple=False).flatten()
+        integer_lower = torch.ceil(lower[:, idx]).to(dtype=lower.dtype)
+        integer_upper = torch.floor(upper[:, idx]).to(dtype=upper.dtype)
+        integer_span = integer_upper - integer_lower + 1.0
+        integer_samples = torch.floor(
+            torch.rand(
+                (batch_boxes, max(int(num_samples_per_box), 1), idx.numel()),
+                dtype=lower.dtype,
+                device=lower.device,
+            )
+            * integer_span.unsqueeze(1)
+        ) + integer_lower.unsqueeze(1)
+        points[..., idx] = torch.minimum(
+            torch.maximum(integer_samples, integer_lower.unsqueeze(1)),
+            integer_upper.unsqueeze(1),
+        )
+    return points
+
+
+def _attempt_unconstrained_newton_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    grad_fn: Callable,
+    hessian_fn: Callable,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Attempt unconstrained interval-Newton refinement on a batch of boxes."""
+    batch, dim = lower.shape
+    device = lower.device
+    dtype = lower.dtype
+
+    gradient_box = _normalize_batched_interval_vector(
+        _call_box_function_batch(grad_fn, lower, upper),
+        size=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    stationary_mask = ~torch.any(
+        (gradient_box.lower > 0) | (gradient_box.upper < 0),
+        dim=1,
+    )
+
+    midpoint = (lower + upper) / 2
+    gradient_mid = _normalize_batched_point_vector(
+        _call_point_function_batch(grad_fn, midpoint),
+        size=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_mid = _normalize_batched_point_matrix(
+        _call_point_function_batch(hessian_fn, midpoint),
+        rows=dim,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_box = _normalize_batched_interval_matrix(
+        _call_box_function_batch(hessian_fn, lower, upper),
+        rows=dim,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    finite_mask = torch.isfinite(hessian_box.lower).all(dim=(1, 2)) & torch.isfinite(hessian_box.upper).all(dim=(1, 2))
+
+    if hasattr(torch.linalg, "inv_ex"):
+        preconditioner, info = torch.linalg.inv_ex(hessian_mid)
+        invertible_mask = info == 0
+    else:
+        try:
+            preconditioner = torch.linalg.inv(hessian_mid)
+            invertible_mask = torch.ones((batch,), dtype=torch.bool, device=device)
+        except RuntimeError:
+            preconditioner = torch.zeros_like(hessian_mid)
+            invertible_mask = torch.zeros((batch,), dtype=torch.bool, device=device)
+
+    attempt_mask = stationary_mask & finite_mask & invertible_mask
+    candidate = torch.zeros_like(lower)
+    contracted_lower = lower.clone()
+    contracted_upper = upper.clone()
+    certified_unique = torch.zeros((batch,), dtype=torch.bool, device=device)
+    certified_local_minimum = torch.zeros((batch,), dtype=torch.bool, device=device)
+    success_mask = torch.zeros((batch,), dtype=torch.bool, device=device)
+
+    if bool(torch.any(attempt_mask)):
+        idx = torch.nonzero(attempt_mask, as_tuple=False).flatten()
+        lower_a = lower[idx]
+        upper_a = upper[idx]
+        midpoint_a = midpoint[idx]
+        gradient_mid_a = gradient_mid[idx]
+        preconditioner_a = preconditioner[idx]
+        hessian_box_a = IntervalTensor(hessian_box.lower[idx], hessian_box.upper[idx])
+
+        preconditioned_jacobian = _batched_real_matmul_interval_matrix(preconditioner_a, hessian_box_a)
+        identity = torch.eye(dim, dtype=dtype, device=device).unsqueeze(0).expand(idx.numel(), -1, -1)
+        correction_matrix = IntervalTensor(
+            identity - preconditioned_jacobian.upper,
+            identity - preconditioned_jacobian.lower,
+        )
+        shifted_box = _batched_interval_matrix_vector_product(
+            correction_matrix,
+            lower_a - midpoint_a,
+            upper_a - midpoint_a,
+        )
+        center = midpoint_a - torch.matmul(preconditioner_a, gradient_mid_a.unsqueeze(-1)).squeeze(-1)
+        krawczyk_lower = center + shifted_box.lower
+        krawczyk_upper = center + shifted_box.upper
+        inner_lower, inner_upper, feasible = _batched_interval_intersection(
+            lower_a,
+            upper_a,
+            krawczyk_lower,
+            krawczyk_upper,
+        )
+        contraction = torch.any(
+            (torch.abs(inner_lower - lower_a) > 1e-12) | (torch.abs(inner_upper - upper_a) > 1e-12),
+            dim=1,
+        )
+        local_success = feasible & contraction
+        if bool(torch.any(local_success)):
+            inner_idx = torch.nonzero(local_success, as_tuple=False).flatten()
+            hs_lower, hs_upper, hs_feasible = _batched_hansen_sengupta_refine(
+                midpoint_a[inner_idx],
+                inner_lower[inner_idx],
+                inner_upper[inner_idx],
+                IntervalTensor(
+                    preconditioned_jacobian.lower[inner_idx],
+                    preconditioned_jacobian.upper[inner_idx],
+                ),
+                -torch.matmul(
+                    preconditioner_a[inner_idx],
+                    gradient_mid_a[inner_idx].unsqueeze(-1),
+                ).squeeze(-1),
+            )
+            if bool(torch.any(hs_feasible)):
+                hs_keep = torch.nonzero(hs_feasible, as_tuple=False).flatten()
+                lhs_idx = inner_idx[hs_keep]
+                hs_l, hs_u, _ = _batched_interval_intersection(
+                    inner_lower[lhs_idx],
+                    inner_upper[lhs_idx],
+                    hs_lower[hs_keep],
+                    hs_upper[hs_keep],
+                )
+                inner_lower[lhs_idx] = hs_l
+                inner_upper[lhs_idx] = hs_u
+
+            global_success_idx = idx[inner_idx]
+            success_mask[global_success_idx] = True
+            contracted_lower[global_success_idx] = inner_lower[inner_idx]
+            contracted_upper[global_success_idx] = inner_upper[inner_idx]
+            candidate[global_success_idx] = (inner_lower[inner_idx] + inner_upper[inner_idx]) / 2
+            certified_unique[global_success_idx] = torch.all(
+                (krawczyk_lower[inner_idx] > lower_a[inner_idx]) & (krawczyk_upper[inner_idx] < upper_a[inner_idx]),
+                dim=1,
+            )
+            certified_local_minimum[global_success_idx] = _interval_matrix_is_positive_definite_batch(
+                IntervalTensor(
+                    hessian_box_a.lower[inner_idx],
+                    hessian_box_a.upper[inner_idx],
+                )
+            )
+
+    reason_codes = torch.full((batch,), 4, dtype=torch.long, device=device)
+    reason_codes[~stationary_mask] = 0
+    reason_codes[stationary_mask & ~finite_mask] = 1
+    reason_codes[stationary_mask & finite_mask & ~invertible_mask] = 2
+    reason_codes[attempt_mask & ~success_mask] = 3
+    reason_codes[success_mask] = -1
+    return candidate, {
+        "success_mask": success_mask,
+        "certified_unique": certified_unique,
+        "certified_local_minimum": certified_local_minimum,
+        "kkt_consistent": torch.zeros((batch,), dtype=torch.bool, device=device),
+        "reason_codes": reason_codes,
+    }
+
+
+def _attempt_kkt_newton_boxes(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    constraints: Callable,
+    grad_fn: Callable,
+    hessian_fn: Callable,
+    constraint_jacobian_fn: Callable,
+    constraint_hessian_fn: Callable,
+    max_constraint_violation: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Attempt constrained KKT interval-Newton refinement on a batch of boxes."""
+    batch, dim = lower.shape
+    device = lower.device
+    dtype = lower.dtype
+    midpoint = (lower + upper) / 2
+
+    constraint_mid_values = stack_constraint_values(constraints, midpoint.transpose(0, 1))
+    if isinstance(constraint_mid_values, IntervalTensor):
+        constraint_mid_values = constraint_mid_values.lower
+    if constraint_mid_values.ndim == 1:
+        constraint_mid_values = constraint_mid_values.reshape(1, -1)
+    if constraint_mid_values.shape[0] == batch:
+        constraint_mid_values = constraint_mid_values.transpose(0, 1)
+    num_constraints = int(constraint_mid_values.shape[0])
+    if num_constraints == 0:
+        return _attempt_unconstrained_newton_boxes(
+            lower,
+            upper,
+            grad_fn=grad_fn,
+            hessian_fn=hessian_fn,
+        )
+    constraint_mid = constraint_mid_values.transpose(0, 1).contiguous()
+
+    grad_mid = _normalize_batched_point_vector(
+        _call_point_function_batch(grad_fn, midpoint),
+        size=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_mid = _normalize_batched_point_matrix(
+        _call_point_function_batch(hessian_fn, midpoint),
+        rows=dim,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    jacobian_mid = _normalize_batched_point_matrix(
+        _call_point_function_batch(constraint_jacobian_fn, midpoint),
+        rows=num_constraints,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    constraint_hessian_mid = _normalize_batched_point_matrix(
+        _call_point_function_batch(constraint_hessian_fn, midpoint),
+        rows=num_constraints * dim,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    ).reshape(batch, num_constraints, dim, dim)
+
+    active_mask = constraint_mid >= -1e-6
+    lambda_mid = _estimate_multiplier_midpoint_batch(grad_mid, jacobian_mid, active_mask)
+    slack_mid = torch.clamp(-constraint_mid, min=1e-6)
+
+    constraint_box = _call_box_function_batch(constraints, lower, upper)
+    constraint_box = _normalize_batched_interval_vector(
+        constraint_box,
+        size=num_constraints,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    jacobian_box = _normalize_batched_interval_matrix(
+        _call_box_function_batch(constraint_jacobian_fn, lower, upper),
+        rows=num_constraints,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    hessian_box = _normalize_batched_interval_matrix(
+        _call_box_function_batch(hessian_fn, lower, upper),
+        rows=dim,
+        cols=dim,
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    constraint_hessian_box = _normalize_batched_interval_tensor_shape(
+        _call_box_function_batch(constraint_hessian_fn, lower, upper),
+        leading_shape=(num_constraints, dim, dim),
+        batch=batch,
+        dtype=dtype,
+        device=device,
+    )
+    finite_mask = (
+        torch.isfinite(jacobian_box.lower).all(dim=(1, 2))
+        & torch.isfinite(jacobian_box.upper).all(dim=(1, 2))
+        & torch.isfinite(hessian_box.lower).all(dim=(1, 2))
+        & torch.isfinite(hessian_box.upper).all(dim=(1, 2))
+    )
+
+    lambda_upper = torch.maximum(2.0 * lambda_mid + 1.0, torch.ones_like(lambda_mid))
+    slack_upper = torch.maximum(
+        torch.maximum(torch.clamp(-constraint_box.lower, min=0.0), 2.0 * slack_mid),
+        torch.ones_like(slack_mid),
+    )
+
+    total_dim = dim + 2 * num_constraints
+    residual_mid, jacobian_mid_kkt = _build_kkt_point_system_batch(
+        lambda_mid,
+        slack_mid,
+        grad_mid=grad_mid,
+        hessian_mid=hessian_mid,
+        constraint_mid=constraint_mid,
+        jacobian_mid=jacobian_mid,
+        constraint_hessian_mid=constraint_hessian_mid,
+    )
+
+    if hasattr(torch.linalg, "inv_ex"):
+        preconditioner, info = torch.linalg.inv_ex(jacobian_mid_kkt)
+        invertible_mask = info == 0
+    else:
+        try:
+            preconditioner = torch.linalg.inv(jacobian_mid_kkt)
+            invertible_mask = torch.ones((batch,), dtype=torch.bool, device=device)
+        except RuntimeError:
+            preconditioner = torch.zeros_like(jacobian_mid_kkt)
+            invertible_mask = torch.zeros((batch,), dtype=torch.bool, device=device)
+
+    candidate = torch.zeros_like(lower)
+    success_mask = torch.zeros((batch,), dtype=torch.bool, device=device)
+    kkt_consistent = torch.zeros((batch,), dtype=torch.bool, device=device)
+    certified_unique = torch.zeros((batch,), dtype=torch.bool, device=device)
+    certified_local_minimum = torch.zeros((batch,), dtype=torch.bool, device=device)
+
+    attempt_mask = finite_mask & invertible_mask
+    if bool(torch.any(attempt_mask)):
+        idx = torch.nonzero(attempt_mask, as_tuple=False).flatten()
+        preconditioner_a = preconditioner[idx]
+        residual_mid_a = residual_mid[idx]
+        midpoint_a = midpoint[idx]
+        lower_a = lower[idx]
+        upper_a = upper[idx]
+        lambda_mid_a = lambda_mid[idx]
+        slack_mid_a = slack_mid[idx]
+        lambda_upper_a = lambda_upper[idx]
+        slack_upper_a = slack_upper[idx]
+
+        total_a = idx.numel()
+        kkt_interval = _build_kkt_interval_jacobian_batch(
+            torch.zeros_like(lambda_mid_a),
+            lambda_upper_a,
+            torch.zeros_like(slack_mid_a),
+            slack_upper_a,
+            hessian_interval=IntervalTensor(hessian_box.lower[idx], hessian_box.upper[idx]),
+            jacobian_interval=IntervalTensor(jacobian_box.lower[idx], jacobian_box.upper[idx]),
+            constraint_hessian_interval=IntervalTensor(
+                constraint_hessian_box.lower[idx],
+                constraint_hessian_box.upper[idx],
+            ),
+        )
+        preconditioned_jacobian = _batched_real_matmul_interval_matrix(
+            preconditioner_a,
+            kkt_interval,
+        )
+        identity = torch.eye(total_dim, dtype=dtype, device=device).unsqueeze(0).expand(total_a, -1, -1)
+        correction_matrix = IntervalTensor(
+            identity - preconditioned_jacobian.upper,
+            identity - preconditioned_jacobian.lower,
+        )
+        augmented_midpoint = torch.cat((midpoint_a, lambda_mid_a, slack_mid_a), dim=1)
+        augmented_lower = torch.cat(
+            (lower_a, torch.zeros_like(lambda_mid_a), torch.zeros_like(slack_mid_a)),
+            dim=1,
+        )
+        augmented_upper = torch.cat((upper_a, lambda_upper_a, slack_upper_a), dim=1)
+        shifted_box = _batched_interval_matrix_vector_product(
+            correction_matrix,
+            augmented_lower - augmented_midpoint,
+            augmented_upper - augmented_midpoint,
+        )
+        center = augmented_midpoint - torch.matmul(preconditioner_a, residual_mid_a.unsqueeze(-1)).squeeze(-1)
+        krawczyk_lower = center + shifted_box.lower
+        krawczyk_upper = center + shifted_box.upper
+        inner_lower, inner_upper, feasible = _batched_interval_intersection(
+            augmented_lower,
+            augmented_upper,
+            krawczyk_lower,
+            krawczyk_upper,
+        )
+        contraction = torch.any(
+            (torch.abs(inner_lower - augmented_lower) > 1e-12) | (torch.abs(inner_upper - augmented_upper) > 1e-12),
+            dim=1,
+        )
+        contract_success = feasible & contraction
+        if bool(torch.any(contract_success)):
+            inner_idx = torch.nonzero(contract_success, as_tuple=False).flatten()
+            hs_lower, hs_upper, hs_feasible = _batched_hansen_sengupta_refine(
+                augmented_midpoint[inner_idx],
+                inner_lower[inner_idx],
+                inner_upper[inner_idx],
+                IntervalTensor(preconditioned_jacobian.lower[inner_idx], preconditioned_jacobian.upper[inner_idx]),
+                -torch.matmul(preconditioner_a[inner_idx], residual_mid_a[inner_idx].unsqueeze(-1)).squeeze(-1),
+            )
+            if bool(torch.any(hs_feasible)):
+                hs_keep = torch.nonzero(hs_feasible, as_tuple=False).flatten()
+                target_idx = inner_idx[hs_keep]
+                hs_l, hs_u, _ = _batched_interval_intersection(
+                    inner_lower[target_idx],
+                    inner_upper[target_idx],
+                    hs_lower[hs_keep],
+                    hs_upper[hs_keep],
+                )
+                inner_lower[target_idx] = hs_l
+                inner_upper[target_idx] = hs_u
+
+            global_success_idx = idx[inner_idx]
+            x_candidate = (inner_lower[inner_idx, :dim] + inner_upper[inner_idx, :dim]) / 2
+            feasible_points = _point_feasibility_mask_batch(
+                x_candidate,
+                constraints,
+                max_constraint_violation=max_constraint_violation,
+            )
+            if bool(torch.any(feasible_points)):
+                keep = torch.nonzero(feasible_points, as_tuple=False).flatten()
+                chosen = global_success_idx[keep]
+                success_mask[chosen] = True
+                candidate[chosen] = x_candidate[keep]
+                certified_unique[chosen] = torch.all(
+                    (krawczyk_lower[inner_idx[keep]] > augmented_lower[inner_idx[keep]])
+                    & (krawczyk_upper[inner_idx[keep]] < augmented_upper[inner_idx[keep]]),
+                    dim=1,
+                )
+                kkt_consistent[chosen] = True
+
+        if bool(torch.any(~success_mask[idx])):
+            heuristic_local = torch.nonzero(~success_mask[idx], as_tuple=False).flatten()
+            heuristic_global = idx[heuristic_local]
+            x_candidate = torch.minimum(torch.maximum(center[heuristic_local, :dim], lower[heuristic_global]), upper[heuristic_global])
+            feasible_points = _point_feasibility_mask_batch(
+                x_candidate,
+                constraints,
+                max_constraint_violation=max_constraint_violation,
+            )
+            if bool(torch.any(feasible_points)):
+                keep = torch.nonzero(feasible_points, as_tuple=False).flatten()
+                chosen = heuristic_global[keep]
+                success_mask[chosen] = True
+                candidate[chosen] = x_candidate[keep]
+                kkt_consistent[chosen] = True
+
+    reason_codes = torch.full((batch,), 3, dtype=torch.long, device=device)
+    reason_codes[~finite_mask] = 1
+    reason_codes[finite_mask & ~invertible_mask] = 2
+    reason_codes[success_mask] = -1
+    return candidate, {
+        "success_mask": success_mask,
+        "certified_unique": certified_unique,
+        "certified_local_minimum": certified_local_minimum,
+        "kkt_consistent": kkt_consistent,
+        "reason_codes": reason_codes,
+    }
+
+
+def select_newton_min_candidate(
+    selected_lower: torch.Tensor,
+    selected_upper: torch.Tensor,
+    *,
+    interval_cost: Callable,
+    constraints: Callable | None,
+    max_constraint_violation: float,
+    grad_fn: Callable | None,
+    hessian_fn: Callable | None,
+    constraint_jacobian_fn: Callable | None = None,
+    constraint_hessian_fn: Callable | None = None,
+    npoints: int = 100,
+    integer_mask: torch.Tensor | None = None,
+    sampling_batch_target_bytes: int | None = None,
+    catch_feasible: bool = False,
+    return_stats: bool = False,
+):
+    """Try interval-Newton local search on all selected boxes in one batched pass."""
+    dim = selected_lower.shape[1]
+    dtype = selected_lower.dtype
+    device = selected_lower.device
+    stats = _newton_stats_template()
+    stats["requested"] = int(len(selected_lower))
+
+    best_point = -1
+    best_value = torch.tensor(float("inf"), dtype=dtype, device=device)
+    feasible_chunks: list[torch.Tensor] = []
+    fallback_mask = torch.zeros((len(selected_lower),), dtype=torch.bool, device=device)
+
+    if grad_fn is None or hessian_fn is None:
+        for _ in range(len(selected_lower)):
+            _record_newton_fallback(stats, "missing_derivative_metadata")
+        fallback_mask[:] = True
+    else:
+        eligible_mask = torch.ones((len(selected_lower),), dtype=torch.bool, device=device)
+        if integer_mask is not None and len(selected_lower) > 0:
+            integer_block = (selected_upper - selected_lower)[:, integer_mask]
+            integer_fallback = torch.any(integer_block > 1e-12, dim=1)
+            if bool(torch.any(integer_fallback)):
+                count = int(integer_fallback.sum().item())
+                stats["fallback_points"] += count
+                stats["fallback_reasons"]["non_singleton_integer_dimensions"] = (
+                    stats["fallback_reasons"].get("non_singleton_integer_dimensions", 0) + count
+                )
+            eligible_mask &= ~integer_fallback
+            fallback_mask |= integer_fallback
+
+        if constraints is not None and (constraint_jacobian_fn is None or constraint_hessian_fn is None):
+            missing_constraint = eligible_mask.clone()
+            if bool(torch.any(missing_constraint)):
+                count = int(missing_constraint.sum().item())
+                stats["fallback_points"] += count
+                stats["fallback_reasons"]["missing_constraint_derivative_metadata"] = (
+                    stats["fallback_reasons"].get("missing_constraint_derivative_metadata", 0) + count
+                )
+            fallback_mask |= missing_constraint
+            eligible_mask &= ~missing_constraint
+
+        if bool(torch.any(eligible_mask)):
+            stats["attempted"] += int(eligible_mask.sum().item())
+            stats["parallel_attempted_boxes"] += int(eligible_mask.sum().item())
+            try:
+                if constraints is None:
+                    candidate_batch, batch_stats = _attempt_unconstrained_newton_boxes(
+                        selected_lower[eligible_mask],
+                        selected_upper[eligible_mask],
+                        grad_fn=grad_fn,
+                        hessian_fn=hessian_fn,
+                    )
+                else:
+                    candidate_batch, batch_stats = _attempt_kkt_newton_boxes(
+                        selected_lower[eligible_mask],
+                        selected_upper[eligible_mask],
+                        constraints=constraints,
+                        grad_fn=grad_fn,
+                        hessian_fn=hessian_fn,
+                        constraint_jacobian_fn=constraint_jacobian_fn,
+                        constraint_hessian_fn=constraint_hessian_fn,
+                        max_constraint_violation=max_constraint_violation,
+                    )
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                count = int(eligible_mask.sum().item())
+                stats["fallback_points"] += count
+                stats["fallback_reasons"]["newton_exception"] = (
+                    stats["fallback_reasons"].get("newton_exception", 0) + count
+                )
+                fallback_mask |= eligible_mask
+                eligible_mask &= False
+            else:
+                success_mask = batch_stats["success_mask"]
+                if bool(torch.any(success_mask)):
+                    candidate_points = candidate_batch[success_mask]
+                    if catch_feasible:
+                        feasible_chunks.append(candidate_points.detach())
+                    stats["succeeded"] += int(success_mask.sum().item())
+                    stats["certified_unique"] += int(batch_stats["certified_unique"][success_mask].sum().item())
+                    stats["certified_local_minimum"] += int(batch_stats["certified_local_minimum"][success_mask].sum().item())
+                    stats["kkt_consistent"] += int(batch_stats["kkt_consistent"][success_mask].sum().item())
+                    candidate_values = interval_cost(candidate_points.transpose(0, 1)).reshape(-1)
+                    best_idx = int(candidate_values.argmin().item())
+                    if bool(candidate_values[best_idx] < best_value):
+                        best_value = candidate_values[best_idx]
+                        best_point = candidate_points[best_idx]
+
+                failed_mask = ~success_mask
+                if bool(torch.any(failed_mask)):
+                    code_to_reason = {
+                        0: "no_stationary_point_in_box",
+                        1: "nonfinite_interval_derivatives",
+                        2: "singular_midpoint_system",
+                        3: "krawczyk_noncontraction",
+                        4: "krawczyk_empty_intersection",
+                    }
+                    failed_codes = batch_stats["reason_codes"][failed_mask]
+                    for code, reason in code_to_reason.items():
+                        count = int((failed_codes == code).sum().item())
+                        if count > 0:
+                            stats["fallback_points"] += count
+                            stats["fallback_reasons"][reason] = stats["fallback_reasons"].get(reason, 0) + count
+                    eligible_indices = torch.nonzero(eligible_mask, as_tuple=False).flatten()
+                    fallback_mask[eligible_indices[failed_mask]] = True
+
+    if bool(torch.any(fallback_mask)):
+        fallback_lower_tensor = selected_lower[fallback_mask]
+        fallback_upper_tensor = selected_upper[fallback_mask]
+        sampled = feasibility_via_points(
+            fallback_lower_tensor,
+            fallback_upper_tensor,
+            constraints,
+            interval_cost,
+            npoints=npoints,
+            max_constraint_violation=max_constraint_violation,
+            catch_feasible=catch_feasible,
+            integer_mask=integer_mask,
+            sampling_batch_target_bytes=sampling_batch_target_bytes,
+        )
+        if catch_feasible:
+            sampled_point, sampled_feasible = sampled
+            if sampled_feasible.numel() > 0:
+                feasible_chunks.append(sampled_feasible.to(device=device, dtype=dtype))
+        else:
+            sampled_point = sampled
+        if not isinstance(sampled_point, int):
+            sampled_value = interval_cost(sampled_point)
+            if bool(sampled_value < best_value):
+                best_point = sampled_point
+                best_value = sampled_value
+
+    if catch_feasible:
+        feasible_points = (
+            torch.cat(feasible_chunks, dim=0)
+            if feasible_chunks
+            else _make_empty_feasible_points(dim=dim, dtype=dtype, device=device)
+        )
+        if return_stats:
+            return best_point, feasible_points, stats
+        return best_point, feasible_points
+    if return_stats:
+        return best_point, stats
+    return best_point
+
+
 def _stack_pruning_bounds(values, x) -> IntervalTensor | torch.Tensor | None:
     """Normalize symbolic outputs into interval-style bounds for pruning."""
     if values is None:
@@ -1720,14 +3696,56 @@ def _stack_pruning_bounds(values, x) -> IntervalTensor | torch.Tensor | None:
     return IntervalTensor(stacked, stacked)
 
 
+def _evaluate_affine_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    affine_a,
+    affine_b,
+) -> IntervalTensor:
+    """Evaluate affine bounds `A x + b` over a box batch without symbolic tracing."""
+    matrix = torch.as_tensor(affine_a, dtype=lower.dtype, device=lower.device)
+    bias = torch.as_tensor(affine_b, dtype=lower.dtype, device=lower.device).reshape(-1)
+    if matrix.ndim == 1:
+        matrix = matrix.unsqueeze(0)
+    positive = torch.clamp(matrix, min=0.0)
+    negative = torch.clamp(matrix, max=0.0)
+    lower_eval = positive @ lower.transpose(0, 1) + negative @ upper.transpose(0, 1)
+    upper_eval = positive @ upper.transpose(0, 1) + negative @ lower.transpose(0, 1)
+    return IntervalTensor(
+        lower_eval + bias.unsqueeze(1),
+        upper_eval + bias.unsqueeze(1),
+    )
+
+
 def _evaluate_pruning_bounds(
     fn: Callable,
     lower: torch.Tensor,
     upper: torch.Tensor,
     *,
     unpack: bool,
+    use_mccormick: bool = False,
 ) -> IntervalTensor | torch.Tensor | None:
-    """Prefer McCormick bounds for symbolic pruning, with interval fallback."""
+    """Evaluate pruning bounds, defaulting to interval arithmetic."""
+    affine_a = getattr(fn, "affine_a", None)
+    affine_b = getattr(fn, "affine_b", None)
+    if not unpack and affine_a is not None and affine_b is not None:
+        return _evaluate_affine_bounds(lower, upper, affine_a=affine_a, affine_b=affine_b)
+
+    backend_preference = getattr(fn, "pruning_backend", "interval_first")
+    if not use_mccormick or backend_preference == "interval_first":
+        interval_tuple = create_tensor_tuple(lower, upper)
+        interval_values = fn(*interval_tuple) if unpack else fn(interval_tuple)
+        if isinstance(interval_values, (IntervalTensor, torch.Tensor)):
+            interval_bounds = interval_values
+        else:
+            interval_bounds = _stack_pruning_bounds(interval_values, interval_tuple)
+        if interval_bounds is not None:
+            return interval_bounds
+
+    if not use_mccormick:
+        return None
+
     mc_anchor = (lower + upper) / 2
     mc_tuple = create_mc_tuple(lower, upper, mc_anchor)
     raw_eval = getattr(fn, "raw_eval", None)
@@ -1748,6 +3766,8 @@ def _evaluate_pruning_bounds(
 
     interval_tuple = create_tensor_tuple(lower, upper)
     interval_values = fn(*interval_tuple) if unpack else fn(interval_tuple)
+    if isinstance(interval_values, (IntervalTensor, torch.Tensor)):
+        return interval_values
     return _stack_pruning_bounds(interval_values, interval_tuple)
 
 
@@ -1759,8 +3779,10 @@ def feasibility_via_points(
     npoints: int = 3000000,
     max_constraint_violation: float = 0.0,
     catch_feasible: bool = False,
+    integer_mask: torch.Tensor | None = None,
+    sampling_batch_target_bytes: int | None = None,
 ):
-    """Sample candidate points in boxes and return the best feasible incumbent found."""
+    """Sample candidate points in boxes with the fast batched sampler."""
     if isinstance(lower, IntervalTensor):
         var_bounds = lower
         lower = var_bounds.lower
@@ -1769,50 +3791,81 @@ def feasibility_via_points(
         raise ValueError("upper must be provided when lower is not an IntervalTensor")
 
     num_domains, dim = lower.shape
-    total_points = int(npoints)
-    if total_points < 1:
+    samples_per_domain = max(int(npoints), 1)
+    if samples_per_domain < 1:
         raise ValueError(f"npoints must be >= 1, got {npoints}")
 
-    widths = upper - lower
-    samples_per_domain = total_points
-    total_samples = num_domains * samples_per_domain
-    bytes_per_element = torch.empty((), dtype=lower.dtype).element_size()
-    target_bytes = 16 * 1024 * 1024
-    batch_size = max(1, target_bytes // (max(dim, 1) * bytes_per_element))
-    batch_size = min(total_samples, batch_size)
+    if integer_mask is None:
+        integer_mask = torch.zeros((dim,), dtype=torch.bool, device=lower.device)
+    else:
+        integer_mask = integer_mask.to(device=lower.device, dtype=torch.bool)
+
+    tol = torch.as_tensor(
+        max_constraint_violation,
+        dtype=lower.dtype,
+        device=lower.device,
+    )
 
     best_point = None
     best_cost = torch.full((), float("inf"), dtype=lower.dtype, device=lower.device)
     feasible_chunks: list[torch.Tensor] = []
 
-    for start in range(0, total_samples, batch_size):
-        end = min(start + batch_size, total_samples)
-        domain_idx = torch.arange(start, end, device=lower.device)
-        domain_idx = torch.div(
-            domain_idx,
-            samples_per_domain,
-            rounding_mode="floor",
+    midpoint_points = (lower + upper) / 2.0
+    if bool(integer_mask.any().item()):
+        int_idx = torch.nonzero(integer_mask, as_tuple=False).flatten()
+        midpoint_points[:, int_idx] = torch.round(midpoint_points[:, int_idx])
+        midpoint_points[:, int_idx] = torch.minimum(
+            torch.maximum(midpoint_points[:, int_idx], lower[:, int_idx]),
+            upper[:, int_idx],
         )
-        points = torch.rand(
-            (end - start, dim),
-            dtype=lower.dtype,
-            device=lower.device,
-        )
-        points_flat = lower[domain_idx] + points * widths[domain_idx]
 
-        costs = interval_cost(points_flat.T)
-        values = stack_constraint_values(constraints, points_flat.T)
-        tol = torch.as_tensor(
-            max_constraint_violation, dtype=costs.dtype, device=costs.device
+    midpoint_values = _fast_point_constraint_values(constraints, midpoint_points.T)
+    midpoint_values = midpoint_values.to(dtype=lower.dtype, device=lower.device)
+    if midpoint_values.ndim == 1:
+        midpoint_values = midpoint_values.reshape(1, -1)
+    midpoint_feasible = torch.all(midpoint_values <= tol, dim=0)
+    if bool(midpoint_feasible.any().item()):
+        feasible_points = midpoint_points[midpoint_feasible]
+        if catch_feasible:
+            feasible_chunks.append(feasible_points.detach())
+        feasible_costs = interval_cost(feasible_points.T).reshape(-1)
+        best_idx = int(feasible_costs.argmin().item())
+        best_cost = feasible_costs[best_idx]
+        best_point = feasible_points[best_idx]
+
+    bytes_per_element = torch.empty((), dtype=lower.dtype).element_size()
+    if sampling_batch_target_bytes is None:
+        target_bytes = 256 * 1024 * 1024 if lower.device.type == "cuda" else 24 * 1024 * 1024
+    else:
+        target_bytes = max(int(sampling_batch_target_bytes), 1)
+    bytes_per_box = max(samples_per_domain * dim * bytes_per_element, 1)
+    box_batch_size = max(1, target_bytes // bytes_per_box)
+    box_batch_size = min(num_domains, box_batch_size)
+
+    for start in range(0, num_domains, box_batch_size):
+        end = min(start + box_batch_size, num_domains)
+        batch_lower = lower[start:end]
+        batch_upper = upper[start:end]
+        points = _draw_point_samples(
+            batch_lower,
+            batch_upper,
+            integer_mask=integer_mask,
+            num_samples_per_box=samples_per_domain,
         )
+        points_flat = points.reshape(-1, dim)
+
+        values = _fast_point_constraint_values(constraints, points_flat.T)
+        values = values.to(dtype=lower.dtype, device=lower.device)
+        if values.ndim == 1:
+            values = values.reshape(1, -1)
         feasible_mask = torch.all(values <= tol, dim=0)
         if not feasible_mask.any().item():
             continue
 
-        feasible_costs = costs[feasible_mask]
         feasible_points = points_flat[feasible_mask]
         if catch_feasible:
-            feasible_chunks.append(feasible_points.detach().cpu())
+            feasible_chunks.append(feasible_points.detach())
+        feasible_costs = interval_cost(feasible_points.T).reshape(-1)
         best_idx = feasible_costs.argmin(dim=0)
         candidate_cost = feasible_costs[best_idx]
         if bool(candidate_cost < best_cost):
@@ -1823,7 +3876,7 @@ def feasibility_via_points(
         if feasible_chunks:
             captured_feasible = torch.cat(feasible_chunks, dim=0)
         else:
-            captured_feasible = torch.empty((0, dim), dtype=lower.dtype)
+            captured_feasible = torch.empty((0, dim), dtype=lower.dtype, device=lower.device)
         if best_point is None:
             return -1, captured_feasible
         return best_point, captured_feasible
@@ -2131,6 +4184,12 @@ def select_local_min_candidate(
     max_constraint_violation: float,
     npoints: int = 100,
     catch_feasible: bool = False,
+    grad_fn: Callable | None = None,
+    hessian_fn: Callable | None = None,
+    constraint_jacobian_fn: Callable | None = None,
+    constraint_hessian_fn: Callable | None = None,
+    integer_mask: torch.Tensor | None = None,
+    sampling_batch_target_bytes: int | None = None,
 ):
     """Return the best incumbent candidate found inside the selected boxes."""
     if optimizer_rule == "points":
@@ -2141,6 +4200,24 @@ def select_local_min_candidate(
             interval_cost,
             npoints=npoints,
             max_constraint_violation=max_constraint_violation,
+            catch_feasible=catch_feasible,
+            integer_mask=integer_mask,
+            sampling_batch_target_bytes=sampling_batch_target_bytes,
+        )
+    if optimizer_rule == "newton":
+        return select_newton_min_candidate(
+            selected_lower,
+            selected_upper,
+            interval_cost=interval_cost,
+            constraints=constraints,
+            max_constraint_violation=max_constraint_violation,
+            grad_fn=grad_fn,
+            hessian_fn=hessian_fn,
+            constraint_jacobian_fn=constraint_jacobian_fn,
+            constraint_hessian_fn=constraint_hessian_fn,
+            npoints=npoints,
+            integer_mask=integer_mask,
+            sampling_batch_target_bytes=sampling_batch_target_bytes,
             catch_feasible=catch_feasible,
         )
 

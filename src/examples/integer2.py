@@ -64,16 +64,16 @@ RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = 1e-2
 FRONTIER_SPAN_TOLERANCE = EPSILON
 INITIAL_SPLIT_DIMENSIONS = 17
-SPLIT_DIMENSIONS = 4
+SPLIT_DIMENSIONS = 3
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-TOP_K_BOXES = 10000
+TOP_K_BOXES = 9000
 NPOINTS = 1000
 MAX_ITERATIONS = 50000
-SAMPLING_BATCH_TARGET_BYTES = 0
-LOG_EVERY = 0
+SAMPLING_BATCH_TARGET_BYTES = 100000000000000000000000
+LOG_EVERY = 1
 LOG_FULL_VARIABLE_SPANS = False
 
 _OBJECTIVE_CACHE: dict[tuple[torch.dtype, str], tuple[torch.Tensor, ...]] = {}
@@ -200,6 +200,45 @@ def pure_integer_objective(x):
             return quadratic_term.sum(dim=0) + quartic_term.sum(dim=0) + pair_term.sum(dim=0)
         raise ValueError(
             f"`pure_integer_objective` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
+        )
+    if len(x) == NUM_VARIABLES and isinstance(x[0], IntervalTensor):
+        lower = torch.stack(tuple(component.lower for component in x), dim=0)
+        upper = torch.stack(tuple(component.upper for component in x), dim=0)
+        target, quadratic, quartic, pair_weights, pair_shifts = _objective_tensors(
+            dtype=lower.dtype,
+            device=lower.device,
+        )
+        quadratic_interval = IntervalTensor(
+            quadratic.unsqueeze(1).expand_as(lower),
+            quadratic.unsqueeze(1).expand_as(upper),
+        )
+        quartic_interval = IntervalTensor(
+            quartic.unsqueeze(1).expand_as(lower),
+            quartic.unsqueeze(1).expand_as(upper),
+        )
+        pair_weights_interval = IntervalTensor(
+            pair_weights.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
+            pair_weights.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
+        )
+        pair_shifts_interval = IntervalTensor(
+            pair_shifts.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
+            pair_shifts.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
+        )
+        delta = IntervalTensor(
+            lower - target.unsqueeze(1),
+            upper - target.unsqueeze(1),
+        )
+        quadratic_term = quadratic_interval * (delta * delta)
+        quartic_term = quartic_interval * ((delta * delta) * (delta * delta))
+        delta_head = IntervalTensor(delta.lower[:-1], delta.upper[:-1])
+        delta_tail = IntervalTensor(delta.lower[1:], delta.upper[1:])
+        pair_delta = delta_head + pair_shifts_interval * delta_tail
+        pair_term = pair_weights_interval * (pair_delta * pair_delta)
+        return (
+            IntervalTensor(
+                IntervalTensor._down(quadratic_term.lower.sum(dim=0) + quartic_term.lower.sum(dim=0) + pair_term.lower.sum(dim=0)),
+                IntervalTensor._up(quadratic_term.upper.sum(dim=0) + quartic_term.upper.sum(dim=0) + pair_term.upper.sum(dim=0)),
+            )
         )
 
     value = 0.0

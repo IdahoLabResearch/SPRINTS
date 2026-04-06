@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
+import sympy as sp
 import torch
 
 if __package__ in (None, ""):
@@ -20,7 +22,13 @@ if __package__ in (None, ""):
 
 from interval_analysis import IntervalTensor
 from optimizer.MINLP import optimize
-from utilities.utils import stack_symbolic_outputs
+from utilities.utils import (
+    stack_symbolic_outputs,
+    sympy_constraint_hessian_lambdas,
+    sympy_constraint_jacobian_lambdas,
+    sympy_grad_lambdas,
+    sympy_hessian_lambdas,
+)
 
 VARIABLE_NAMES = (
     "x1",
@@ -123,24 +131,25 @@ UPPER_BOUNDS = (
     4.0,
 )
 
-EPSILON = 1e-16
+EPSILON = 1e-15
 MAX_CONSTRAINT_VIOLATION = 0
 BOUND_METHOD = "interval"
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
 INITIAL_SPLIT_DIMENSIONS = len(VARIABLE_NAMES)
-SPLIT_DIMENSIONS = 9
+SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-TOP_K_BOXES = 750
-NPOINTS = 1000
+TOP_K_BOXES = 12000
+NPOINTS = 10
 MAX_ITERATIONS = 200000
-SAMPLING_BATCH_TARGET_BYTES = 0
+SAMPLING_BATCH_TARGET_BYTES = 100000000000000
 LOG_EVERY = 1
 LOG_FULL_VARIABLE_SPANS = False
+OPTIMIZER_RULE = "points"
 
 
 def configure_runtime(device: str = "auto") -> torch.device:
@@ -280,6 +289,127 @@ def moon_landing_constraints(x):
     return stack_symbolic_outputs(values, x)
 
 
+@lru_cache(maxsize=1)
+def _symbolic_moon_landing_artifacts():
+    """Build one symbolic source of truth for the benchmark and its derivatives."""
+    symbols = sp.symbols(" ".join(VARIABLE_NAMES), real=True, positive=True)
+    x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13 = symbols
+
+    payload = sp.Float(20000.0)
+    stage3_inert = sp.Float(10.0 / 7.0) * x9
+    stage2_inert = sp.Float(5.0 / 3.0) * x5
+    stage1_inert = sp.Float(2.0) * x1
+
+    mf1 = (
+        stage1_inert + stage2_inert + x7 + stage3_inert + x11 + x13 + payload
+    ) / (
+        stage1_inert + x3 + stage2_inert + x7 + stage3_inert + x11 + x13 + payload
+    )
+    mf2 = (
+        stage2_inert + stage3_inert + x11 + x13 + payload
+    ) / (
+        stage2_inert + x7 + stage3_inert + x11 + x13 + payload
+    )
+    mf3 = (
+        stage3_inert + x13 + payload
+    ) / (
+        stage3_inert + x11 + x13 + payload
+    )
+
+    stage1_cost = (
+        sp.Float(185214.0)
+        * (x1 ** sp.Float(0.3322))
+        * (mf1 ** sp.Float(-1.5935))
+        * (x3 ** sp.Float(0.2362))
+        * (x4 ** sp.Float(0.1079))
+        * (sp.Float(5.0) ** sp.Float(0.1616))
+        * (sp.Float(10.0) ** sp.Float(-5.10))
+    )
+    stage1_cost = stage1_cost + (
+        sp.Float(0.2085) * ((sp.Float(0.2) * x2) / (sp.Float(10.0) ** sp.Float(3.0)))
+        + sp.Float(2.509) * (((sp.Float(0.2) * x2) / (sp.Float(10.0) ** sp.Float(3.0))) ** sp.Float(0.736))
+        + sp.Float(0.9744) * (((sp.Float(0.2) * x2) / (sp.Float(10.0) ** sp.Float(3.0))) ** sp.Float(-0.229))
+    ) * (sp.Float(50.0) ** sp.Float(0.93))
+
+    stage2_cost = (
+        sp.Float(185214.0)
+        * (x5 ** sp.Float(0.3322))
+        * (mf2 ** sp.Float(-1.5935))
+        * (x7 ** sp.Float(0.2362))
+        * (x8 ** sp.Float(0.1079))
+        * (sp.Float(5.0) ** sp.Float(0.1616))
+        * (sp.Float(10.0) ** sp.Float(-5.10))
+    )
+    stage2_cost = stage2_cost + (
+        sp.Float(0.2085) * ((sp.Float(0.2) * x6) / (sp.Float(10.0) ** sp.Float(3.0)))
+        + sp.Float(2.509) * (((sp.Float(0.2) * x6) / (sp.Float(10.0) ** sp.Float(3.0))) ** sp.Float(0.736))
+        + sp.Float(0.9744) * (((sp.Float(0.2) * x6) / (sp.Float(10.0) ** sp.Float(3.0))) ** sp.Float(-0.229))
+    ) * (sp.Float(50.0) ** sp.Float(0.93))
+
+    stage3_cost = (
+        sp.Float(185214.0)
+        * (x9 ** sp.Float(0.3322))
+        * (mf3 ** sp.Float(-1.5935))
+        * (x11 ** sp.Float(0.2362))
+        * (x12 ** sp.Float(0.1079))
+        * (sp.Float(1.0) ** sp.Float(0.1616))
+        * (sp.Float(10.0) ** sp.Float(-5.10))
+    )
+    stage3_cost = stage3_cost + (
+        sp.Float(0.0705) * (x10 / (sp.Float(10.0) ** sp.Float(2.0)))
+        - sp.Float(0.1807) * ((x10 / (sp.Float(10.0) ** sp.Float(2.0))) ** sp.Float(-1.33))
+        + sp.Float(166.87) * ((x10 / (sp.Float(10.0) ** sp.Float(2.0))) ** sp.Float(0.498))
+    ) * (sp.Float(10.0) ** sp.Float(-0.07))
+
+    instrument_cost = (
+        sp.Float(15822.0)
+        * ((x13 * (sp.Float(10.0) ** sp.Float(3.0))) ** sp.Float(0.786))
+        * (sp.Float(10.0) ** sp.Float(-5.10))
+    )
+    launch_cost = sp.Float(85.0) * (((sp.Float(3.0) * (x3 + x7 + x11)) / sp.Float(1000.0)) ** sp.Float(0.460))
+    objective_expr = sp.simplify(stage1_cost + stage2_cost + stage3_cost + instrument_cost + launch_cost)
+
+    stage1_weight = (
+        sp.Float(2.0) * x1
+        + x3
+        + sp.Float(5.0 / 3.0) * x5
+        + x7
+        + sp.Float(10.0 / 7.0) * x9
+        + x11
+        + x13
+        + payload
+    )
+    constraint_exprs = (
+        sp.Float(24.0) * x1 - x3,
+        x3 - sp.Float(32.0) * x1,
+        sp.Float(240.0) - sp.Float(200.0) * x2 / x3,
+        sp.Float(200.0) * x2 / x3 - sp.Float(320.0),
+        sp.Float(0.2) - x2 / stage1_weight,
+        x2 / stage1_weight - sp.Float(5.0),
+        sp.Float(50.0 / 3.0) * x5 - x7,
+        sp.Float(240.0) - sp.Float(250.0) * x6 / x7,
+        sp.Float(250.0) * x6 / x7 - sp.Float(310.0),
+        sp.Float(10.0) * x9 - x11,
+        x11 - sp.Float(90.0 / 7.0) * x9,
+        sp.Float(300.0) - sp.Float(300.0) * x10 / x11,
+        sp.Float(300.0) * x10 / x11 - sp.Float(375.0),
+    )
+
+    _, objective_gradient = sympy_grad_lambdas(objective_expr, symbols)
+    _, objective_hessian = sympy_hessian_lambdas(objective_expr, symbols)
+    _, constraint_jacobian = sympy_constraint_jacobian_lambdas(constraint_exprs, symbols)
+    _, constraint_hessian = sympy_constraint_hessian_lambdas(constraint_exprs, symbols)
+    return {
+        "symbols": symbols,
+        "objective_expr": objective_expr,
+        "constraint_exprs": constraint_exprs,
+        "objective_gradient": objective_gradient,
+        "objective_hessian": objective_hessian,
+        "constraint_jacobian": constraint_jacobian,
+        "constraint_hessian": constraint_hessian,
+    }
+
+
 def _synchronize_if_needed(device: torch.device | str | None) -> None:
     if device is None:
         return
@@ -316,11 +446,16 @@ def build_problem_setup():
     )
     reference_solution = torch.tensor(REFERENCE_SOLUTION, dtype=dtype)
     paper_final_interval_box = _build_paper_final_interval_box(dtype=dtype)
+    symbolic = _symbolic_moon_landing_artifacts()
     return {
         "domain": domain,
         "interval_cost": moon_landing_objective,
         "constraints": moon_landing_constraints,
         "integer_indices": INTEGER_INDICES,
+        "objective_gradient": symbolic["objective_gradient"],
+        "objective_hessian": symbolic["objective_hessian"],
+        "constraint_jacobian": symbolic["constraint_jacobian"],
+        "constraint_hessian": symbolic["constraint_hessian"],
         "known_solution": reference_solution,
         "paper_final_interval_box": paper_final_interval_box,
         "known_objective_interval": PUBLISHED_OBJECTIVE_INTERVAL,
@@ -331,6 +466,7 @@ def build_problem_setup():
 
 def solve_moon_landing(
     *,
+    optimizer_rule: str = OPTIMIZER_RULE,
     max_iterations: int = MAX_ITERATIONS,
     return_lower_bound: bool = True,
     return_info: bool = True,
@@ -344,6 +480,11 @@ def solve_moon_landing(
         problem["interval_cost"],
         problem["constraints"],
         integer_indices=problem["integer_indices"],
+        optimizer_rule=optimizer_rule,
+        grad_fn=problem["objective_gradient"],
+        hessian_fn=problem["objective_hessian"],
+        constraint_jacobian_fn=problem["constraint_jacobian"],
+        constraint_hessian_fn=problem["constraint_hessian"],
         epsilon=EPSILON,
         relative_gap_tolerance=RELATIVE_GAP_TOLERANCE,
         box_width_tolerance=BOX_WIDTH_TOLERANCE,
@@ -389,6 +530,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="auto")
     parser.add_argument("--max-iterations", type=int, default=MAX_ITERATIONS)
+    parser.add_argument("--optimizer-rule", choices=("points", "newton"), default=OPTIMIZER_RULE)
     args = parser.parse_args()
 
     device = configure_runtime(args.device)
@@ -437,6 +579,7 @@ def main():
     )
 
     point, value, lower_bound, info = solve_moon_landing(
+        optimizer_rule=args.optimizer_rule,
         max_iterations=args.max_iterations,
         return_lower_bound=True,
         return_info=True,
@@ -453,6 +596,9 @@ def main():
         )
     print(f"  termination reason: {info['termination_reason']}")
     print(f"  iterations: {info['iterations']}")
+    print(f"  optimizer rule: {args.optimizer_rule}")
+    if info.get("newton_stats") is not None:
+        print(f"  newton stats: {info['newton_stats']}")
     print(f"  optimization time (s): {info['optimization_time_seconds']:.6f}")
 
 
