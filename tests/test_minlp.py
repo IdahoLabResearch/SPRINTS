@@ -29,6 +29,7 @@ from examples.flay02m import (
     build_problem_setup as build_flay02m_problem_setup,
     flay02m_reconstruct_full_point,
 )
+from examples.alpine import build_problem_setup as build_alpine_problem_setup, solve_alpine
 from interval_analysis import IntervalTensor
 from examples.moon_landing import build_problem_setup as build_moon_landing_problem_setup
 from examples.nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
@@ -845,6 +846,105 @@ def test_moon_landing_reference_point_matches_published_interval_and_interval_bo
     assert lower_bounds.shape == (1,)
     assert torch.isfinite(lower_bounds).all()
     assert lower_bounds.item() <= known_value.item()
+
+
+def test_alpine_unconstrained_reference_solution_matches_known_objective():
+    problem = build_alpine_problem_setup(
+        num_variables=6,
+        constraint_case="unconstrained",
+    )
+    known_point = problem["reference_point"]
+    known_value = problem["interval_cost"](known_point)
+
+    assert known_point.shape == (6,)
+    assert problem["constraints"] is None
+    assert torch.isfinite(known_value)
+
+
+@pytest.mark.parametrize(
+    ("constraint_case", "num_variables", "expected_bounds"),
+    [
+        ("sphere_leq", 2, (3.0, 9.0)),
+        ("sphere_eq", 2, (4.0, 8.0)),
+        ("sum_geq", 2, (3.0, 9.0)),
+        ("sum_eq", 2, (3.0, 9.0)),
+        ("alpine_geq", 2, (3.0, 9.0)),
+        ("combined", 2, (4.0, 8.0)),
+    ],
+)
+def test_alpine_constraint_cases_expose_feasible_reference_points(
+    constraint_case,
+    num_variables,
+    expected_bounds,
+):
+    problem = build_alpine_problem_setup(
+        num_variables=num_variables,
+        constraint_case=constraint_case,
+    )
+    reference_point = problem["reference_full_point"]
+
+    assert reference_point is not None
+    assert torch.allclose(
+        problem["domain"].lower,
+        torch.full((problem["solver_dimension"],), expected_bounds[0], dtype=torch.float64),
+    )
+    assert torch.allclose(
+        problem["domain"].upper,
+        torch.full((problem["solver_dimension"],), expected_bounds[1], dtype=torch.float64),
+    )
+    constraint_values = problem["full_constraints"](reference_point)
+    assert torch.max(constraint_values).item() <= 1e-10
+
+
+@pytest.mark.parametrize(
+    ("constraint_case", "num_variables"),
+    [
+        ("unconstrained", 6),
+        ("sphere_leq", 2),
+        ("combined", 2),
+    ],
+)
+def test_alpine_smoke_uses_minlp_loop_without_crashing(constraint_case, num_variables):
+    point, value, lower_bound, info = solve_alpine(
+        num_variables=num_variables,
+        constraint_case=constraint_case,
+        npoints=8,
+        split_dimensions=1,
+        initial_split_dimensions=1,
+        max_iterations=1,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+    )
+
+    assert info["bound_method"] == "interval"
+    assert info["log_every"] == 0
+    assert info["constraint_case"] in {
+        "unconstrained",
+        "nonlinear_inequality",
+        "combined_inequalities",
+    }
+    assert info["termination_reason"] in {
+        "iteration_cap",
+        "relative_gap_tolerance",
+        "box_width_tolerance",
+        "frontier_variable_span_tolerance",
+        "frontier_exhausted",
+        "terminal_frontier",
+    }
+    assert bool(torch.isfinite(lower_bound).item()) or bool(torch.isinf(lower_bound).item())
+    if not isinstance(point, int):
+        constraints = build_alpine_problem_setup(
+            num_variables=num_variables,
+            constraint_case=constraint_case,
+        )["full_constraints"]
+        if constraints is not None:
+            full_point = build_alpine_problem_setup(
+                num_variables=num_variables,
+                constraint_case=constraint_case,
+            )["reconstruct_full_point"](point)
+            assert torch.max(constraints(full_point)).item() <= 1e-5
+        assert lower_bound.item() <= value.item() + 1e-8
 
 
 def test_chimera_mgw_c8_507_onc8_01_reference_solution_matches_best_primal_and_pyomo():

@@ -29,7 +29,7 @@ This path builds a reduced Gibbs-energy objective at fixed temperature and press
 
 - Entrypoint API: [`src/optimizer/MINLP.py`](src/optimizer/MINLP.py)
 - Arithmetic kernels: [`src/interval_analysis/interval_tensor.py`](src/interval_analysis/interval_tensor.py) and [`src/mccormick/mccormick.py`](src/mccormick/mccormick.py)
-- Representative problem scripts: [`src/examples/nvs20.py`](src/examples/nvs20.py), [`src/examples/windfac.py`](src/examples/windfac.py), [`src/examples/flay02m.py`](src/examples/flay02m.py), [`src/examples/himmel16.py`](src/examples/himmel16.py), [`src/examples/moon_landing.py`](src/examples/moon_landing.py), [`src/examples/integer.py`](src/examples/integer.py), [`src/examples/integer2.py`](src/examples/integer2.py), [`src/examples/chimera_mgw_c8_507_onc8_01.py`](src/examples/chimera_mgw_c8_507_onc8_01.py), and [`src/examples/chimera_mgw_c8_507_onc8_02.py`](src/examples/chimera_mgw_c8_507_onc8_02.py)
+- Representative problem scripts: [`src/examples/nvs20.py`](src/examples/nvs20.py), [`src/examples/windfac.py`](src/examples/windfac.py), [`src/examples/flay02m.py`](src/examples/flay02m.py), [`src/examples/himmel16.py`](src/examples/himmel16.py), [`src/examples/alpine.py`](src/examples/alpine.py), [`src/examples/moon_landing.py`](src/examples/moon_landing.py), [`src/examples/integer.py`](src/examples/integer.py), [`src/examples/integer2.py`](src/examples/integer2.py), [`src/examples/chimera_mgw_c8_507_onc8_01.py`](src/examples/chimera_mgw_c8_507_onc8_01.py), and [`src/examples/chimera_mgw_c8_507_onc8_02.py`](src/examples/chimera_mgw_c8_507_onc8_02.py)
 
 This path accepts an [`IntervalTensor`](src/interval_analysis/interval_tensor.py) search box, an objective callable, optional `g(x) <= 0` constraints, and integer-variable metadata. It exposes richer stopping criteria, diagnostics, and certification metadata than the continuous CALPHAD loop.
 
@@ -51,6 +51,7 @@ Run a few benchmark scripts:
 
 ```bash
 PYTHONPATH=src python -m examples.nvs20
+PYTHONPATH=src python -m examples.alpine --dimension 6 --constraint-case unconstrained
 PYTHONPATH=src python -m examples.windfac
 PYTHONPATH=src python -m examples.chimera_mgw_c8_507_onc8_01
 ```

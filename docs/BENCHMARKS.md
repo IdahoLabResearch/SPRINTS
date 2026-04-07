@@ -28,6 +28,7 @@ The sections below document what each script represents and how the benchmark fa
 ### Benchmark scripts
 
 - `src/examples/nvs20.py`
+- `src/examples/alpine.py`
 - `src/examples/integer.py`
 - `src/examples/integer2.py`
 - `src/examples/windfac.py`
@@ -48,6 +49,7 @@ Only `src/calphad/main.py` belongs to the CALPHAD workflow. It is the thermodyna
 These scripts package published or reconstructed benchmark problems for the generic solver:
 
 - `nvs20`, `windfac`, `flay02m`, `himmel16`, and the Chimera scripts are benchmark-driven encodings based on published or MINLPLib-style sources.
+- `alpine` packages the paper's Alpine02 benchmark family, including the constrained two-dimensional cases and the scalable unconstrained `n`-variable form.
 - `integer` is the OR-Library `sppnw41` set-partitioning benchmark.
 - `integer2` is a synthetic pure-integer stress test in this repository.
 - `windfac`, `flay02m`, and `himmel16` are published benchmark problems with known reference objectives.
@@ -60,6 +62,7 @@ These scripts package published or reconstructed benchmark problems for the gene
 | --- | --- | --- | --- |
 | `src/calphad/main.py` | CALPHAD | No single benchmark optimum is hard-coded | Fixed-`T,P` CALPHAD Gibbs-energy reduction from a TDB file. |
 | `src/examples/nvs20.py` | MINLP | `KNOWN_GLOBAL_OBJECTIVE = 230.922165208129002` | MINLPLib-style quartic benchmark with 5 integer coordinates. |
+| `src/examples/alpine.py` | MINLP | `known_objective = -(2.80813118000701^n)` for unconstrained and any constraint case where the unconstrained maximizer remains feasible | Alpine02 maximization family from the local GPU interval-arithmetic paper, encoded in the solver's minimization convention. |
 | `src/examples/integer.py` | MINLP | `KNOWN_GLOBAL_OBJECTIVE = 11307.0` | OR-Library `sppnw41` set-partitioning benchmark. |
 | `src/examples/integer2.py` | MINLP | `KNOWN_GLOBAL_OBJECTIVE = 0.0`, `KNOWN_GLOBAL_SOLUTION = TARGET_POINT` | Synthetic pure-integer benchmark with wide box bounds. |
 | `src/examples/windfac.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 0.25448730`, `PUBLISHED_DUAL_BOUND = 0.25448730`, `KNOWN_SOLUTION = (2.0,)` | MINLPLib benchmark with equality substitutions and a reconstructed full solution. |
@@ -102,6 +105,7 @@ PYTHONPATH=src python -m calphad.main --tdb-path src/calphad/CrFe_Jacob.tdb --bo
 
 ```bash
 PYTHONPATH=src python -m examples.nvs20
+PYTHONPATH=src python -m examples.alpine --dimension 6 --constraint-case unconstrained
 PYTHONPATH=src python -m examples.integer
 PYTHONPATH=src python -m examples.windfac
 PYTHONPATH=src python -m examples.chimera_mgw_c8_507_onc8_01
