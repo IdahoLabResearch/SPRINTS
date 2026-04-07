@@ -82,8 +82,8 @@ BOUND_METHOD = "interval"
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = EPSILON
 FRONTIER_SPAN_TOLERANCE = EPSILON
-SPLIT_POINTS = 1
-INITIAL_SPLIT_POINTS = 1
+SPLIT_POINTS = 8
+INITIAL_SPLIT_POINTS = 600
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 12000
@@ -126,8 +126,8 @@ ALPINE02_2D_SHARED_SOLVER_SETTINGS = {
     "max_constraint_violation": MAX_CONSTRAINT_VIOLATION,
     "split_dimensions": 2,
     "initial_split_dimensions": 2,
-    "split_points": SPLIT_POINTS,
-    "initial_split_points": INITIAL_SPLIT_POINTS,
+    "split_points": 6,
+    "initial_split_points": 500,
     "initial_split_strategy": INITIAL_SPLIT_STRATEGY,
     "split_strategy": SPLIT_STRATEGY,
     "top_k_boxes": TOP_K_BOXES,
@@ -147,13 +147,16 @@ TABLE2_SERIAL_RUNS = (
         "solver_settings": {
             "optimizer_rule": OPTIMIZER_RULE,
             "bound_method": BOUND_METHOD,
-            "split_dimensions": 3,
+            "split_dimensions": 6,
             "initial_split_dimensions": 6,
             "npoints": NPOINTS,
             "max_iterations": MAX_ITERATIONS,
             "sampling_batch_target_bytes": SAMPLING_BATCH_TARGET_BYTES,
             "log_every": LOG_EVERY,
             "log_full_variable_spans": LOG_FULL_VARIABLE_SPANS,
+            "top_k_boxes": TOP_K_BOXES,
+            "split_points": 1,
+            "initial_split_points":4
         },
     },
     {
@@ -164,13 +167,16 @@ TABLE2_SERIAL_RUNS = (
         "solver_settings": {
             "optimizer_rule": OPTIMIZER_RULE,
             "bound_method": BOUND_METHOD,
-            "split_dimensions": 3,
+            "split_dimensions": 6,
             "initial_split_dimensions": 6,
             "npoints": NPOINTS,
             "max_iterations": MAX_ITERATIONS,
             "sampling_batch_target_bytes": SAMPLING_BATCH_TARGET_BYTES,
             "log_every": LOG_EVERY,
             "log_full_variable_spans": LOG_FULL_VARIABLE_SPANS,
+            "top_k_boxes": TOP_K_BOXES,
+            "split_points": 1,
+            "initial_split_points":4
         },
     },
     {
@@ -181,13 +187,16 @@ TABLE2_SERIAL_RUNS = (
         "solver_settings": {
             "optimizer_rule": OPTIMIZER_RULE,
             "bound_method": BOUND_METHOD,
-            "split_dimensions": 3,
-            "initial_split_dimensions": 7,
+            "split_dimensions": 6,
+            "initial_split_dimensions": 6,
             "npoints": NPOINTS,
             "max_iterations": MAX_ITERATIONS,
             "sampling_batch_target_bytes": SAMPLING_BATCH_TARGET_BYTES,
             "log_every": LOG_EVERY,
             "log_full_variable_spans": LOG_FULL_VARIABLE_SPANS,
+            "top_k_boxes": TOP_K_BOXES,
+            "split_points": 1,
+            "initial_split_points":4
         },
     },
     {
@@ -198,13 +207,16 @@ TABLE2_SERIAL_RUNS = (
         "solver_settings": {
             "optimizer_rule": OPTIMIZER_RULE,
             "bound_method": BOUND_METHOD,
-            "split_dimensions": 3,
-            "initial_split_dimensions": 7,
+            "split_dimensions": 6,
+            "initial_split_dimensions": 6,
             "npoints": NPOINTS,
             "max_iterations": MAX_ITERATIONS,
             "sampling_batch_target_bytes": SAMPLING_BATCH_TARGET_BYTES,
             "log_every": LOG_EVERY,
             "log_full_variable_spans": LOG_FULL_VARIABLE_SPANS,
+            "top_k_boxes": TOP_K_BOXES,
+            "split_points": 1,
+            "initial_split_points":4
         },
     },
 )
