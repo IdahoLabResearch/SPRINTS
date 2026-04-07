@@ -9,7 +9,14 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 import pytest
 import torch
 
-from examples.alpine import build_problem_setup, solve_alpine
+from examples.alpine import (
+    ALPINE02_2D_SERIAL_RUNS,
+    TABLE2_SERIAL_RUNS,
+    STYBLINSKI_TANG_MINIMIZER,
+    STYBLINSKI_TANG_MINIMUM_PER_DIMENSION,
+    build_problem_setup,
+    solve_alpine,
+)
 
 torch.set_default_dtype(torch.float64)
 
@@ -159,3 +166,74 @@ def test_solve_alpine_equality_cases_report_elimination_metadata():
     assert info["constraint_case"] == "linear_equality"
     assert info["equality_eliminated"] is True
     assert info["solver_dimension"] == 1
+
+
+def test_styblinski_tang_build_problem_setup_uses_table2_domain_and_reference_point():
+    problem = build_problem_setup(
+        problem_family="styblinski_tang",
+        dimension=6,
+    )
+
+    assert problem["problem_family"] == "styblinski_tang"
+    assert problem["constraint_case"] == "unconstrained"
+    assert problem["constraints"] is None
+    assert problem["equality_eliminated"] is False
+    assert torch.allclose(
+        problem["domain"].lower,
+        torch.full((6,), -5.0, dtype=torch.float64),
+    )
+    assert torch.allclose(
+        problem["domain"].upper,
+        torch.full((6,), 5.0, dtype=torch.float64),
+    )
+    assert torch.allclose(
+        problem["reference_point"],
+        torch.full((6,), STYBLINSKI_TANG_MINIMIZER, dtype=torch.float64),
+    )
+    assert problem["known_objective"] == pytest.approx(
+        STYBLINSKI_TANG_MINIMUM_PER_DIMENSION * 6,
+        rel=0.0,
+        abs=1e-12,
+    )
+
+
+def test_styblinski_tang_solve_smoke_reports_problem_family_metadata():
+    point, value, lower_bound, info = solve_alpine(
+        problem_family="styblinski_tang",
+        dimension=6,
+        bound_method="interval",
+        npoints=32,
+        top_k_boxes=16,
+        max_iterations=2,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+    )
+
+    assert isinstance(point, (int, torch.Tensor))
+    assert torch.isfinite(value)
+    assert torch.isfinite(lower_bound)
+    assert info["problem_family"] == "styblinski_tang"
+    assert info["constraint_case"] == "unconstrained"
+    assert info["solver_dimension"] == 6
+
+
+def test_serial_run_lists_cover_requested_ordered_benchmarks():
+    assert [spec["case"] for spec in ALPINE02_2D_SERIAL_RUNS] == [
+        "unconstrained",
+        "nonlinear_inequality",
+        "nonlinear_equality",
+        "linear_inequality",
+        "linear_equality",
+        "objective_floor",
+        "combined_inequalities",
+    ]
+    assert [
+        (spec["problem_family"], spec["dimension"])
+        for spec in TABLE2_SERIAL_RUNS
+    ] == [
+        ("alpine02", 6),
+        ("styblinski_tang", 6),
+        ("alpine02", 7),
+        ("styblinski_tang", 7),
+    ]
