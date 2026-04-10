@@ -34,9 +34,11 @@ The sections below document what each script represents and how the benchmark fa
 - `src/examples/windfac.py`
 - `src/examples/flay02m.py`
 - `src/examples/himmel16.py`
+- `src/examples/kriging_peaks_full030.py`
 - `src/examples/moon_landing.py`
 - `src/examples/chimera_mgw_c8_507_onc8_01.py`
 - `src/examples/chimera_mgw_c8_507_onc8_02.py`
+- `src/minlp_examples/main.py`
 
 ## Benchmark Families
 
@@ -53,8 +55,10 @@ These scripts package published or reconstructed benchmark problems for the gene
 - `integer` is the OR-Library `sppnw41` set-partitioning benchmark.
 - `integer2` is a synthetic pure-integer stress test in this repository.
 - `windfac`, `flay02m`, and `himmel16` are published benchmark problems with known reference objectives.
+- `kriging_peaks_full030` is the MINLPLib full-space Gaussian-process regression benchmark with 30 datapoints.
 - `moon_landing` is a continuous engineering-design benchmark from the local paper cited in the module.
 - `chimera_mgw_c8_507_onc8_01` and `chimera_mgw_c8_507_onc8_02` are MINLPLib Chimera max-cut instances with a Pyomo reference model bridge.
+- `minlp_examples/main.py` runs a curated batch of 24 additional bounded MINLPLib instances sourced directly from official `py` exports and `p1.sol` files via a generic adapter, with the curation biased toward point-sampling-friendly search spaces and conservative equality substitution when the implied division stays away from zero over the interval box.
 
 ## Script Index
 
@@ -68,9 +72,11 @@ These scripts package published or reconstructed benchmark problems for the gene
 | `src/examples/windfac.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 0.25448730`, `PUBLISHED_DUAL_BOUND = 0.25448730`, `KNOWN_SOLUTION = (2.0,)` | MINLPLib benchmark with equality substitutions and a reconstructed full solution. |
 | `src/examples/flay02m.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 37.94733192`, `PUBLISHED_DUAL_BOUND = 37.94733192` | MINLPLib benchmark with one binary eliminated. |
 | `src/examples/himmel16.py` | MINLP | `KNOWN_BEST_OBJECTIVE = -0.86602540`, `PUBLISHED_DUAL_BOUND = -0.86602540` | Continuous benchmark with box bounds on 18 variables. |
+| `src/examples/kriging_peaks_full030.py` | MINLP | `KNOWN_BEST_OBJECTIVE = -1.58658791830859`, `PUBLISHED_DUAL_BOUND = -1.58658792` | MINLPLib full-space kriging benchmark with 66 continuous variables and 64 equality constraints encoded as paired inequalities. |
 | `src/examples/moon_landing.py` | MINLP | `PUBLISHED_OBJECTIVE_INTERVAL = (780.620, 780.621)` | Continuous launch-vehicle design benchmark from the cited paper. |
 | `src/examples/chimera_mgw_c8_507_onc8_01.py` | MINLP | `BEST_PRIMAL_OBJECTIVE` from instance data, `KNOWN_OBJECTIVE = -BEST_PRIMAL_OBJECTIVE` | Chimera max-cut instance 01; solver minimizes the negated official max-cut score. |
 | `src/examples/chimera_mgw_c8_507_onc8_02.py` | MINLP | `BEST_PRIMAL_OBJECTIVE` from instance data, `KNOWN_OBJECTIVE = -BEST_PRIMAL_OBJECTIVE` | Chimera max-cut instance 02; same Pyomo bridge and sign convention as instance 01. |
+| `src/minlp_examples/main.py` | MINLP suite | 24 curated official MINLPLib `p1.sol` reference points | Generic adapter-backed suite for bounded official Pyomo exports, spanning continuous, pure-integer, binary, and mixed-binary instances chosen to be more informative for the point-sampling workflow, with interval-safe equality substitutions where applicable. |
 
 ## Metadata Conventions
 

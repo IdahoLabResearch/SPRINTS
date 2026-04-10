@@ -216,7 +216,8 @@ TABLE2_SERIAL_RUNS = (
             "log_full_variable_spans": LOG_FULL_VARIABLE_SPANS,
             "top_k_boxes": TOP_K_BOXES,
             "split_points": 1,
-            "initial_split_points":4
+            "initial_split_points":4,
+
         },
     },
 )

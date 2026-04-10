@@ -31,6 +31,9 @@ from examples.flay02m import (
 )
 from examples.alpine import build_problem_setup as build_alpine_problem_setup, solve_alpine
 from interval_analysis import IntervalTensor
+from examples.kriging_peaks_full030 import (
+    build_problem_setup as build_kriging_peaks_full030_problem_setup,
+)
 from examples.moon_landing import build_problem_setup as build_moon_landing_problem_setup
 from examples.nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
 from utilities.utils import compute_interval_lower_bounds, select_newton_min_candidate
@@ -843,6 +846,28 @@ def test_moon_landing_reference_point_matches_published_interval_and_interval_bo
     assert known_point.shape == (13,)
     assert published_lower <= known_value.item() <= published_upper
     assert torch.max(known_constraints).item() <= 1e-5
+    assert lower_bounds.shape == (1,)
+    assert torch.isfinite(lower_bounds).all()
+    assert lower_bounds.item() <= known_value.item()
+
+
+def test_kriging_peaks_full030_reference_point_matches_published_objective():
+    problem = build_kriging_peaks_full030_problem_setup()
+    known_point = problem["known_solution"]
+    known_value = problem["interval_cost"](known_point)
+    known_constraints = problem["constraints"](known_point)
+
+    lower = problem["domain"].lower.unsqueeze(0)
+    upper = problem["domain"].upper.unsqueeze(0)
+    lower_bounds = compute_interval_lower_bounds(
+        lower,
+        upper,
+        problem["interval_cost"],
+    )
+
+    assert known_point.shape == (66,)
+    assert known_value.item() == pytest.approx(problem["known_objective"], rel=0.0, abs=1e-12)
+    assert torch.max(torch.abs(known_constraints)).item() <= 1e-10
     assert lower_bounds.shape == (1,)
     assert torch.isfinite(lower_bounds).all()
     assert lower_bounds.item() <= known_value.item()

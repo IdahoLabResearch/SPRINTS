@@ -4,6 +4,7 @@ IntervalAnalysis is a research codebase for deterministic global optimization wi
 
 - a continuous CALPHAD Gibbs-energy workflow that reduces fixed-`T,P` thermodynamic models from TDB files
 - a generic mixed-integer nonlinear branch-and-bound workflow used by the benchmark/problem scripts in [`src/examples/`](src/examples/)
+- a curated MINLPLib Pyomo-export suite in [`src/minlp_examples/`](src/minlp_examples/)
 
 The repository is best read as a collection of shared arithmetic kernels, two branch-and-bound drivers, and a set of executable problem encodings that exercise them.
 
@@ -29,7 +30,8 @@ This path builds a reduced Gibbs-energy objective at fixed temperature and press
 
 - Entrypoint API: [`src/optimizer/MINLP.py`](src/optimizer/MINLP.py)
 - Arithmetic kernels: [`src/interval_analysis/interval_tensor.py`](src/interval_analysis/interval_tensor.py) and [`src/mccormick/mccormick.py`](src/mccormick/mccormick.py)
-- Representative problem scripts: [`src/examples/nvs20.py`](src/examples/nvs20.py), [`src/examples/windfac.py`](src/examples/windfac.py), [`src/examples/flay02m.py`](src/examples/flay02m.py), [`src/examples/himmel16.py`](src/examples/himmel16.py), [`src/examples/alpine.py`](src/examples/alpine.py), [`src/examples/moon_landing.py`](src/examples/moon_landing.py), [`src/examples/integer.py`](src/examples/integer.py), [`src/examples/integer2.py`](src/examples/integer2.py), [`src/examples/chimera_mgw_c8_507_onc8_01.py`](src/examples/chimera_mgw_c8_507_onc8_01.py), and [`src/examples/chimera_mgw_c8_507_onc8_02.py`](src/examples/chimera_mgw_c8_507_onc8_02.py)
+- Representative problem scripts: [`src/examples/nvs20.py`](src/examples/nvs20.py), [`src/examples/windfac.py`](src/examples/windfac.py), [`src/examples/flay02m.py`](src/examples/flay02m.py), [`src/examples/himmel16.py`](src/examples/himmel16.py), [`src/examples/kriging_peaks_full030.py`](src/examples/kriging_peaks_full030.py), [`src/examples/alpine.py`](src/examples/alpine.py), [`src/examples/moon_landing.py`](src/examples/moon_landing.py), [`src/examples/integer.py`](src/examples/integer.py), [`src/examples/integer2.py`](src/examples/integer2.py), [`src/examples/chimera_mgw_c8_507_onc8_01.py`](src/examples/chimera_mgw_c8_507_onc8_01.py), and [`src/examples/chimera_mgw_c8_507_onc8_02.py`](src/examples/chimera_mgw_c8_507_onc8_02.py)
+- Curated MINLPLib suite: [`src/minlp_examples/main.py`](src/minlp_examples/main.py) runs 24 bounded, sampler-oriented benchmarks sourced from official MINLPLib `py` exports and `p1.sol` files, with conservative equality substitution when the solved divisor stays interval-safe.
 
 This path accepts an [`IntervalTensor`](src/interval_analysis/interval_tensor.py) search box, an objective callable, optional `g(x) <= 0` constraints, and integer-variable metadata. It exposes richer stopping criteria, diagnostics, and certification metadata than the continuous CALPHAD loop.
 
@@ -90,6 +92,7 @@ point, value, lower_bound, info = optimize(
 - [`src/`](src/): solver code, package roots, and shared numerical modules
 - [`src/calphad/`](src/calphad/): CALPHAD entrypoint, symbolic reduction, and the sample TDB file
 - [`src/examples/`](src/examples/): executable MINLP examples and benchmark definitions
+- [`src/minlp_examples/`](src/minlp_examples/): curated MINLPLib Pyomo-export suite plus downloaded benchmark artifacts
 - [`src/interval_analysis/`](src/interval_analysis/): interval arithmetic core
 - [`src/mccormick/`](src/mccormick/): McCormick relaxation machinery
 - [`src/optimizer/`](src/optimizer/): continuous CALPHAD optimization loop

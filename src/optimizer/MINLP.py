@@ -755,8 +755,6 @@ def _select_local_min_candidate(
     raise ValueError(
         f"Unsupported optimizer_rule {optimizer_rule!r}. Expected 'points' or 'newton'."
     )
-
-
 def _normalize_lower_bound_values(
     values: torch.Tensor,
     *,

@@ -1,0 +1,313 @@
+"""Run the curated minlp_examples benchmark suite."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from interval_analysis import IntervalTensor
+from minlp_examples.adapter import build_problem_setup
+from minlp_examples.catalog import BENCHMARK_SPECS, benchmark_by_name, load_curated_benchmarks
+from optimizer.MINLP import optimize
+
+BOUND_METHOD = "interval"
+OPTIMIZER_RULE = "points"
+EPSILON = 1e-2
+MAX_CONSTRAINT_VIOLATION = 0
+RELATIVE_GAP_TOLERANCE = EPSILON
+BOX_WIDTH_TOLERANCE = EPSILON
+FRONTIER_SPAN_TOLERANCE = EPSILON
+INITIAL_SPLIT_DIMENSIONS = 17
+SPLIT_DIMENSIONS = 5
+SPLIT_POINTS = 1
+INITIAL_SPLIT_POINTS = 1
+INITIAL_SPLIT_STRATEGY = "uniform"
+SPLIT_STRATEGY = "uniform"
+TOP_K_BOXES = 10000
+NPOINTS = 10
+MAX_ITERATIONS = 1000000000
+SAMPLING_BATCH_TARGET_BYTES = 1000000000
+LOG_EVERY = 1
+LOG_FULL_VARIABLE_SPANS = False
+FAMILY_CHOICES = tuple(dict.fromkeys(spec.source_family for spec in BENCHMARK_SPECS))
+
+
+def configure_runtime(device: str = "auto") -> torch.device:
+    """Apply deterministic runtime defaults once for the suite."""
+    torch.use_deterministic_algorithms(True)
+    torch.manual_seed(0)
+    torch.set_default_dtype(torch.float64)
+    torch.set_printoptions(precision=16)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = True
+    if device == "auto":
+        resolved = "cuda:0" if torch.cuda.is_available() else "cpu"
+    else:
+        resolved = device
+    resolved_device = torch.device(resolved)
+    if resolved_device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"Requested CUDA device {resolved!r}, but CUDA is not available."
+        )
+    if hasattr(torch, "set_default_device"):
+        torch.set_default_device(str(resolved_device))
+    return resolved_device
+
+
+def _synchronize_if_needed(device: torch.device | str | None) -> None:
+    if device is None:
+        return
+    resolved_device = torch.device(device)
+    if resolved_device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(resolved_device)
+
+
+def _max_constraint_violation(constraints, point: torch.Tensor | None) -> float | None:
+    if constraints is None or point is None:
+        return None
+    values = constraints(point)
+    if isinstance(values, IntervalTensor):
+        return float(torch.max(values.upper).item())
+    return float(torch.max(values).item())
+
+
+def _select_benchmarks(names: list[str] | None, family: str | None):
+    spec_lookup = {spec.name: spec for spec in BENCHMARK_SPECS}
+    if names:
+        selected = tuple(benchmark_by_name(name) for name in names)
+    else:
+        selected = load_curated_benchmarks()
+    if family is None:
+        return selected
+    return tuple(
+        benchmark
+        for benchmark in selected
+        if spec_lookup[benchmark.name].source_family == family
+    )
+
+
+def _run_one_benchmark(
+    benchmark,
+    *,
+    device: torch.device,
+    shared_solver_settings: dict[str, object],
+    skip_optimize: bool,
+):
+    problem = build_problem_setup(benchmark)
+    domain = IntervalTensor(
+        problem["domain"].lower.to(device=device),
+        problem["domain"].upper.to(device=device),
+    )
+    constraints = problem["constraints"]
+    known_solution = problem["known_solution"]
+    if known_solution is not None:
+        known_solution = known_solution.to(device=device)
+
+    print(benchmark.name)
+    print(f"  source: {problem['instance_url']}")
+    print(f"  reference implementation: {problem['pyomo_url']}")
+    print(f"  problem type: {problem['problem_type']}")
+    print(f"  operators: {problem['objective_operands']}")
+    if len(benchmark.variable_names) == len(problem["full_variable_names"]):
+        print(f"  variables: {len(benchmark.variable_names)}")
+    else:
+        print(
+            f"  variables: {len(benchmark.variable_names)} reduced "
+            f"(from {len(problem['full_variable_names'])})"
+        )
+    print(f"  raw constraints: {benchmark.full_constraint_count}")
+    print(f"  reduced normalized constraints: {len(problem['constraint_names'])}")
+    print(f"  exact equalities: {benchmark.equality_constraint_count}")
+    print(f"  integer indices: {len(problem['integer_indices'])}")
+    if problem["eliminated_variable_names"]:
+        substitutions = ", ".join(
+            f"{item.variable_name} <- {item.constraint_name}"
+            for item in problem["equality_substitutions"]
+        )
+        print(f"  equality substitutions: {substitutions}")
+
+    if known_solution is not None:
+        known_value = benchmark.interval_cost(known_solution)
+        known_residual = _max_constraint_violation(constraints, known_solution)
+        print(f"  official objective at reference point: {problem['known_official_objective']}")
+        print(f"  minimization objective at reference point: {float(known_value.item()):.15f}")
+        if known_residual is not None:
+            print(f"  max constraint value at reference point: {known_residual:.6e}")
+
+    if skip_optimize:
+        return {
+            "name": benchmark.name,
+            "status": "skipped",
+            "termination_reason": "skip_optimize",
+            "objective": None,
+            "lower_bound": None,
+        }
+
+    _synchronize_if_needed(device)
+    start_time = time.perf_counter()
+    result = optimize(
+        domain,
+        benchmark.interval_cost,
+        constraints,
+        integer_indices=problem["integer_indices"],
+        optimizer_rule=shared_solver_settings["optimizer_rule"],
+        grad_fn=None,
+        hessian_fn=None,
+        constraint_jacobian_fn=None,
+        constraint_hessian_fn=None,
+        epsilon=shared_solver_settings["epsilon"],
+        relative_gap_tolerance=shared_solver_settings["relative_gap_tolerance"],
+        box_width_tolerance=shared_solver_settings["box_width_tolerance"],
+        frontier_span_tolerance=shared_solver_settings["frontier_span_tolerance"],
+        max_constraint_violation=shared_solver_settings["max_constraint_violation"],
+        bound_method=shared_solver_settings["bound_method"],
+        split_dimensions=shared_solver_settings["split_dimensions"],
+        split_points=shared_solver_settings["split_points"],
+        initial_split_dimensions=shared_solver_settings["initial_split_dimensions"],
+        initial_split_points=shared_solver_settings["initial_split_points"],
+        initial_split_strategy=shared_solver_settings["initial_split_strategy"],
+        split_strategy=shared_solver_settings["split_strategy"],
+        top_k_boxes=shared_solver_settings["top_k_boxes"],
+        npoints=shared_solver_settings["npoints"],
+        sampling_batch_target_bytes=shared_solver_settings["sampling_batch_target_bytes"],
+        log_every=shared_solver_settings["log_every"],
+        log_full_variable_spans=shared_solver_settings["log_full_variable_spans"],
+        return_lower_bound=True,
+        return_info=True,
+        max_iterations=shared_solver_settings["max_iterations"],
+    )
+    _synchronize_if_needed(device)
+    elapsed = time.perf_counter() - start_time
+
+    point, value, lower_bound, info = result
+    if not isinstance(point, int):
+        point = point.to(device=device)
+    returned_residual = None if isinstance(point, int) else _max_constraint_violation(constraints, point)
+
+    print(f"  returned point type: {type(point).__name__}")
+    print(f"  objective value: {float(value.item()):.15f}")
+    print(f"  lower bound: {float(lower_bound.item()):.15f}")
+    if returned_residual is not None:
+        print(f"  max constraint value at returned point: {returned_residual:.6e}")
+    print(f"  termination reason: {info['termination_reason']}")
+    print(f"  iterations: {info['iterations']}")
+    print(f"  optimization time (s): {elapsed:.6f}")
+
+    return {
+        "name": benchmark.name,
+        "status": "ok",
+        "termination_reason": info["termination_reason"],
+        "objective": float(value.item()),
+        "lower_bound": float(lower_bound.item()),
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--benchmark", nargs="*", default=None)
+    parser.add_argument("--family", choices=FAMILY_CHOICES, default=None)
+    parser.add_argument("--skip-optimize", action="store_true")
+    parser.add_argument("--bound-method", default=BOUND_METHOD, choices=("interval", "mccormick"))
+    parser.add_argument("--optimizer-rule", default=OPTIMIZER_RULE, choices=("points", "newton"))
+    parser.add_argument("--epsilon", type=float, default=EPSILON)
+    parser.add_argument("--split-points", type=int, default=SPLIT_POINTS)
+    parser.add_argument("--initial-split-points", type=int, default=INITIAL_SPLIT_POINTS)
+    parser.add_argument("--split-dimensions", type=int, default=SPLIT_DIMENSIONS)
+    parser.add_argument("--initial-split-dimensions", type=int, default=INITIAL_SPLIT_DIMENSIONS)
+    parser.add_argument("--top-k-boxes", type=int, default=TOP_K_BOXES)
+    parser.add_argument("--npoints", type=int, default=NPOINTS)
+    parser.add_argument("--max-iterations", type=int, default=MAX_ITERATIONS)
+    parser.add_argument("--sampling-batch-target-bytes", type=int, default=SAMPLING_BATCH_TARGET_BYTES)
+    parser.add_argument("--log-every", type=int, default=LOG_EVERY)
+    parser.add_argument("--log-full-variable-spans", action="store_true", default=LOG_FULL_VARIABLE_SPANS)
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    device = configure_runtime(args.device)
+    selected = _select_benchmarks(args.benchmark, args.family)
+    spec_lookup = {spec.name: spec for spec in BENCHMARK_SPECS}
+    shared_solver_settings = {
+        "bound_method": args.bound_method,
+        "optimizer_rule": args.optimizer_rule,
+        "epsilon": args.epsilon,
+        "relative_gap_tolerance": args.epsilon,
+        "box_width_tolerance": args.epsilon,
+        "frontier_span_tolerance": args.epsilon,
+        "max_constraint_violation": MAX_CONSTRAINT_VIOLATION,
+        "split_dimensions": args.split_dimensions,
+        "split_points": args.split_points,
+        "initial_split_dimensions": args.initial_split_dimensions,
+        "initial_split_points": args.initial_split_points,
+        "initial_split_strategy": INITIAL_SPLIT_STRATEGY,
+        "split_strategy": SPLIT_STRATEGY,
+        "top_k_boxes": args.top_k_boxes,
+        "npoints": args.npoints,
+        "max_iterations": args.max_iterations,
+        "sampling_batch_target_bytes": args.sampling_batch_target_bytes,
+        "log_every": args.log_every,
+        "log_full_variable_spans": args.log_full_variable_spans,
+    }
+
+    print("minlp_examples suite")
+    print(f"  device: {device}")
+    print(f"  benchmarks: {len(selected)}")
+    if args.family is not None:
+        print(f"  family: {args.family}")
+    print(
+        "  shared settings: "
+        f"bound_method={args.bound_method}, optimizer_rule={args.optimizer_rule}, "
+        f"epsilon={args.epsilon}, split_points={args.split_points}, "
+        f"initial_split_points={args.initial_split_points}, split_dimensions={args.split_dimensions}, "
+        f"initial_split_dimensions={args.initial_split_dimensions}, top_k_boxes={args.top_k_boxes}, "
+        f"npoints={args.npoints}, max_iterations={args.max_iterations}"
+    )
+
+    summary = []
+    for idx, benchmark in enumerate(selected):
+        if idx > 0:
+            print()
+        spec = spec_lookup[benchmark.name]
+        print(f"case {idx + 1}/{len(selected)}: {spec.note} [{spec.constraint_profile}]")
+        try:
+            summary.append(
+                _run_one_benchmark(
+                    benchmark,
+                    device=device,
+                    shared_solver_settings=shared_solver_settings,
+                    skip_optimize=args.skip_optimize,
+                )
+            )
+        except Exception as exc:  # pragma: no cover - suite should continue on individual failures
+            print(f"  error: {type(exc).__name__}: {exc}")
+            summary.append(
+                {
+                    "name": benchmark.name,
+                    "status": "error",
+                    "termination_reason": f"{type(exc).__name__}: {exc}",
+                    "objective": None,
+                    "lower_bound": None,
+                }
+            )
+
+    print()
+    print("summary")
+    for item in summary:
+        print(
+            f"  {item['name']}: status={item['status']}, "
+            f"termination={item['termination_reason']}, "
+            f"objective={item['objective']}, lower_bound={item['lower_bound']}"
+        )
+
+
+if __name__ == "__main__":
+    main()
