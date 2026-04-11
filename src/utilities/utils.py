@@ -3729,7 +3729,21 @@ def _evaluate_pruning_bounds(
     """Evaluate pruning bounds, defaulting to interval arithmetic."""
     affine_a = getattr(fn, "affine_a", None)
     affine_b = getattr(fn, "affine_b", None)
-    if not unpack and affine_a is not None and affine_b is not None:
+    constraint_exprs = getattr(fn, "constraint_exprs", None)
+    affine_covers_all_constraints = (
+        constraint_exprs is None
+        or (
+            affine_a is not None
+            and hasattr(affine_a, "shape")
+            and int(affine_a.shape[0]) == len(constraint_exprs)
+        )
+    )
+    if (
+        not unpack
+        and affine_a is not None
+        and affine_b is not None
+        and affine_covers_all_constraints
+    ):
         return _evaluate_affine_bounds(lower, upper, affine_a=affine_a, affine_b=affine_b)
 
     backend_preference = getattr(fn, "pruning_backend", "interval_first")
@@ -3763,6 +3777,9 @@ def _evaluate_pruning_bounds(
             bounds = None
         if bounds is not None:
             return bounds
+
+    if backend_preference == "mccormick_only":
+        return None
 
     interval_tuple = create_tensor_tuple(lower, upper)
     interval_values = fn(*interval_tuple) if unpack else fn(interval_tuple)
@@ -4263,8 +4280,8 @@ def get_convergence_checker(epsilon: float):
             gap_converged = bool(torch.abs(current_gub - current_lb) / scale < epsilon)
         else:
             gap_converged = False
-        width_converged = convergence_width(current_lower, current_upper, epsilon)
-        return gap_converged or width_converged
+        #width_converged = convergence_width(current_lower, current_upper, epsilon)
+        return gap_converged #or width_converged
 
     return check_convergence
 

@@ -39,14 +39,16 @@ P = 1.0
 N_TOTAL = 1.0
 
 CONSTRAINT_EPS = 5e-9
+PHASE_RULE_MODE = "generic_hard"
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-9
 SPLIT_DIMENSIONS = 7
-SPLIT_POINTS = 2
-TOP_K_BOXES = 200
+SPLIT_POINTS = 1
+TOP_K_BOXES = 10000
 NPOINTS = 1000
-BOUND_METHOD = "interval"
+BOUND_METHOD = "mccormick"
+MC_BACKEND = "legacy"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
 INITIAL_SPLIT_POINTS = 6
@@ -82,6 +84,7 @@ def _build_cached_problem_artifacts(
     pressure: float,
     n_total: float,
     constraint_eps: float,
+    phase_rule_mode: str,
 ):
     """Cache repeated symbolic setup work for identical thermodynamic problems."""
     problem = CalphadGibbsProblem(
@@ -96,8 +99,13 @@ def _build_cached_problem_artifacts(
         pressure,
         x_target,
         n_total,
+        phase_rule_mode=phase_rule_mode,
     )
-    interval_cost = problem._compile_scalar_from_sympy(sp_function, sp_symbols)
+    interval_cost = problem._compile_scalar_from_sympy(
+        sp_function,
+        sp_symbols,
+        normalize=False,
+    )
     constraints, constraint_exprs, constraint_map = build_constraint_bundle(
         problem,
         sp_symbols,
@@ -113,6 +121,7 @@ def _build_cached_problem_artifacts(
         constraint_exprs,
         sp_symbols,
     )
+    print(sp_function,constraint_exprs)
     return {
         "problem": problem,
         "interval_cost": interval_cost,
@@ -156,14 +165,15 @@ def build_problem_setup(
         float(P),
         float(N_TOTAL),
         float(CONSTRAINT_EPS),
+        PHASE_RULE_MODE,
     )
     problem = artifacts["problem"]
     sp_symbols = artifacts["sp_symbols"]
     constraints = artifacts["constraints"]
     constraint_exprs = artifacts["constraint_exprs"]
     constraint_map = artifacts["constraint_map"]
-    constraints.pruning_backend = "interval_first"
-    artifacts["grad_fn"].pruning_backend = "interval_first"
+    constraints.pruning_backend = "mccormick_only"
+    artifacts["grad_fn"].pruning_backend = "mccormick_only"
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
@@ -301,6 +311,7 @@ def main():
         top_k_boxes=TOP_K_BOXES,
         npoints=NPOINTS,
         bound_method=args.bound_method,
+        mc_backend=MC_BACKEND,
         catch_feasible=args.catch_feasible,
         return_lower_bound=True,
     )

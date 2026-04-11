@@ -50,6 +50,7 @@ def optimize(
     top_k_boxes: int = 2000,
     npoints: int = 100,
     bound_method: str = "mccormick",
+    mc_backend: str = "auto",
     grad_fn=None,
     hessian_fn=None,
     constraint_jacobian_fn=None,
@@ -109,10 +110,12 @@ def optimize(
         mins=mins,
         maxes=maxes,
         constraint_dependency_mask=constraint_dependency_mask,
+        use_mccormick=(bound_method == "mccormick"),
     )
     lower_bound_fn = build_lower_bound_fn(
         interval_cost,
         bound_method=bound_method,
+        mc_backend=mc_backend,
     )
     def _resolve_splitter(strategy: str):
         if strategy == "uniform":

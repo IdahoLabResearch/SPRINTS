@@ -11,8 +11,9 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import calphad.tdb as tdb
+from calphad import main as main_module
 from calphad.tdb import CalphadGibbsProblem, EliminationLimits
-from utilities.utils import build_constraint_bundle
+from utilities.utils import build_constraint_bundle, build_lower_bound_fn
 
 
 TDB_PATH = Path(__file__).resolve().parents[1] / "src" / "calphad" / "CrFe_Jacob.tdb"
@@ -173,8 +174,58 @@ def test_build_constraint_bundle_compiles_deferred_sigma_constraints():
     )
 
     assert callable(constraints)
-    assert len(constraint_exprs) == 3
+    assert len(constraint_exprs) == 5
     assert len(constraint_map) == len(reduced_symbols)
+
+
+def test_sigma_phase_rule_constraint_is_appended_in_general_form():
+    problem = _make_problem()
+    problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+        phase_rule_mode="generic_hard",
+    )
+
+    phase_rule_idx = problem.deferred_constraint_names.index(
+        "phase_rule:generic_hard:FCC_A1+BCC_A2+SIGMA"
+    )
+    n_fcc = sp.Symbol("n_FCC_A1")
+    n_bcc = sp.Symbol("n_BCC_A2")
+    assert problem.deferred_constraint_senses[phase_rule_idx] == "eq"
+    assert sp.simplify(
+        problem.deferred_constraints[phase_rule_idx]
+        - n_fcc * n_bcc * (1 - n_fcc - n_bcc)
+    ) == 0
+
+
+def test_sigma_phase_rule_mode_off_leaves_phase_rule_constraints_disabled():
+    problem = _make_problem()
+    problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+        phase_rule_mode="off",
+    )
+
+    assert not any(
+        name.startswith("phase_rule:")
+        for name in problem.deferred_constraint_names
+    )
+
+
+def test_calphad_main_uses_legacy_mccormick_without_interval_first_pruning():
+    setup = main_module.build_problem_setup(str(TDB_PATH))
+    lower_bound_fn = build_lower_bound_fn(
+        setup["interval_cost"],
+        bound_method="mccormick",
+        mc_backend=main_module.MC_BACKEND,
+    )
+
+    assert main_module.BOUND_METHOD == "mccormick"
+    assert main_module.MC_BACKEND == "legacy"
+    assert getattr(lower_bound_fn, "mc_backend", None) == "legacy"
+    assert setup["constraints"].pruning_backend == "mccormick_only"
 
 
 def test_elimination_report_records_expected_reason_codes():

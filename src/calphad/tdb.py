@@ -3,6 +3,7 @@ from __future__ import annotations
 import sympy as sp
 
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Dict, List, Tuple, Callable, Sequence, Optional, Any
 
 from pycalphad import Database, Model, variables as v
@@ -270,6 +271,7 @@ class CalphadGibbsProblem:
         self.deferred_constraint_senses: List[str] = []
         self._deferred_constraint_targets: List[str] = []
         self.elimination_report: List[Dict[str, str]] = []
+        self.reduced_phase_amount_exprs: Dict[str, sp.Expr] = {}
 
     # ------------------------------------------------------------
     # Components/phase setup
@@ -431,12 +433,20 @@ class CalphadGibbsProblem:
             lambda e: sp.Pow(e.base, e.exp, evaluate=False),
         )
 
-    def _compile_scalar_from_sympy(self, expr: sp.Expr, symbols: List[sp.Symbol], modules=None):
+    def _compile_scalar_from_sympy(
+        self,
+        expr: sp.Expr,
+        symbols: List[sp.Symbol],
+        modules=None,
+        *,
+        normalize: bool = True,
+    ):
         """
         Compile scalar expression to f(x) using deterministic ordering driven by
         expr.free_symbols, aligned to `symbols` when possible.
         """
-        expr = self._normalize_for_lambdify(expr)
+        if normalize:
+            expr = self._normalize_for_lambdify(expr)
         free_syms = expr.free_symbols
         ordered_symbols = [s for s in symbols if s in free_syms]
         # Fallback: include any remaining free symbols deterministically.
@@ -749,6 +759,53 @@ class CalphadGibbsProblem:
 
         return active_indices, active_exprs, active_names
 
+    def _update_reduced_phase_amounts(
+        self,
+        sub_map: Dict[sp.Symbol, sp.Expr],
+    ) -> None:
+        """Persist reduced phase-amount expressions after conservative elimination."""
+        if not hasattr(self, "phase_exprs") or not getattr(self, "phase_exprs", None):
+            self.reduced_phase_amount_exprs = {}
+            return
+        n_syms, _y_syms_by_phase, _symbols, _order_names = self._decision_symbols()
+        self.reduced_phase_amount_exprs = {}
+        for ph in self.phases:
+            expr = n_syms[ph]
+            if sub_map:
+                expr = expr.subs(sub_map, simultaneous=True)
+            self.reduced_phase_amount_exprs[ph] = sp.simplify(expr)
+
+    def _append_phase_rule_constraints(
+        self,
+        *,
+        phase_rule_mode: str,
+    ) -> None:
+        """Append general fixed-(T,P) Gibbs phase-rule hard constraints."""
+        if phase_rule_mode == "off":
+            return
+        if phase_rule_mode != "generic_hard":
+            raise ValueError(
+                f"Unsupported phase_rule_mode {phase_rule_mode!r}. "
+                "Expected 'generic_hard' or 'off'."
+            )
+        if not self.reduced_phase_amount_exprs:
+            return
+
+        max_active_phases = len(self.nonvacant_components)
+        subset_size = max_active_phases + 1
+        if subset_size > len(self.phases):
+            return
+
+        for subset in combinations(self.phases, subset_size):
+            expr = sp.Integer(1)
+            for ph in subset:
+                expr *= self.reduced_phase_amount_exprs[ph]
+            self.deferred_constraints.append(sp.simplify(expr))
+            self.deferred_constraint_names.append(
+                f"phase_rule:generic_hard:{'+'.join(subset)}"
+            )
+            self.deferred_constraint_senses.append("eq")
+
     def _constraint_substitutions_fixedTP(
         self,
         T_value: float,
@@ -758,6 +815,7 @@ class CalphadGibbsProblem:
         include_total_amount: bool = True,
         elimination_policy: str = "conservative",
         elimination_limits: Optional[Any] = None,
+        phase_rule_mode: str = "generic_hard",
     ) -> Tuple[Dict[sp.Symbol, sp.Expr], List[sp.Symbol], List[sp.Symbol], List[str]]:
         """Collect conservative symbolic substitutions for fixed-state equalities."""
         eq_exprs, symbols, eq_names, n_mb = self._build_equality_constraints_sympy_fixedTP(
@@ -1002,6 +1060,8 @@ class CalphadGibbsProblem:
                 f"eliminated_phase_amount:0<={_sanitize_name(str(s))}"
             )
             self.deferred_constraint_senses.append("le")
+        self._update_reduced_phase_amounts(sub_map)
+        self._append_phase_rule_constraints(phase_rule_mode=phase_rule_mode)
         return sub_map, symbols, eliminated, eq_names
 
     def _ordered_symbols_from_free(
@@ -1052,6 +1112,7 @@ class CalphadGibbsProblem:
         eliminate_constraints: bool = True,
         elimination_policy: str = "conservative",
         elimination_limits: Optional[Any] = None,
+        phase_rule_mode: str = "generic_hard",
     ) -> Tuple[sp.Expr, List[sp.Symbol], List[str]]:
         """Build the reduced symbolic Gibbs objective at fixed ``T`` and ``P``."""
         n_syms, y_syms_by_phase, symbols, order_names = self._decision_symbols()
@@ -1080,6 +1141,7 @@ class CalphadGibbsProblem:
                 include_total_amount=include_total_amount,
                 elimination_policy=elimination_policy,
                 elimination_limits=elimination_limits,
+                phase_rule_mode=phase_rule_mode,
             )
             if sub_map:
                 G_total = G_total.subs(sub_map, simultaneous=True)
@@ -1106,6 +1168,7 @@ class CalphadGibbsProblem:
         eliminate_constraints: bool = True,
         elimination_policy: str = "conservative",
         elimination_limits: Optional[Any] = None,
+        phase_rule_mode: str = "generic_hard",
         modules=None,
     ) -> Tuple[Callable[[Any], Any], sp.Expr, List[str]]:
         """Compile the fixed-state Gibbs objective into a torch-callable function.
@@ -1122,6 +1185,7 @@ class CalphadGibbsProblem:
             eliminate_constraints=eliminate_constraints,
             elimination_policy=elimination_policy,
             elimination_limits=elimination_limits,
+            phase_rule_mode=phase_rule_mode,
         )
         G_fn = self._compile_scalar_from_sympy(G_sym, symbols, modules=modules)
         return G_fn, G_sym, order_names
