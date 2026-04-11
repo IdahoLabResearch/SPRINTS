@@ -112,10 +112,15 @@ def optimize(
         constraint_dependency_mask=constraint_dependency_mask,
         use_mccormick=(bound_method == "mccormick"),
     )
+    calphad_runtime = getattr(interval_cost, "calphad_runtime", None)
+    mc_stats = None
+    if calphad_runtime is not None and bound_method == "mccormick":
+        mc_stats = calphad_runtime.setdefault("mc_stats", {})
     lower_bound_fn = build_lower_bound_fn(
         interval_cost,
         bound_method=bound_method,
         mc_backend=mc_backend,
+        mc_stats=mc_stats,
     )
     def _resolve_splitter(strategy: str):
         if strategy == "uniform":
@@ -215,6 +220,20 @@ def optimize(
 
         if len(pruned_lower) > 0:
             candidate_bounds = lower_bound_fn(pruned_lower, pruned_upper)
+            if calphad_runtime is not None:
+                calphad_stats = calphad_runtime.get("stats")
+                base_bounds = getattr(lower_bound_fn, "last_base_bounds", None)
+                improved_mask = getattr(lower_bound_fn, "last_relaxation_improved", None)
+                if (
+                    calphad_stats is not None
+                    and base_bounds is not None
+                    and improved_mask is not None
+                    and torch.isfinite(gub)
+                ):
+                    fathomed = improved_mask & (base_bounds <= gub) & (candidate_bounds > gub)
+                    calphad_stats["objective_relaxation_fathomed"] += int(
+                        fathomed.sum().item()
+                    )
             candidate_keep = candidate_bounds <= gub
             candidate_lower = pruned_lower[candidate_keep]
             candidate_upper = pruned_upper[candidate_keep]

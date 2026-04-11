@@ -1930,6 +1930,8 @@ def rule_out_domains(
     num_boxes, dim = lower.shape
     device = lower.device
     keep = torch.ones(num_boxes, dtype=torch.bool, device=device)
+    calphad_runtime = getattr(constraints, "calphad_runtime", None) if constraints is not None else None
+    calphad_stats = None if calphad_runtime is None else calphad_runtime.get("stats")
 
     consts = (
         _evaluate_pruning_bounds(
@@ -1944,7 +1946,44 @@ def rule_out_domains(
     )
     if consts is not None:
         consts_lower = consts.lower.reshape(-1, num_boxes)
-        keep &= torch.all(consts_lower <= 0, dim=0)
+        phase_rule_rows = tuple(getattr(constraints, "phase_rule_rows", ()))
+        pairwise_rows = tuple(getattr(constraints, "pairwise_rows", ()))
+        other_rows = tuple(getattr(constraints, "other_constraint_rows", ()))
+
+        if phase_rule_rows:
+            phase_rule_keep = torch.all(consts_lower[list(phase_rule_rows)] <= 0, dim=0)
+            pruned = keep & ~phase_rule_keep
+            if calphad_stats is not None:
+                calphad_stats["phase_rule_pruned"] += int(pruned.sum().item())
+            keep &= phase_rule_keep
+
+        if pairwise_rows and bool(torch.any(keep)):
+            pairwise_keep = torch.all(consts_lower[list(pairwise_rows)] <= 0, dim=0)
+            pruned = keep & ~pairwise_keep
+            if calphad_stats is not None:
+                calphad_stats["pairwise_pruned"] += int(pruned.sum().item())
+            keep &= pairwise_keep
+
+        if other_rows and bool(torch.any(keep)):
+            keep &= torch.all(consts_lower[list(other_rows)] <= 0, dim=0)
+        elif not phase_rule_rows and not pairwise_rows:
+            keep &= torch.all(consts_lower <= 0, dim=0)
+
+    if bool(torch.any(keep)) and calphad_runtime is not None:
+        composition_hull_mode = calphad_runtime.get("composition_hull_mode", "off")
+        if composition_hull_mode != "off":
+            surviving_indices = torch.nonzero(keep, as_tuple=False).flatten()
+            surviving_lower = lower[surviving_indices]
+            surviving_upper = upper[surviving_indices]
+            hull_keep = _binary_attainable_composition_keep_mask(
+                surviving_lower,
+                surviving_upper,
+                calphad_runtime,
+            )
+            pruned = ~hull_keep
+            if calphad_stats is not None:
+                calphad_stats["composition_hull_pruned"] += int(pruned.sum().item())
+            keep[surviving_indices] = hull_keep
 
     if grad_fn is not None and mins is not None and maxes is not None and bool(torch.any(keep)):
         grad_lower = lower[keep]
@@ -3986,6 +4025,166 @@ def _update_mc_stats(mc_stats: dict[str, Any] | None, key: str, value: Any = 1) 
     mc_stats[key] = value
 
 
+def _evaluate_box_callable_bounds(
+    fn: Callable,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> IntervalTensor:
+    """Evaluate a scalar/vector box callable and normalize the result to bounds."""
+    box_tuple = create_tensor_tuple(lower, upper)
+    values = fn(box_tuple)
+    if isinstance(values, IntervalTensor):
+        return values
+    if isinstance(values, torch.Tensor):
+        return IntervalTensor(values, values)
+    stacked = _stack_pruning_bounds(values, box_tuple)
+    if stacked is None:
+        raise RuntimeError("Unable to evaluate reduced CALPHAD metadata over the box batch.")
+    if isinstance(stacked, IntervalTensor):
+        return stacked
+    return IntervalTensor(stacked, stacked)
+
+
+def _greedy_weighted_sum_extremum(
+    lower_weights: torch.Tensor,
+    upper_weights: torch.Tensor,
+    values: torch.Tensor,
+    *,
+    total_weight: float,
+    maximize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Optimize a separable weighted sum over box-constrained simplex weights."""
+    total = torch.as_tensor(
+        total_weight,
+        dtype=lower_weights.dtype,
+        device=lower_weights.device,
+    )
+    required = lower_weights.sum(dim=1)
+    available = upper_weights.sum(dim=1)
+    feasible = (required <= total + 1e-12) & (available >= total - 1e-12)
+
+    slack = torch.clamp(total - required, min=0.0)
+    capacities = torch.clamp(upper_weights - lower_weights, min=0.0)
+    order = torch.argsort(values, dim=1, descending=maximize)
+    ordered_values = torch.gather(values, 1, order)
+    ordered_capacities = torch.gather(capacities, 1, order)
+    cumulative_before = torch.cumsum(ordered_capacities, dim=1) - ordered_capacities
+    residual = torch.clamp(slack.unsqueeze(1) - cumulative_before, min=0.0)
+    extra_take = torch.minimum(ordered_capacities, residual)
+    base_value = torch.sum(lower_weights * values, dim=1)
+    extreme_value = base_value + torch.sum(extra_take * ordered_values, dim=1)
+    return extreme_value, feasible
+
+
+def _binary_attainable_composition_keep_mask(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    runtime: dict[str, Any] | None,
+) -> torch.Tensor:
+    """Return the keep mask for the CALPHAD binary attainable-composition prune."""
+    if runtime is None:
+        return torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
+    hull = runtime.get("composition_hull")
+    if hull is None or len(lower) == 0:
+        return torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
+
+    amount_lower_parts = []
+    amount_upper_parts = []
+    comp_lower_parts = []
+    comp_upper_parts = []
+    for phase in hull["phase_names"]:
+        amount_bounds = _evaluate_box_callable_bounds(
+            hull["phase_amount_fns"][phase],
+            lower,
+            upper,
+        )
+        comp_bounds = _evaluate_box_callable_bounds(
+            hull["phase_component_fns"][phase],
+            lower,
+            upper,
+        )
+        amount_lower_parts.append(amount_bounds.lower.reshape(-1))
+        amount_upper_parts.append(amount_bounds.upper.reshape(-1))
+        comp_lower_parts.append(comp_bounds.lower.reshape(-1))
+        comp_upper_parts.append(comp_bounds.upper.reshape(-1))
+
+    amount_lower = torch.stack(amount_lower_parts, dim=1)
+    amount_upper = torch.stack(amount_upper_parts, dim=1)
+    comp_lower = torch.stack(comp_lower_parts, dim=1)
+    comp_upper = torch.stack(comp_upper_parts, dim=1)
+
+    x_min, feasible_min = _greedy_weighted_sum_extremum(
+        amount_lower,
+        amount_upper,
+        comp_lower,
+        total_weight=hull["total_amount"],
+        maximize=False,
+    )
+    x_max, feasible_max = _greedy_weighted_sum_extremum(
+        amount_lower,
+        amount_upper,
+        comp_upper,
+        total_weight=hull["total_amount"],
+        maximize=True,
+    )
+    target = torch.as_tensor(
+        hull["target_value"],
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    return (
+        feasible_min
+        & feasible_max
+        & (x_min <= target + 1e-12)
+        & (x_max >= target - 1e-12)
+    )
+
+
+def _phasewise_relaxed_objective_lower_bounds(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    runtime: dict[str, Any] | None,
+) -> torch.Tensor | None:
+    """Compute a phasewise amount-energy lower bound for CALPHAD objectives."""
+    if runtime is None:
+        return None
+    relaxation = runtime.get("objective_relaxation")
+    if relaxation is None or len(lower) == 0:
+        return None
+
+    amount_lower_parts = []
+    amount_upper_parts = []
+    gibbs_lower_parts = []
+    for phase in relaxation["phase_names"]:
+        amount_bounds = _evaluate_box_callable_bounds(
+            relaxation["phase_amount_fns"][phase],
+            lower,
+            upper,
+        )
+        gibbs_lower = compute_mc_lower_bounds(
+            lower,
+            upper,
+            relaxation["phase_gibbs_fns"][phase],
+            mc_backend="legacy",
+        )
+        amount_lower_parts.append(amount_bounds.lower.reshape(-1))
+        amount_upper_parts.append(amount_bounds.upper.reshape(-1))
+        gibbs_lower_parts.append(gibbs_lower.reshape(-1))
+
+    amount_lower = torch.stack(amount_lower_parts, dim=1)
+    amount_upper = torch.stack(amount_upper_parts, dim=1)
+    gibbs_lower = torch.stack(gibbs_lower_parts, dim=1)
+    relaxed_bounds, feasible = _greedy_weighted_sum_extremum(
+        amount_lower,
+        amount_upper,
+        gibbs_lower,
+        total_weight=relaxation["total_amount"],
+        maximize=False,
+    )
+    neg_inf = torch.full_like(relaxed_bounds, float("-inf"))
+    return torch.where(feasible, relaxed_bounds, neg_inf)
+
+
 def _compute_legacy_mc_lower_bounds(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -4174,7 +4373,7 @@ def build_lower_bound_fn(
                     dim=lower.shape[1],
                     continuous_indices=_complement_indices(lower.shape[1], integer_tuple),
                 )
-            return compute_mc_lower_bounds(
+            base_bounds = compute_mc_lower_bounds(
                 lower,
                 upper,
                 interval_cost,
@@ -4183,6 +4382,36 @@ def build_lower_bound_fn(
                 integer_indices=integer_indices,
                 mc_stats=mc_stats,
             )
+            runtime = getattr(interval_cost, "calphad_runtime", None)
+            if runtime is not None and mc_stats is not None:
+                runtime_stats = runtime.get("stats")
+                if runtime_stats is not None:
+                    runtime_stats["lower_bound_backend"] = mc_stats.get("backend")
+
+            relaxed_bounds = _phasewise_relaxed_objective_lower_bounds(
+                lower,
+                upper,
+                runtime,
+            )
+            lower_bound_fn.last_base_bounds = base_bounds
+            lower_bound_fn.last_relaxed_bounds = relaxed_bounds
+            if relaxed_bounds is None:
+                lower_bound_fn.last_relaxation_improved = torch.zeros(
+                    (len(base_bounds),),
+                    dtype=torch.bool,
+                    device=base_bounds.device,
+                )
+                return base_bounds
+
+            improved = relaxed_bounds > base_bounds
+            if runtime is not None:
+                runtime_stats = runtime.get("stats")
+                if runtime_stats is not None:
+                    runtime_stats["objective_relaxation_improved"] += int(
+                        improved.sum().item()
+                    )
+            lower_bound_fn.last_relaxation_improved = improved
+            return torch.maximum(base_bounds, relaxed_bounds)
 
         lower_bound_fn.mc_stats = mc_stats
         lower_bound_fn.mc_backend = mc_backend
@@ -4294,17 +4523,26 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
     deferred inequalities are kept one-sided.
     """
     constraint_exprs = []
+    constraint_source_names = []
     senses = getattr(
         problem,
         "deferred_constraint_senses",
         ["eq"] * len(problem.deferred_constraints),
     )
-    for constraint, sense in zip(problem.deferred_constraints, senses):
+    names = getattr(
+        problem,
+        "deferred_constraint_names",
+        ["constraint"] * len(problem.deferred_constraints),
+    )
+    for constraint, sense, name in zip(problem.deferred_constraints, senses, names):
         if sense == "le":
             constraint_exprs.append(sp.simplify(constraint))
+            constraint_source_names.append(name)
             continue
         constraint_exprs.append(sp.simplify(constraint - constraint_eps))
+        constraint_source_names.append(name)
         constraint_exprs.append(sp.simplify(-constraint - constraint_eps))
+        constraint_source_names.append(name)
 
     normalized_exprs = [
         problem._normalize_for_lambdify(expr) for expr in constraint_exprs
@@ -4331,5 +4569,21 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
     constraints.constraint_symbols = tuple(symbols)
     constraints.affine_a = affine_a
     constraints.affine_b = affine_b
+    constraints.constraint_source_names = tuple(constraint_source_names)
+    constraints.phase_rule_rows = tuple(
+        idx for idx, name in enumerate(constraint_source_names)
+        if name.startswith("phase_rule:")
+    )
+    constraints.pairwise_rows = tuple(
+        idx for idx, name in enumerate(constraint_source_names)
+        if name.startswith("pairwise_structure:")
+    )
+    constraints.other_constraint_rows = tuple(
+        idx for idx, name in enumerate(constraint_source_names)
+        if not (
+            name.startswith("phase_rule:")
+            or name.startswith("pairwise_structure:")
+        )
+    )
 
     return constraints, constraint_exprs, constraint_map

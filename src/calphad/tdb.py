@@ -223,6 +223,15 @@ class EliminationLimits:
     allow_mass_balance_elimination: bool = False
 
 
+@dataclass(frozen=True)
+class CompositionHullMetadata:
+    """Reduced binary composition-hull metadata used for hard pruning."""
+    target_component: str
+    target_value: float
+    total_amount: float
+    phase_names: Tuple[str, ...]
+
+
 # ============================================================
 # Main class
 # ============================================================
@@ -272,6 +281,11 @@ class CalphadGibbsProblem:
         self._deferred_constraint_targets: List[str] = []
         self.elimination_report: List[Dict[str, str]] = []
         self.reduced_phase_amount_exprs: Dict[str, sp.Expr] = {}
+        self.reduced_phase_component_exprs: Dict[str, Dict[str, sp.Expr]] = {}
+        self.reduced_phase_gibbs_exprs: Dict[str, sp.Expr] = {}
+        self.reduced_balance_equalities: List[sp.Expr] = []
+        self.reduced_balance_equality_names: List[str] = []
+        self.composition_hull_metadata: Optional[CompositionHullMetadata] = None
 
     # ------------------------------------------------------------
     # Components/phase setup
@@ -448,17 +462,27 @@ class CalphadGibbsProblem:
         if normalize:
             expr = self._normalize_for_lambdify(expr)
         free_syms = expr.free_symbols
+        symbol_positions = {symbol: idx for idx, symbol in enumerate(symbols)}
         ordered_symbols = [s for s in symbols if s in free_syms]
         # Fallback: include any remaining free symbols deterministically.
         missing = sorted((s for s in free_syms if s not in set(ordered_symbols)), key=lambda s: str(s))
         ordered_symbols.extend(missing)
+        ordered_positions: list[int | None] = [
+            symbol_positions.get(symbol)
+            for symbol in ordered_symbols
+        ]
 
         f = sp.lambdify(ordered_symbols, expr, modules=self._lambdify_modules(modules))
         nvars = len(ordered_symbols)
 
         def wrapped(x):
             """Evaluate the compiled scalar expression on the project's vector layout."""
-            args = [x[i] for i in range(nvars)]
+            args = []
+            for fallback_idx, source_idx in enumerate(ordered_positions):
+                if source_idx is None:
+                    args.append(x[fallback_idx])
+                else:
+                    args.append(x[source_idx])
             return f(*args)
 
         return wrapped
@@ -759,21 +783,85 @@ class CalphadGibbsProblem:
 
         return active_indices, active_exprs, active_names
 
-    def _update_reduced_phase_amounts(
+    def _update_reduced_phase_metadata(
         self,
+        *,
         sub_map: Dict[sp.Symbol, sp.Expr],
+        T_value: float,
+        P_value: float,
+        objective_relaxation_mode: str,
     ) -> None:
-        """Persist reduced phase-amount expressions after conservative elimination."""
+        """Persist reduced per-phase amount, composition, and Gibbs expressions."""
         if not hasattr(self, "phase_exprs") or not getattr(self, "phase_exprs", None):
             self.reduced_phase_amount_exprs = {}
+            self.reduced_phase_component_exprs = {}
+            self.reduced_phase_gibbs_exprs = {}
             return
-        n_syms, _y_syms_by_phase, _symbols, _order_names = self._decision_symbols()
+        n_syms, y_syms_by_phase, _symbols, _order_names = self._decision_symbols()
         self.reduced_phase_amount_exprs = {}
+        self.reduced_phase_component_exprs = {}
+        self.reduced_phase_gibbs_exprs = {}
+        build_phase_gibbs = objective_relaxation_mode != "off"
         for ph in self.phases:
             expr = n_syms[ph]
             if sub_map:
                 expr = expr.subs(sub_map, simultaneous=True)
             self.reduced_phase_amount_exprs[ph] = sp.simplify(expr)
+
+            pe = self.phase_exprs[ph]
+            site_fraction_subs: Dict[sp.Expr, Any] = {}
+            for yv, ys in zip(pe.y_vars, y_syms_by_phase[ph]):
+                site_fraction_subs[sp.Symbol(_sanitize_name(str(yv)))] = ys
+
+            phase_component_exprs: Dict[str, sp.Expr] = {}
+            for comp in self.nonvacant_components:
+                comp_expr = _sympy_from_symengine(pe.moles_exprs_se[comp]).subs(site_fraction_subs)
+                comp_expr = _freeze_TPR_and_collapse(comp_expr, T_value, P_value, R_GAS)
+                if sub_map:
+                    comp_expr = comp_expr.subs(sub_map, simultaneous=True)
+                phase_component_exprs[comp] = sp.simplify(comp_expr)
+            self.reduced_phase_component_exprs[ph] = phase_component_exprs
+
+            if build_phase_gibbs:
+                gm_expr = _sympy_from_symengine(pe.GM_expr_se).subs(site_fraction_subs)
+                gm_expr = _freeze_TPR_and_collapse(gm_expr, T_value, P_value, R_GAS)
+                if sub_map:
+                    gm_expr = gm_expr.subs(sub_map, simultaneous=True)
+                self.reduced_phase_gibbs_exprs[ph] = gm_expr
+
+    def _update_composition_hull_metadata(
+        self,
+        *,
+        X_target: Dict[str, float],
+        N_total: float,
+        composition_hull_mode: str,
+    ) -> None:
+        """Persist reduced binary hull metadata for attainable-composition pruning."""
+        self.composition_hull_metadata = None
+        if composition_hull_mode == "off":
+            return
+        if composition_hull_mode != "binary_attainable":
+            raise ValueError(
+                f"Unsupported composition_hull_mode {composition_hull_mode!r}. "
+                "Expected 'binary_attainable' or 'off'."
+            )
+        nonvacant_components = getattr(self, "nonvacant_components", None)
+        if nonvacant_components is None or len(nonvacant_components) != 2:
+            return
+        target_items = {name.upper(): float(value) for name, value in X_target.items()}
+        if len(target_items) != 1:
+            return
+        target_component, target_value = next(iter(target_items.items()))
+        if target_component not in nonvacant_components:
+            return
+        if not self.reduced_phase_amount_exprs or not self.reduced_phase_component_exprs:
+            return
+        self.composition_hull_metadata = CompositionHullMetadata(
+            target_component=target_component,
+            target_value=target_value,
+            total_amount=float(N_total),
+            phase_names=tuple(self.phases),
+        )
 
     def _append_phase_rule_constraints(
         self,
@@ -806,6 +894,46 @@ class CalphadGibbsProblem:
             )
             self.deferred_constraint_senses.append("eq")
 
+    def _append_binary_pairwise_structure_cuts(
+        self,
+        *,
+        X_target: Dict[str, float],
+    ) -> None:
+        """Append binary pairwise same-side composition cuts in reduced coordinates."""
+        nonvacant_components = getattr(self, "nonvacant_components", None)
+        if nonvacant_components is None or len(nonvacant_components) != 2:
+            return
+        target_items = {name.upper(): float(value) for name, value in X_target.items()}
+        if len(target_items) != 1:
+            return
+        target_component, target_value = next(iter(target_items.items()))
+        if not self.reduced_phase_amount_exprs or not self.reduced_phase_component_exprs:
+            return
+        if any(
+            target_component not in self.reduced_phase_component_exprs.get(phase, {})
+            for phase in self.phases
+        ):
+            return
+
+        target_value_expr = sp.Float(target_value)
+        for left_phase, right_phase in combinations(self.phases, 2):
+            left_amount = self.reduced_phase_amount_exprs[left_phase]
+            right_amount = self.reduced_phase_amount_exprs[right_phase]
+            left_comp = self.reduced_phase_component_exprs[left_phase][target_component]
+            right_comp = self.reduced_phase_component_exprs[right_phase][target_component]
+            expr = sp.simplify(
+                left_amount
+                * right_amount
+                * (left_comp - target_value_expr)
+                * (right_comp - target_value_expr)
+            )
+            self.deferred_constraints.append(expr)
+            self.deferred_constraint_names.append(
+                "pairwise_structure:binary_same_side:"
+                f"{target_component}:{left_phase}+{right_phase}"
+            )
+            self.deferred_constraint_senses.append("le")
+
     def _constraint_substitutions_fixedTP(
         self,
         T_value: float,
@@ -816,6 +944,8 @@ class CalphadGibbsProblem:
         elimination_policy: str = "conservative",
         elimination_limits: Optional[Any] = None,
         phase_rule_mode: str = "generic_hard",
+        composition_hull_mode: str = "binary_attainable",
+        objective_relaxation_mode: str = "off",
     ) -> Tuple[Dict[sp.Symbol, sp.Expr], List[sp.Symbol], List[sp.Symbol], List[str]]:
         """Collect conservative symbolic substitutions for fixed-state equalities."""
         eq_exprs, symbols, eq_names, n_mb = self._build_equality_constraints_sympy_fixedTP(
@@ -1042,8 +1172,10 @@ class CalphadGibbsProblem:
             sub_map,
         )
 
-        self.deferred_constraints = deferred_exprs
-        self.deferred_constraint_names = deferred_names
+        self.reduced_balance_equalities = list(deferred_exprs)
+        self.reduced_balance_equality_names = list(deferred_names)
+        self.deferred_constraints = list(deferred_exprs)
+        self.deferred_constraint_names = list(deferred_names)
         self.deferred_constraint_senses = ["eq"] * len(deferred_exprs)
         # Backward compatibility with existing debug prints/call sites (names).
         self._deferred_constraint_targets = deferred_names
@@ -1060,8 +1192,19 @@ class CalphadGibbsProblem:
                 f"eliminated_phase_amount:0<={_sanitize_name(str(s))}"
             )
             self.deferred_constraint_senses.append("le")
-        self._update_reduced_phase_amounts(sub_map)
+        self._update_reduced_phase_metadata(
+            sub_map=sub_map,
+            T_value=T_value,
+            P_value=P_value,
+            objective_relaxation_mode=objective_relaxation_mode,
+        )
+        self._update_composition_hull_metadata(
+            X_target=X_target,
+            N_total=N_total,
+            composition_hull_mode=composition_hull_mode,
+        )
         self._append_phase_rule_constraints(phase_rule_mode=phase_rule_mode)
+        self._append_binary_pairwise_structure_cuts(X_target=X_target)
         return sub_map, symbols, eliminated, eq_names
 
     def _ordered_symbols_from_free(
@@ -1113,6 +1256,8 @@ class CalphadGibbsProblem:
         elimination_policy: str = "conservative",
         elimination_limits: Optional[Any] = None,
         phase_rule_mode: str = "generic_hard",
+        composition_hull_mode: str = "binary_attainable",
+        objective_relaxation_mode: str = "off",
     ) -> Tuple[sp.Expr, List[sp.Symbol], List[str]]:
         """Build the reduced symbolic Gibbs objective at fixed ``T`` and ``P``."""
         n_syms, y_syms_by_phase, symbols, order_names = self._decision_symbols()
@@ -1142,6 +1287,8 @@ class CalphadGibbsProblem:
                 elimination_policy=elimination_policy,
                 elimination_limits=elimination_limits,
                 phase_rule_mode=phase_rule_mode,
+                composition_hull_mode=composition_hull_mode,
+                objective_relaxation_mode=objective_relaxation_mode,
             )
             if sub_map:
                 G_total = G_total.subs(sub_map, simultaneous=True)
@@ -1169,6 +1316,8 @@ class CalphadGibbsProblem:
         elimination_policy: str = "conservative",
         elimination_limits: Optional[Any] = None,
         phase_rule_mode: str = "generic_hard",
+        composition_hull_mode: str = "binary_attainable",
+        objective_relaxation_mode: str = "off",
         modules=None,
     ) -> Tuple[Callable[[Any], Any], sp.Expr, List[str]]:
         """Compile the fixed-state Gibbs objective into a torch-callable function.
@@ -1186,6 +1335,8 @@ class CalphadGibbsProblem:
             elimination_policy=elimination_policy,
             elimination_limits=elimination_limits,
             phase_rule_mode=phase_rule_mode,
+            composition_hull_mode=composition_hull_mode,
+            objective_relaxation_mode=objective_relaxation_mode,
         )
         G_fn = self._compile_scalar_from_sympy(G_sym, symbols, modules=modules)
         return G_fn, G_sym, order_names

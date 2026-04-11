@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 import sympy as sp
+import torch
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl-cache")
 os.environ.setdefault("KMP_USE_SHM", "0")
@@ -13,7 +14,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 import calphad.tdb as tdb
 from calphad import main as main_module
 from calphad.tdb import CalphadGibbsProblem, EliminationLimits
-from utilities.utils import build_constraint_bundle, build_lower_bound_fn
+from utilities.utils import build_constraint_bundle, build_lower_bound_fn, rule_out_domains
 
 
 TDB_PATH = Path(__file__).resolve().parents[1] / "src" / "calphad" / "CrFe_Jacob.tdb"
@@ -174,8 +175,61 @@ def test_build_constraint_bundle_compiles_deferred_sigma_constraints():
     )
 
     assert callable(constraints)
-    assert len(constraint_exprs) == 5
+    assert len(constraint_exprs) == 8
     assert len(constraint_map) == len(reduced_symbols)
+    assert len(constraints.phase_rule_rows) == 2
+    assert len(constraints.pairwise_rows) == 3
+
+
+def test_sigma_reduced_phase_component_metadata_is_recorded():
+    problem = _make_problem()
+    problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+    )
+
+    assert set(problem.reduced_phase_component_exprs) == {"FCC_A1", "BCC_A2", "SIGMA"}
+    assert sp.simplify(
+        problem.reduced_phase_component_exprs["FCC_A1"]["CR"] - sp.Symbol("FCC_A10CR")
+    ) == 0
+    assert sp.simplify(
+        problem.reduced_phase_component_exprs["BCC_A2"]["CR"] - sp.Symbol("BCC_A20CR")
+    ) == 0
+    sigma_cr = problem.reduced_phase_component_exprs["SIGMA"]["CR"]
+    assert sp.Symbol("SIGMA0FE") not in sigma_cr.free_symbols
+    assert sp.Symbol("SIGMA1FE") not in sigma_cr.free_symbols
+    assert sp.Symbol("SIGMA2FE") not in sigma_cr.free_symbols
+
+
+def test_sigma_composition_hull_metadata_is_recorded():
+    problem = _make_problem()
+    problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+    )
+
+    metadata = problem.composition_hull_metadata
+    assert metadata is not None
+    assert metadata.target_component == "CR"
+    assert metadata.target_value == pytest.approx(0.2)
+    assert metadata.total_amount == pytest.approx(1.0)
+    assert metadata.phase_names == ("FCC_A1", "BCC_A2", "SIGMA")
+
+
+def test_compile_scalar_from_sympy_preserves_original_symbol_positions():
+    problem = _make_problem()
+    n_fcc, x_bcc, x_fcc = sp.symbols("n_FCC_A1 BCC_A20CR FCC_A10CR")
+    compiled = problem._compile_scalar_from_sympy(x_bcc, [n_fcc, x_bcc, x_fcc], normalize=False)
+    box = (
+        torch.tensor([0.25], dtype=torch.float64),
+        torch.tensor([0.2], dtype=torch.float64),
+        torch.tensor([0.8], dtype=torch.float64),
+    )
+
+    value = compiled(box)
+    assert float(value.item()) == pytest.approx(0.2)
 
 
 def test_sigma_phase_rule_constraint_is_appended_in_general_form():
@@ -197,6 +251,28 @@ def test_sigma_phase_rule_constraint_is_appended_in_general_form():
         problem.deferred_constraints[phase_rule_idx]
         - n_fcc * n_bcc * (1 - n_fcc - n_bcc)
     ) == 0
+
+
+def test_sigma_pairwise_structure_constraint_is_appended_in_reduced_coordinates():
+    problem = _make_problem()
+    problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+        phase_rule_mode="generic_hard",
+    )
+
+    pairwise_idx = problem.deferred_constraint_names.index(
+        "pairwise_structure:binary_same_side:CR:FCC_A1+BCC_A2"
+    )
+    n_fcc = problem.reduced_phase_amount_exprs["FCC_A1"]
+    n_bcc = problem.reduced_phase_amount_exprs["BCC_A2"]
+    x_fcc = problem.reduced_phase_component_exprs["FCC_A1"]["CR"]
+    x_bcc = problem.reduced_phase_component_exprs["BCC_A2"]["CR"]
+    expected = sp.simplify(n_fcc * n_bcc * (x_fcc - 0.2) * (x_bcc - 0.2))
+
+    assert problem.deferred_constraint_senses[pairwise_idx] == "le"
+    assert sp.simplify(problem.deferred_constraints[pairwise_idx] - expected) == 0
 
 
 def test_sigma_phase_rule_mode_off_leaves_phase_rule_constraints_disabled():
@@ -226,6 +302,205 @@ def test_calphad_main_uses_legacy_mccormick_without_interval_first_pruning():
     assert main_module.MC_BACKEND == "legacy"
     assert getattr(lower_bound_fn, "mc_backend", None) == "legacy"
     assert setup["constraints"].pruning_backend == "mccormick_only"
+    assert setup["calphad_runtime"]["composition_hull_mode"] == "binary_attainable"
+    assert setup["calphad_runtime"]["objective_relaxation_mode"] == "off"
+
+
+def test_sigma_phase_rule_box_is_pruned_by_rule_out_domains():
+    problem = _make_problem()
+    sub_map, symbols, _eliminated, _eq_names = problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+    )
+    reduced_symbols = [symbol for symbol in symbols if symbol not in sub_map]
+    constraints, _constraint_exprs, _constraint_map = build_constraint_bundle(
+        problem,
+        reduced_symbols,
+        constraint_eps=5e-11,
+    )
+    runtime = {
+        "composition_hull_mode": "binary_attainable",
+        "objective_relaxation_mode": "off",
+        "composition_hull": {
+            "phase_names": problem.composition_hull_metadata.phase_names,
+            "target_component": problem.composition_hull_metadata.target_component,
+            "target_value": problem.composition_hull_metadata.target_value,
+            "total_amount": problem.composition_hull_metadata.total_amount,
+            "phase_amount_fns": {
+                phase: problem._compile_scalar_from_sympy(expr, reduced_symbols, normalize=False)
+                for phase, expr in problem.reduced_phase_amount_exprs.items()
+            },
+            "phase_component_fns": {
+                phase: problem._compile_scalar_from_sympy(
+                    problem.reduced_phase_component_exprs[phase]["CR"],
+                    reduced_symbols,
+                    normalize=False,
+                )
+                for phase in problem.composition_hull_metadata.phase_names
+            },
+        },
+        "stats": {
+            "phase_rule_pruned": 0,
+            "pairwise_pruned": 0,
+            "composition_hull_pruned": 0,
+            "objective_relaxation_improved": 0,
+            "objective_relaxation_fathomed": 0,
+            "lower_bound_backend": None,
+        },
+    }
+    constraints.calphad_runtime = runtime
+
+    symbol_names = [str(symbol) for symbol in reduced_symbols]
+    lower = torch.zeros((1, len(symbol_names)), dtype=torch.float64)
+    upper = torch.ones((1, len(symbol_names)), dtype=torch.float64)
+
+    idx_fcc = symbol_names.index("n_FCC_A1")
+    idx_bcc = symbol_names.index("n_BCC_A2")
+    lower[0, idx_fcc] = 0.2
+    upper[0, idx_fcc] = 0.3
+    lower[0, idx_bcc] = 0.2
+    upper[0, idx_bcc] = 0.3
+
+    kept_lower, kept_upper = rule_out_domains(
+        lower,
+        upper,
+        constraints=constraints,
+        grad_fn=None,
+        mins=None,
+        maxes=None,
+        constraint_dependency_mask=None,
+        use_mccormick=False,
+    )
+
+    assert kept_lower.shape[0] == 0
+    assert kept_upper.shape[0] == 0
+    assert runtime["stats"]["phase_rule_pruned"] >= 1
+
+
+def test_sigma_attainable_composition_prunes_box_that_pairwise_cannot_delete():
+    problem = _make_problem()
+    sub_map, symbols, _eliminated, _eq_names = problem._constraint_substitutions_fixedTP(
+        800.0,
+        1.0,
+        SIGMA_X_TARGET,
+    )
+    reduced_symbols = [symbol for symbol in symbols if symbol not in sub_map]
+    constraints, _constraint_exprs, _constraint_map = build_constraint_bundle(
+        problem,
+        reduced_symbols,
+        constraint_eps=5e-11,
+    )
+    runtime = {
+        "composition_hull_mode": "binary_attainable",
+        "objective_relaxation_mode": "off",
+        "composition_hull": {
+            "phase_names": problem.composition_hull_metadata.phase_names,
+            "target_component": problem.composition_hull_metadata.target_component,
+            "target_value": problem.composition_hull_metadata.target_value,
+            "total_amount": problem.composition_hull_metadata.total_amount,
+            "phase_amount_fns": {
+                phase: problem._compile_scalar_from_sympy(expr, reduced_symbols, normalize=False)
+                for phase, expr in problem.reduced_phase_amount_exprs.items()
+            },
+            "phase_component_fns": {
+                phase: problem._compile_scalar_from_sympy(
+                    problem.reduced_phase_component_exprs[phase]["CR"],
+                    reduced_symbols,
+                    normalize=False,
+                )
+                for phase in problem.composition_hull_metadata.phase_names
+            },
+        },
+        "stats": {
+            "phase_rule_pruned": 0,
+            "pairwise_pruned": 0,
+            "composition_hull_pruned": 0,
+            "objective_relaxation_improved": 0,
+            "objective_relaxation_fathomed": 0,
+            "lower_bound_backend": None,
+        },
+    }
+    constraints.calphad_runtime = runtime
+
+    symbol_names = [str(symbol) for symbol in reduced_symbols]
+    lower = torch.zeros((1, len(symbol_names)), dtype=torch.float64)
+    upper = torch.ones((1, len(symbol_names)), dtype=torch.float64)
+
+    idx = {name: pos for pos, name in enumerate(symbol_names)}
+    lower[0, idx["n_FCC_A1"]] = 0.10
+    upper[0, idx["n_FCC_A1"]] = 0.20
+    lower[0, idx["n_BCC_A2"]] = 0.85
+    upper[0, idx["n_BCC_A2"]] = 0.90
+    lower[0, idx["FCC_A10CR"]] = 0.05
+    upper[0, idx["FCC_A10CR"]] = 0.10
+    lower[0, idx["BCC_A20CR"]] = 0.26
+    upper[0, idx["BCC_A20CR"]] = 0.30
+    lower[0, idx["SIGMA0CR"]] = 0.30
+    upper[0, idx["SIGMA0CR"]] = 0.40
+    lower[0, idx["SIGMA1CR"]] = 0.30
+    upper[0, idx["SIGMA1CR"]] = 0.40
+    lower[0, idx["SIGMA2CR"]] = 0.30
+    upper[0, idx["SIGMA2CR"]] = 0.40
+
+    kept_lower, kept_upper = rule_out_domains(
+        lower,
+        upper,
+        constraints=constraints,
+        grad_fn=None,
+        mins=None,
+        maxes=None,
+        constraint_dependency_mask=None,
+        use_mccormick=False,
+    )
+
+    assert kept_lower.shape[0] == 0
+    assert kept_upper.shape[0] == 0
+    assert runtime["stats"]["composition_hull_pruned"] >= 1
+
+
+def test_phasewise_objective_relaxation_tightens_binary_lower_bounds():
+    def _cost(x):
+        return x[0] * x[2] + x[1] * x[3]
+
+    runtime = {
+        "objective_relaxation": {
+            "phase_names": ("P0", "P1"),
+            "total_amount": 1.0,
+            "phase_amount_fns": {
+                "P0": lambda x: x[0],
+                "P1": lambda x: x[1],
+            },
+            "phase_gibbs_fns": {
+                "P0": lambda x: x[2],
+                "P1": lambda x: x[3],
+            },
+        },
+        "stats": {
+            "phase_rule_pruned": 0,
+            "pairwise_pruned": 0,
+            "composition_hull_pruned": 0,
+            "objective_relaxation_improved": 0,
+            "objective_relaxation_fathomed": 0,
+            "lower_bound_backend": None,
+        },
+    }
+    _cost.calphad_runtime = runtime
+
+    lower_bound_fn = build_lower_bound_fn(
+        _cost,
+        bound_method="mccormick",
+        mc_backend="legacy",
+        mc_stats={},
+    )
+    lower = torch.tensor([[0.2, 0.2, 1.0, 3.0]], dtype=torch.float64)
+    upper = torch.tensor([[0.8, 0.8, 2.0, 4.0]], dtype=torch.float64)
+    bounds = lower_bound_fn(lower, upper)
+
+    assert bounds.shape == (1,)
+    assert bounds.item() == pytest.approx(1.4, rel=1e-9, abs=1e-9)
+    assert bool(lower_bound_fn.last_relaxation_improved[0].item())
+    assert runtime["stats"]["objective_relaxation_improved"] >= 1
 
 
 def test_elimination_report_records_expected_reason_codes():

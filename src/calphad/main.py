@@ -31,15 +31,17 @@ else:
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
+PHASES = ["FCC_A1", "BCC_A2"]
 X_TARGET = {"CR": 0.2}
 
-T = 800.0
+T = 500.0
 P = 1.0
 N_TOTAL = 1.0
 
 CONSTRAINT_EPS = 5e-9
 PHASE_RULE_MODE = "generic_hard"
+COMPOSITION_HULL_MODE = "binary_attainable"
+OBJECTIVE_RELAXATION_MODE = "off"
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-9
@@ -74,6 +76,78 @@ def configure_runtime():
         torch.set_default_device("cuda:0")
 
 
+def _fresh_calphad_stats() -> dict[str, float | int | str | None]:
+    """Create a fresh telemetry container for one CALPHAD optimization run."""
+    return {
+        "phase_rule_pruned": 0,
+        "pairwise_pruned": 0,
+        "composition_hull_pruned": 0,
+        "objective_relaxation_improved": 0,
+        "objective_relaxation_fathomed": 0,
+        "lower_bound_backend": None,
+    }
+
+
+def _build_calphad_runtime_template(problem, sp_symbols):
+    """Compile reduced CALPHAD metadata into runtime box evaluators."""
+    runtime = {
+        "phase_names": tuple(problem.phases),
+        "composition_hull_mode": COMPOSITION_HULL_MODE,
+        "objective_relaxation_mode": OBJECTIVE_RELAXATION_MODE,
+        "stats": None,
+    }
+    hull_metadata = getattr(problem, "composition_hull_metadata", None)
+    if hull_metadata is not None:
+        target_component = hull_metadata.target_component
+        phase_amount_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                expr,
+                sp_symbols,
+                normalize=False,
+            )
+            for phase, expr in problem.reduced_phase_amount_exprs.items()
+        }
+        phase_component_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                problem.reduced_phase_component_exprs[phase][target_component],
+                sp_symbols,
+                normalize=False,
+            )
+            for phase in hull_metadata.phase_names
+        }
+        runtime["composition_hull"] = {
+            "phase_names": hull_metadata.phase_names,
+            "target_component": target_component,
+            "target_value": hull_metadata.target_value,
+            "total_amount": hull_metadata.total_amount,
+            "phase_amount_fns": phase_amount_fns,
+            "phase_component_fns": phase_component_fns,
+        }
+    if OBJECTIVE_RELAXATION_MODE != "off":
+        phase_amount_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                expr,
+                sp_symbols,
+                normalize=False,
+            )
+            for phase, expr in problem.reduced_phase_amount_exprs.items()
+        }
+        phase_gibbs_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                expr,
+                sp_symbols,
+            )
+            for phase, expr in problem.reduced_phase_gibbs_exprs.items()
+        }
+        runtime["objective_relaxation"] = {
+            "phase_names": tuple(problem.phases),
+            "total_amount": float(N_TOTAL),
+            "phase_amount_fns": phase_amount_fns,
+            "phase_gibbs_fns": phase_gibbs_fns,
+        }
+    return runtime
+
+
 @lru_cache(maxsize=8)
 def _build_cached_problem_artifacts(
     resolved_tdb_path: str,
@@ -85,6 +159,7 @@ def _build_cached_problem_artifacts(
     n_total: float,
     constraint_eps: float,
     phase_rule_mode: str,
+    composition_hull_mode: str,
 ):
     """Cache repeated symbolic setup work for identical thermodynamic problems."""
     problem = CalphadGibbsProblem(
@@ -100,6 +175,8 @@ def _build_cached_problem_artifacts(
         x_target,
         n_total,
         phase_rule_mode=phase_rule_mode,
+        composition_hull_mode=composition_hull_mode,
+        objective_relaxation_mode=OBJECTIVE_RELAXATION_MODE,
     )
     interval_cost = problem._compile_scalar_from_sympy(
         sp_function,
@@ -121,7 +198,6 @@ def _build_cached_problem_artifacts(
         constraint_exprs,
         sp_symbols,
     )
-    print(sp_function,constraint_exprs)
     return {
         "problem": problem,
         "interval_cost": interval_cost,
@@ -135,6 +211,7 @@ def _build_cached_problem_artifacts(
         "hessian_fn": hessian_fn,
         "constraint_jacobian_fn": constraint_jacobian_fn,
         "constraint_hessian_fn": constraint_hessian_fn,
+        "calphad_runtime_template": _build_calphad_runtime_template(problem, sp_symbols),
     }
 
 
@@ -166,6 +243,7 @@ def build_problem_setup(
         float(N_TOTAL),
         float(CONSTRAINT_EPS),
         PHASE_RULE_MODE,
+        COMPOSITION_HULL_MODE,
     )
     problem = artifacts["problem"]
     sp_symbols = artifacts["sp_symbols"]
@@ -174,6 +252,17 @@ def build_problem_setup(
     constraint_map = artifacts["constraint_map"]
     constraints.pruning_backend = "mccormick_only"
     artifacts["grad_fn"].pruning_backend = "mccormick_only"
+    runtime_template = artifacts.get("calphad_runtime_template")
+    calphad_runtime = None
+    if runtime_template is not None:
+        calphad_runtime = {
+            key: value
+            for key, value in runtime_template.items()
+            if key != "stats"
+        }
+        calphad_runtime["stats"] = _fresh_calphad_stats()
+        constraints.calphad_runtime = calphad_runtime
+        artifacts["interval_cost"].calphad_runtime = calphad_runtime
     domain = IntervalTensor(
         torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
         torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
@@ -218,6 +307,7 @@ def build_problem_setup(
         "constraint_jacobian_fn": artifacts["constraint_jacobian_fn"],
         "constraint_hessian_fn": artifacts["constraint_hessian_fn"],
         "constraint_dependency_mask": constraint_dependency_mask,
+        "calphad_runtime": calphad_runtime,
     }
 
 
