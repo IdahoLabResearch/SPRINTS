@@ -8,7 +8,6 @@ from typing import Any, Dict, Callable, Tuple, Union, Sequence
 
 _TORCH_FUNCTION_IMPLEMENTATIONS_MC: Dict[Callable[..., Any], Callable[..., Any]] = {}
 _COMPILED_MC_CACHE: Dict[tuple[int, int, tuple[int, ...]], "CompiledMcCormickProgram"] = {}
-_ORIGINAL_TORCH_AS_TENSOR = torch.as_tensor
 
 
 class McCormickTensor:
@@ -1387,10 +1386,6 @@ class _RecordedFactor:
     def __ge__(self, other: Any):
         return self.builder.record_binary("ge", self, other)
 
-    def log_safe(self, eps: float = 1e-20):
-        del eps
-        return self.builder.record_unary("log", self)
-
     @classmethod
     def __torch_function__(
         cls,
@@ -1620,46 +1615,8 @@ def _trace_where(condition: Any, input: Any, other: Any, **kwargs):
     return condition.builder.record_ternary("where", condition, input, other)
 
 
-def _trace_as_tensor(data: Any, *args, **kwargs):
-    del args, kwargs
-    if isinstance(data, _RecordedFactor):
-        return data
-    raise _TraceCompileError("torch.as_tensor did not receive a traced McCormick operand.")
-
-
-def _trace_clamp(input: Any, min: Any = None, max: Any = None, **kwargs):
-    del kwargs
-    if not isinstance(input, _RecordedFactor):
-        raise _TraceCompileError("torch.clamp did not receive a traced McCormick operand.")
-    result = input
-    builder = input.builder
-    if min is not None:
-        result = builder.record_ternary(
-            "where",
-            builder.record_binary("ge", result, min),
-            result,
-            min,
-        )
-    if max is not None:
-        result = builder.record_ternary(
-            "where",
-            builder.record_binary("le", result, max),
-            result,
-            max,
-        )
-    return result
-
-
-def _compile_time_as_tensor(data: Any, *args, **kwargs):
-    if isinstance(data, _RecordedFactor):
-        return data
-    return _ORIGINAL_TORCH_AS_TENSOR(data, *args, **kwargs)
-
-
 _TORCH_DISPATCH_TRACE: Dict[Callable[..., Any], Callable[..., Any]] = {
     torch.add: _trace_add,
-    torch.as_tensor: _trace_as_tensor,
-    torch.clamp: _trace_clamp,
     torch.sub: _trace_sub,
     torch.mul: _trace_mul,
     torch.div: _trace_true_divide,
@@ -1697,11 +1654,7 @@ def compile_mccormick_program(
     builder = _TraceBuilder(dim)
     traced_inputs = builder.input_factors
     try:
-        torch.as_tensor = _compile_time_as_tensor
-        try:
-            output = fn(traced_inputs)
-        finally:
-            torch.as_tensor = _ORIGINAL_TORCH_AS_TENSOR
+        output = fn(traced_inputs)
         if not isinstance(output, _RecordedFactor):
             raise _TraceCompileError(
                 f"Compiled McCormick tracing expects a scalar factor output, got {type(output)!r}."
@@ -1734,9 +1687,6 @@ def compile_mccormick_program(
             supported=False,
             unsupported_reason=f"{type(exc).__name__}: {exc}",
         )
-    finally:
-        torch.as_tensor = _ORIGINAL_TORCH_AS_TENSOR
-
     if use_cache:
         _COMPILED_MC_CACHE[cache_key] = program
     return program

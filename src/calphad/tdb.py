@@ -488,49 +488,6 @@ class CalphadGibbsProblem:
 
         return wrapped
 
-    def _compile_vector_from_sympy(
-        self,
-        exprs: Sequence[sp.Expr],
-        symbols: List[sp.Symbol],
-        modules=None,
-        *,
-        normalize: bool = True,
-    ):
-        """Compile multiple scalar expressions into one stacked batched evaluator."""
-        expr_list = list(exprs)
-        if normalize:
-            expr_list = [self._normalize_for_lambdify(expr) for expr in expr_list]
-        free_syms = set().union(*(expr.free_symbols for expr in expr_list)) if expr_list else set()
-        symbol_positions = {symbol: idx for idx, symbol in enumerate(symbols)}
-        ordered_symbols = [s for s in symbols if s in free_syms]
-        missing = sorted(
-            (s for s in free_syms if s not in set(ordered_symbols)),
-            key=lambda s: str(s),
-        )
-        ordered_symbols.extend(missing)
-        ordered_positions: list[int | None] = [
-            symbol_positions.get(symbol)
-            for symbol in ordered_symbols
-        ]
-
-        f = sp.lambdify(
-            ordered_symbols,
-            tuple(expr_list),
-            modules=self._lambdify_modules(modules),
-        )
-
-        def wrapped(x):
-            """Evaluate the compiled vector expression on the project's vector layout."""
-            args = []
-            for fallback_idx, source_idx in enumerate(ordered_positions):
-                if source_idx is None:
-                    args.append(x[fallback_idx])
-                else:
-                    args.append(x[source_idx])
-            return stack_symbolic_outputs(f(*args), x)
-
-        return wrapped
-
     def _build_equality_constraints_sympy_fixedTP(
         self,
         T_value: float,

@@ -4054,32 +4054,6 @@ def _evaluate_box_callable_bounds(
     return IntervalTensor(stacked, stacked)
 
 
-def _bounds_to_batch_matrix(
-    bounds: IntervalTensor,
-    *,
-    num_boxes: int,
-    num_outputs: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Normalize CALPHAD metadata bounds to one `(num_boxes, num_outputs)` layout."""
-    lower = bounds.lower
-    upper = bounds.upper
-    if lower.ndim == 0:
-        lower = lower.reshape(1, 1).expand(num_boxes, num_outputs)
-        upper = upper.reshape(1, 1).expand(num_boxes, num_outputs)
-        return lower, upper
-    if lower.ndim == 1:
-        if num_outputs == 1 and lower.shape[0] == num_boxes:
-            return lower.reshape(num_boxes, 1), upper.reshape(num_boxes, 1)
-        if num_boxes == 1 and lower.shape[0] == num_outputs:
-            return lower.reshape(1, num_outputs), upper.reshape(1, num_outputs)
-    if lower.ndim == 2:
-        if lower.shape == (num_boxes, num_outputs):
-            return lower, upper
-        if lower.shape == (num_outputs, num_boxes):
-            return lower.transpose(0, 1), upper.transpose(0, 1)
-    raise RuntimeError("Unable to normalize CALPHAD metadata bounds to a batch matrix.")
-
-
 def _greedy_weighted_sum_extremum(
     lower_weights: torch.Tensor,
     upper_weights: torch.Tensor,
@@ -4123,55 +4097,30 @@ def _binary_attainable_composition_keep_mask(
     if hull is None or len(lower) == 0:
         return torch.ones((len(lower),), dtype=torch.bool, device=lower.device)
 
-    phase_names = hull["phase_names"]
-    num_boxes = len(lower)
-    num_phases = len(phase_names)
-    if "phase_amount_vector_fn" in hull and "phase_component_vector_fn" in hull:
+    amount_lower_parts = []
+    amount_upper_parts = []
+    comp_lower_parts = []
+    comp_upper_parts = []
+    for phase in hull["phase_names"]:
         amount_bounds = _evaluate_box_callable_bounds(
-            hull["phase_amount_vector_fn"],
+            hull["phase_amount_fns"][phase],
             lower,
             upper,
         )
         comp_bounds = _evaluate_box_callable_bounds(
-            hull["phase_component_vector_fn"],
+            hull["phase_component_fns"][phase],
             lower,
             upper,
         )
-        amount_lower, amount_upper = _bounds_to_batch_matrix(
-            amount_bounds,
-            num_boxes=num_boxes,
-            num_outputs=num_phases,
-        )
-        comp_lower, comp_upper = _bounds_to_batch_matrix(
-            comp_bounds,
-            num_boxes=num_boxes,
-            num_outputs=num_phases,
-        )
-    else:
-        amount_lower_parts = []
-        amount_upper_parts = []
-        comp_lower_parts = []
-        comp_upper_parts = []
-        for phase in phase_names:
-            amount_bounds = _evaluate_box_callable_bounds(
-                hull["phase_amount_fns"][phase],
-                lower,
-                upper,
-            )
-            comp_bounds = _evaluate_box_callable_bounds(
-                hull["phase_component_fns"][phase],
-                lower,
-                upper,
-            )
-            amount_lower_parts.append(amount_bounds.lower.reshape(-1))
-            amount_upper_parts.append(amount_bounds.upper.reshape(-1))
-            comp_lower_parts.append(comp_bounds.lower.reshape(-1))
-            comp_upper_parts.append(comp_bounds.upper.reshape(-1))
+        amount_lower_parts.append(amount_bounds.lower.reshape(-1))
+        amount_upper_parts.append(amount_bounds.upper.reshape(-1))
+        comp_lower_parts.append(comp_bounds.lower.reshape(-1))
+        comp_upper_parts.append(comp_bounds.upper.reshape(-1))
 
-        amount_lower = torch.stack(amount_lower_parts, dim=1)
-        amount_upper = torch.stack(amount_upper_parts, dim=1)
-        comp_lower = torch.stack(comp_lower_parts, dim=1)
-        comp_upper = torch.stack(comp_upper_parts, dim=1)
+    amount_lower = torch.stack(amount_lower_parts, dim=1)
+    amount_upper = torch.stack(amount_upper_parts, dim=1)
+    comp_lower = torch.stack(comp_lower_parts, dim=1)
+    comp_upper = torch.stack(comp_upper_parts, dim=1)
 
     x_min, feasible_min = _greedy_weighted_sum_extremum(
         amount_lower,
@@ -4212,43 +4161,27 @@ def _phasewise_relaxed_objective_lower_bounds(
     if relaxation is None or len(lower) == 0:
         return None
 
-    phase_names = relaxation["phase_names"]
-    num_boxes = len(lower)
-    num_phases = len(phase_names)
-    if "phase_amount_vector_fn" in relaxation:
+    amount_lower_parts = []
+    amount_upper_parts = []
+    gibbs_lower_parts = []
+    for phase in relaxation["phase_names"]:
         amount_bounds = _evaluate_box_callable_bounds(
-            relaxation["phase_amount_vector_fn"],
+            relaxation["phase_amount_fns"][phase],
             lower,
             upper,
         )
-        amount_lower, amount_upper = _bounds_to_batch_matrix(
-            amount_bounds,
-            num_boxes=num_boxes,
-            num_outputs=num_phases,
-        )
-    else:
-        amount_lower_parts = []
-        amount_upper_parts = []
-        for phase in phase_names:
-            amount_bounds = _evaluate_box_callable_bounds(
-                relaxation["phase_amount_fns"][phase],
-                lower,
-                upper,
-            )
-            amount_lower_parts.append(amount_bounds.lower.reshape(-1))
-            amount_upper_parts.append(amount_bounds.upper.reshape(-1))
-        amount_lower = torch.stack(amount_lower_parts, dim=1)
-        amount_upper = torch.stack(amount_upper_parts, dim=1)
-
-    gibbs_lower_parts = []
-    for phase in phase_names:
         gibbs_lower = compute_mc_lower_bounds(
             lower,
             upper,
             relaxation["phase_gibbs_fns"][phase],
+            mc_backend="legacy",
         )
+        amount_lower_parts.append(amount_bounds.lower.reshape(-1))
+        amount_upper_parts.append(amount_bounds.upper.reshape(-1))
         gibbs_lower_parts.append(gibbs_lower.reshape(-1))
 
+    amount_lower = torch.stack(amount_lower_parts, dim=1)
+    amount_upper = torch.stack(amount_upper_parts, dim=1)
     gibbs_lower = torch.stack(gibbs_lower_parts, dim=1)
     relaxed_bounds, feasible = _greedy_weighted_sum_extremum(
         amount_lower,

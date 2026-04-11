@@ -14,7 +14,6 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 import calphad.tdb as tdb
 from calphad import main as main_module
 from calphad.tdb import CalphadGibbsProblem, EliminationLimits
-from mccormick.mccormick import compile_mccormick_program
 from utilities.utils import build_constraint_bundle, build_lower_bound_fn, rule_out_domains
 
 
@@ -291,12 +290,8 @@ def test_sigma_phase_rule_mode_off_leaves_phase_rule_constraints_disabled():
     )
 
 
-def test_calphad_main_uses_compiled_mccormick_auto_without_interval_first_pruning():
+def test_calphad_main_uses_legacy_mccormick_without_interval_first_pruning():
     setup = main_module.build_problem_setup(str(TDB_PATH))
-    program = compile_mccormick_program(
-        setup["interval_cost"],
-        dim=len(setup["sp_symbols"]),
-    )
     lower_bound_fn = build_lower_bound_fn(
         setup["interval_cost"],
         bound_method="mccormick",
@@ -304,14 +299,11 @@ def test_calphad_main_uses_compiled_mccormick_auto_without_interval_first_prunin
     )
 
     assert main_module.BOUND_METHOD == "mccormick"
-    assert main_module.MC_BACKEND == "auto"
-    assert program.supported
-    assert getattr(lower_bound_fn, "mc_backend", None) == "auto"
+    assert main_module.MC_BACKEND == "legacy"
+    assert getattr(lower_bound_fn, "mc_backend", None) == "legacy"
     assert setup["constraints"].pruning_backend == "mccormick_only"
     assert setup["calphad_runtime"]["composition_hull_mode"] == "binary_attainable"
     assert setup["calphad_runtime"]["objective_relaxation_mode"] == "off"
-    assert "phase_amount_vector_fn" in setup["calphad_runtime"]["composition_hull"]
-    assert "phase_component_vector_fn" in setup["calphad_runtime"]["composition_hull"]
 
 
 def test_sigma_phase_rule_box_is_pruned_by_rule_out_domains():

@@ -50,7 +50,7 @@ SPLIT_POINTS = 1
 TOP_K_BOXES = 25000
 NPOINTS = 10
 BOUND_METHOD = "mccormick"
-MC_BACKEND = "auto"
+MC_BACKEND = "legacy"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
 INITIAL_SPLIT_POINTS = 8
@@ -88,83 +88,6 @@ def _fresh_calphad_stats() -> dict[str, float | int | str | None]:
     }
 
 
-def _tensor_view_cache_key(x):
-    """Build a stable cache key for one packed box tuple."""
-    if not isinstance(x, tuple) or len(x) == 0:
-        return id(x)
-    first = x[0]
-    lower = getattr(first, "lower", None)
-    upper = getattr(first, "upper", None)
-    if isinstance(lower, torch.Tensor) and isinstance(upper, torch.Tensor):
-        return (
-            lower.data_ptr(),
-            lower.storage_offset(),
-            tuple(lower.shape),
-            tuple(lower.stride()),
-            upper.data_ptr(),
-            upper.storage_offset(),
-            tuple(upper.shape),
-            tuple(upper.stride()),
-            str(lower.device),
-            str(lower.dtype),
-        )
-    return id(x)
-
-
-def _slice_stacked_symbolic_output(values, index):
-    """Select one stacked output while preserving tensor-like type information."""
-    if isinstance(values, torch.Tensor):
-        return values[index]
-    if isinstance(values, IntervalTensor):
-        piecewise_mask = None
-        if isinstance(values.piecewise_mask, torch.Tensor):
-            piecewise_mask = values.piecewise_mask[index]
-        return IntervalTensor(
-            values.lower[index],
-            values.upper[index],
-            piecewise_mask=piecewise_mask,
-        )
-    if all(hasattr(values, name) for name in ("lower", "upper", "x", "cv", "cc", "gcv", "gcc")):
-        kwargs = {
-            "lower": values.lower[index],
-            "upper": values.upper[index],
-            "x": values.x[index],
-            "cv": values.cv[index],
-            "cc": values.cc[index],
-            "gcv": values.gcv[index],
-            "gcc": values.gcc[index],
-            "x_input": getattr(values, "x_input", None),
-        }
-        entropy_source = getattr(values, "entropy_source", None)
-        if entropy_source is not None:
-            kwargs["entropy_source"] = entropy_source
-        return values.__class__(**kwargs)
-    raise TypeError(f"Unsupported stacked symbolic output type {type(values)!r}.")
-
-
-def _build_vector_runtime_views(vector_fn, names):
-    """Expose one stacked evaluator plus per-name cached views for compatibility."""
-    cache = {"key": None, "value": None}
-
-    def cached_vector_fn(x):
-        key = _tensor_view_cache_key(x)
-        if key != cache["key"]:
-            cache["key"] = key
-            cache["value"] = vector_fn(x)
-        return cache["value"]
-
-    def make_column_fn(index):
-        def column_fn(x, _index=index):
-            return _slice_stacked_symbolic_output(cached_vector_fn(x), _index)
-
-        return column_fn
-
-    return cached_vector_fn, {
-        name: make_column_fn(index)
-        for index, name in enumerate(names)
-    }
-
-
 def _build_calphad_runtime_template(problem, sp_symbols):
     """Compile reduced CALPHAD metadata into runtime box evaluators."""
     runtime = {
@@ -173,63 +96,54 @@ def _build_calphad_runtime_template(problem, sp_symbols):
         "objective_relaxation_mode": OBJECTIVE_RELAXATION_MODE,
         "stats": None,
     }
-    phase_names = tuple(problem.phases)
-    phase_amount_vector_fn = None
-    if problem.reduced_phase_amount_exprs:
-        phase_amount_vector_fn = problem._compile_vector_from_sympy(
-            [problem.reduced_phase_amount_exprs[phase] for phase in phase_names],
-            sp_symbols,
-            normalize=False,
-        )
-    phase_amount_vector_view_fn = None
-    phase_amount_fns = None
-    if phase_amount_vector_fn is not None:
-        phase_amount_vector_view_fn, phase_amount_fns = _build_vector_runtime_views(
-            phase_amount_vector_fn,
-            phase_names,
-        )
     hull_metadata = getattr(problem, "composition_hull_metadata", None)
     if hull_metadata is not None:
         target_component = hull_metadata.target_component
-        hull_phase_names = tuple(hull_metadata.phase_names)
-        phase_component_vector_fn = problem._compile_vector_from_sympy(
-            [
-                problem.reduced_phase_component_exprs[phase][target_component]
-                for phase in hull_phase_names
-            ],
-            sp_symbols,
-            normalize=False,
-        )
-        phase_component_vector_view_fn, phase_component_fns = _build_vector_runtime_views(
-            phase_component_vector_fn,
-            hull_phase_names,
-        )
+        phase_amount_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                expr,
+                sp_symbols,
+                normalize=False,
+            )
+            for phase, expr in problem.reduced_phase_amount_exprs.items()
+        }
+        phase_component_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                problem.reduced_phase_component_exprs[phase][target_component],
+                sp_symbols,
+                normalize=False,
+            )
+            for phase in hull_metadata.phase_names
+        }
         runtime["composition_hull"] = {
-            "phase_names": hull_phase_names,
+            "phase_names": hull_metadata.phase_names,
             "target_component": target_component,
             "target_value": hull_metadata.target_value,
             "total_amount": hull_metadata.total_amount,
             "phase_amount_fns": phase_amount_fns,
-            "phase_amount_vector_fn": phase_amount_vector_view_fn,
             "phase_component_fns": phase_component_fns,
-            "phase_component_vector_fn": phase_component_vector_view_fn,
         }
     if OBJECTIVE_RELAXATION_MODE != "off":
-        phase_gibbs_vector_fn = problem._compile_vector_from_sympy(
-            [problem.reduced_phase_gibbs_exprs[phase] for phase in phase_names],
-            sp_symbols,
-        )
-        phase_gibbs_vector_view_fn, phase_gibbs_fns = _build_vector_runtime_views(
-            phase_gibbs_vector_fn,
-            phase_names,
-        )
+        phase_amount_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                expr,
+                sp_symbols,
+                normalize=False,
+            )
+            for phase, expr in problem.reduced_phase_amount_exprs.items()
+        }
+        phase_gibbs_fns = {
+            phase: problem._compile_scalar_from_sympy(
+                expr,
+                sp_symbols,
+            )
+            for phase, expr in problem.reduced_phase_gibbs_exprs.items()
+        }
         runtime["objective_relaxation"] = {
-            "phase_names": phase_names,
+            "phase_names": tuple(problem.phases),
             "total_amount": float(N_TOTAL),
             "phase_amount_fns": phase_amount_fns,
-            "phase_amount_vector_fn": phase_amount_vector_view_fn,
             "phase_gibbs_fns": phase_gibbs_fns,
-            "phase_gibbs_vector_fn": phase_gibbs_vector_view_fn,
         }
     return runtime
 
