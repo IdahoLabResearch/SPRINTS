@@ -1185,7 +1185,7 @@ def test_compiled_mc_lower_bounds_match_legacy_on_supported_objective():
     assert torch.allclose(compiled_bounds, legacy_bounds)
 
 
-def test_compiled_mc_auto_backend_falls_back_to_legacy_for_where_objective():
+def test_compiled_mc_auto_backend_supports_where_objective():
     lower = torch.tensor([[-1.0, -1.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
 
@@ -1194,7 +1194,7 @@ def test_compiled_mc_auto_backend_falls_back_to_legacy_for_where_objective():
 
     program = compile_mccormick_program(interval_cost, dim=2)
 
-    assert not program.supported
+    assert program.supported
     auto_bounds = compute_mc_lower_bounds(
         lower,
         upper,

@@ -8,6 +8,7 @@ from typing import Any, Dict, Callable, Tuple, Union, Sequence
 
 _TORCH_FUNCTION_IMPLEMENTATIONS_MC: Dict[Callable[..., Any], Callable[..., Any]] = {}
 _COMPILED_MC_CACHE: Dict[tuple[int, int, tuple[int, ...]], "CompiledMcCormickProgram"] = {}
+_ORIGINAL_TORCH_AS_TENSOR = torch.as_tensor
 
 
 class McCormickTensor:
@@ -1375,16 +1376,20 @@ class _RecordedFactor:
         raise _TraceCompileError("abs is not supported by the compiled McCormick backend yet.")
 
     def __lt__(self, other: Any):
-        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+        return self.builder.record_binary("lt", self, other)
 
     def __le__(self, other: Any):
-        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+        return self.builder.record_binary("le", self, other)
 
     def __gt__(self, other: Any):
-        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+        return self.builder.record_binary("gt", self, other)
 
     def __ge__(self, other: Any):
-        raise _TraceCompileError("Comparisons are not supported by the compiled McCormick backend.")
+        return self.builder.record_binary("ge", self, other)
+
+    def log_safe(self, eps: float = 1e-20):
+        del eps
+        return self.builder.record_unary("log", self)
 
     @classmethod
     def __torch_function__(
@@ -1452,6 +1457,17 @@ class _TraceBuilder:
             op,
             left=left_factor.factor_index,
             right=right_factor.factor_index,
+        )
+
+    def record_ternary(self, op: str, first: Any, second: Any, third: Any) -> _RecordedFactor:
+        first_factor = self._coerce_operand(first)
+        second_factor = self._coerce_operand(second)
+        third_factor = self._coerce_operand(third)
+        return self._append(
+            op,
+            left=first_factor.factor_index,
+            right=second_factor.factor_index,
+            aux=third_factor.factor_index,
         )
 
     def record_power(self, base: Any, exponent: int) -> _RecordedFactor:
@@ -1552,8 +1568,98 @@ def _trace_pow(input: Any, other: Any, *args, **kwargs):
     return input ** other
 
 
+def _trace_gt(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input > other
+    if isinstance(other, _RecordedFactor):
+        return other < input
+    raise _TraceCompileError("torch.gt did not receive a traced McCormick operand.")
+
+
+def _trace_lt(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input < other
+    if isinstance(other, _RecordedFactor):
+        return other > input
+    raise _TraceCompileError("torch.lt did not receive a traced McCormick operand.")
+
+
+def _trace_ge(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input >= other
+    if isinstance(other, _RecordedFactor):
+        return other <= input
+    raise _TraceCompileError("torch.ge did not receive a traced McCormick operand.")
+
+
+def _trace_le(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input <= other
+    if isinstance(other, _RecordedFactor):
+        return other >= input
+    raise _TraceCompileError("torch.le did not receive a traced McCormick operand.")
+
+
+def _trace_logical_and(input: Any, other: Any, **kwargs):
+    del kwargs
+    if isinstance(input, _RecordedFactor):
+        return input.builder.record_binary("logical_and", input, other)
+    if isinstance(other, _RecordedFactor):
+        return other.builder.record_binary("logical_and", input, other)
+    raise _TraceCompileError("torch.logical_and did not receive a traced McCormick operand.")
+
+
+def _trace_where(condition: Any, input: Any, other: Any, **kwargs):
+    del kwargs
+    if not isinstance(condition, _RecordedFactor):
+        raise _TraceCompileError("torch.where requires a traced condition in the compiled backend.")
+    return condition.builder.record_ternary("where", condition, input, other)
+
+
+def _trace_as_tensor(data: Any, *args, **kwargs):
+    del args, kwargs
+    if isinstance(data, _RecordedFactor):
+        return data
+    raise _TraceCompileError("torch.as_tensor did not receive a traced McCormick operand.")
+
+
+def _trace_clamp(input: Any, min: Any = None, max: Any = None, **kwargs):
+    del kwargs
+    if not isinstance(input, _RecordedFactor):
+        raise _TraceCompileError("torch.clamp did not receive a traced McCormick operand.")
+    result = input
+    builder = input.builder
+    if min is not None:
+        result = builder.record_ternary(
+            "where",
+            builder.record_binary("ge", result, min),
+            result,
+            min,
+        )
+    if max is not None:
+        result = builder.record_ternary(
+            "where",
+            builder.record_binary("le", result, max),
+            result,
+            max,
+        )
+    return result
+
+
+def _compile_time_as_tensor(data: Any, *args, **kwargs):
+    if isinstance(data, _RecordedFactor):
+        return data
+    return _ORIGINAL_TORCH_AS_TENSOR(data, *args, **kwargs)
+
+
 _TORCH_DISPATCH_TRACE: Dict[Callable[..., Any], Callable[..., Any]] = {
     torch.add: _trace_add,
+    torch.as_tensor: _trace_as_tensor,
+    torch.clamp: _trace_clamp,
     torch.sub: _trace_sub,
     torch.mul: _trace_mul,
     torch.div: _trace_true_divide,
@@ -1563,6 +1669,12 @@ _TORCH_DISPATCH_TRACE: Dict[Callable[..., Any], Callable[..., Any]] = {
     torch.log: _trace_log,
     torch.reciprocal: _trace_reciprocal,
     torch.pow: _trace_pow,
+    torch.gt: _trace_gt,
+    torch.lt: _trace_lt,
+    torch.ge: _trace_ge,
+    torch.le: _trace_le,
+    torch.logical_and: _trace_logical_and,
+    torch.where: _trace_where,
 }
 
 
@@ -1585,7 +1697,11 @@ def compile_mccormick_program(
     builder = _TraceBuilder(dim)
     traced_inputs = builder.input_factors
     try:
-        output = fn(traced_inputs)
+        torch.as_tensor = _compile_time_as_tensor
+        try:
+            output = fn(traced_inputs)
+        finally:
+            torch.as_tensor = _ORIGINAL_TORCH_AS_TENSOR
         if not isinstance(output, _RecordedFactor):
             raise _TraceCompileError(
                 f"Compiled McCormick tracing expects a scalar factor output, got {type(output)!r}."
@@ -1618,6 +1734,8 @@ def compile_mccormick_program(
             supported=False,
             unsupported_reason=f"{type(exc).__name__}: {exc}",
         )
+    finally:
+        torch.as_tensor = _ORIGINAL_TORCH_AS_TENSOR
 
     if use_cache:
         _COMPILED_MC_CACHE[cache_key] = program
@@ -1780,6 +1898,126 @@ def _evaluate_compiled_forward(
                 right_upper.unsqueeze(-1) * left_gcc + left_lower.unsqueeze(-1) * right_gcc,
             )
             x_values[:, :, factor_index] = left_x * right_x
+            continue
+
+        if op in {"lt", "gt", "le", "ge"}:
+            if op == "lt":
+                lo = (left_upper < right_lower).to(lower.dtype)
+                hi = (left_lower < right_upper).to(lower.dtype)
+                x_val = (left_x < right_x).to(lower.dtype)
+            elif op == "gt":
+                lo = (left_lower > right_upper).to(lower.dtype)
+                hi = (left_upper > right_lower).to(lower.dtype)
+                x_val = (left_x > right_x).to(lower.dtype)
+            elif op == "le":
+                lo = (left_upper <= right_lower).to(lower.dtype)
+                hi = (left_lower <= right_upper).to(lower.dtype)
+                x_val = (left_x <= right_x).to(lower.dtype)
+            else:
+                lo = (left_lower >= right_upper).to(lower.dtype)
+                hi = (left_upper >= right_lower).to(lower.dtype)
+                x_val = (left_x >= right_x).to(lower.dtype)
+
+            zeros = torch.zeros_like(left_gcv)
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+            x_values[:, :, factor_index] = x_val
+            cv_values[:, :, factor_index] = lo
+            cc_values[:, :, factor_index] = hi
+            gcv_values[:, :, factor_index, :] = zeros
+            gcc_values[:, :, factor_index, :] = zeros
+            continue
+
+        if op == "logical_and":
+            lo = torch.logical_and(left_lower.bool(), right_lower.bool()).to(lower.dtype)
+            hi = torch.logical_and(left_upper.bool(), right_upper.bool()).to(lower.dtype)
+            x_val = torch.logical_and(left_x.bool(), right_x.bool()).to(lower.dtype)
+            zeros = torch.zeros_like(left_gcv)
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+            x_values[:, :, factor_index] = x_val
+            cv_values[:, :, factor_index] = lo
+            cc_values[:, :, factor_index] = hi
+            gcv_values[:, :, factor_index, :] = zeros
+            gcc_values[:, :, factor_index, :] = zeros
+            continue
+
+        if op == "where":
+            false_index = int(aux_value)
+            cond_lower = left_lower.bool()
+            cond_upper = left_upper.bool()
+            cond_x = left_x.bool()
+            true_lower = right_lower
+            true_upper = right_upper
+            true_x = right_x
+            true_cv = right_cv
+            true_cc = right_cc
+            true_gcv = right_gcv
+            true_gcc = right_gcc
+            false_lower = lower_values[:, :, false_index]
+            false_upper = upper_values[:, :, false_index]
+            false_x = x_values[:, :, false_index]
+            false_cv = cv_values[:, :, false_index]
+            false_cc = cc_values[:, :, false_index]
+            false_gcv = gcv_values[:, :, false_index, :]
+            false_gcc = gcc_values[:, :, false_index, :]
+
+            definitely_true = cond_lower
+            definitely_false = ~cond_upper
+            uncertain = ~(definitely_true | definitely_false)
+            lo_branch = torch.minimum(true_lower, false_lower)
+            hi_branch = torch.maximum(true_upper, false_upper)
+            zeros = torch.zeros_like(true_gcv)
+
+            lower_values[:, :, factor_index] = torch.where(
+                definitely_true,
+                true_lower,
+                torch.where(definitely_false, false_lower, lo_branch),
+            )
+            upper_values[:, :, factor_index] = torch.where(
+                definitely_true,
+                true_upper,
+                torch.where(definitely_false, false_upper, hi_branch),
+            )
+            x_values[:, :, factor_index] = torch.where(cond_x, true_x, false_x)
+            cv_values[:, :, factor_index] = torch.where(
+                definitely_true,
+                true_cv,
+                torch.where(definitely_false, false_cv, lo_branch),
+            )
+            cc_values[:, :, factor_index] = torch.where(
+                definitely_true,
+                true_cc,
+                torch.where(definitely_false, false_cc, hi_branch),
+            )
+            gcv_values[:, :, factor_index, :] = torch.where(
+                definitely_true.unsqueeze(-1),
+                true_gcv,
+                torch.where(
+                    definitely_false.unsqueeze(-1),
+                    false_gcv,
+                    zeros,
+                ),
+            )
+            gcc_values[:, :, factor_index, :] = torch.where(
+                definitely_true.unsqueeze(-1),
+                true_gcc,
+                torch.where(
+                    definitely_false.unsqueeze(-1),
+                    false_gcc,
+                    zeros,
+                ),
+            )
+            gcv_values[:, :, factor_index, :] = torch.where(
+                uncertain.unsqueeze(-1),
+                zeros,
+                gcv_values[:, :, factor_index, :],
+            )
+            gcc_values[:, :, factor_index, :] = torch.where(
+                uncertain.unsqueeze(-1),
+                zeros,
+                gcc_values[:, :, factor_index, :],
+            )
             continue
 
         if op == "reciprocal":
