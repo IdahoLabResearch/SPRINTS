@@ -256,3 +256,26 @@ def test_feasibility_via_points_requires_upper_when_not_given_interval_tensor():
             interval_cost=lambda values: values[0],
             npoints=1,
         )
+
+
+def test_feasibility_via_points_checks_nonlinear_constraints_when_affine_metadata_is_partial():
+    lower = torch.tensor([[0.1]], dtype=torch.float64)
+    upper = torch.tensor([[0.2]], dtype=torch.float64)
+
+    def mixed_constraints(x):
+        values = x[0]
+        return torch.stack((values - 0.5, 0.3 - values), dim=0)
+
+    mixed_constraints.affine_a = torch.tensor([[1.0]], dtype=torch.float64)
+    mixed_constraints.affine_b = torch.tensor([-0.5], dtype=torch.float64)
+    mixed_constraints.constraint_exprs = ("affine", "nonlinear")
+
+    point = utils_module.feasibility_via_points(
+        lower,
+        upper,
+        constraints=mixed_constraints,
+        interval_cost=lambda values: values[0],
+        npoints=4,
+    )
+
+    assert point == -1

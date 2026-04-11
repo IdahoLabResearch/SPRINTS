@@ -2970,7 +2970,16 @@ def _fast_point_constraint_values(
 
     affine_a = getattr(constraints, "affine_a", None)
     affine_b = getattr(constraints, "affine_b", None)
-    if affine_a is not None and affine_b is not None:
+    constraint_exprs = getattr(constraints, "constraint_exprs", None)
+    affine_covers_all_constraints = (
+        constraint_exprs is None
+        or (
+            affine_a is not None
+            and hasattr(affine_a, "shape")
+            and int(affine_a.shape[0]) == len(constraint_exprs)
+        )
+    )
+    if affine_a is not None and affine_b is not None and affine_covers_all_constraints:
         matrix = torch.as_tensor(affine_a, dtype=points_t.dtype, device=points_t.device)
         bias = torch.as_tensor(affine_b, dtype=points_t.dtype, device=points_t.device).reshape(-1)
         if matrix.ndim == 1:

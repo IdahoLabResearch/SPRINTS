@@ -31,10 +31,10 @@ else:
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2"]
+PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
 X_TARGET = {"CR": 0.2}
 
-T = 500.0
+T = 800.0
 P = 1.0
 N_TOTAL = 1.0
 
@@ -47,13 +47,13 @@ EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 5e-9
 SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
-TOP_K_BOXES = 10000
-NPOINTS = 1000
+TOP_K_BOXES = 25000
+NPOINTS = 10
 BOUND_METHOD = "mccormick"
 MC_BACKEND = "legacy"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-INITIAL_SPLIT_POINTS = 6
+INITIAL_SPLIT_POINTS = 8
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -66,12 +66,12 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 def configure_runtime():
     """Apply the solver's runtime configuration in one entrypoint-owned place."""
-    torch.use_deterministic_algorithms(False)
+    torch.use_deterministic_algorithms(True)
     torch.manual_seed(0)
     torch.set_default_dtype(torch.float64)
     torch.set_printoptions(precision=16)
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
     if torch.cuda.is_available():
         torch.set_default_device("cuda:0")
 
