@@ -2382,12 +2382,7 @@ def _affine_lower_bound_batch(
     upper: torch.Tensor,
     continuous_indices: tuple[int, ...],
 ) -> torch.Tensor:
-    """Compute affine lower bound over a box for compiled McCormick cuts.
-
-    This pure-tensor helper is a ``torch.compile`` target: it fuses the
-    affine-min kernel with the intercept computation for all boxes in one
-    pass, eliminating redundant memory round-trips.
-    """
+    """Compute affine lower bound over a box for compiled McCormick cuts."""
     if len(continuous_indices) == 0:
         return cut_b
     lo = lower[:, continuous_indices].unsqueeze(1)   # (B, 1, k)
@@ -2397,11 +2392,7 @@ def _affine_lower_bound_batch(
     return cut_b + (cut_a * minimising).sum(dim=-1)
 
 
-try:
-    _affine_lower_bound_batch = torch.compile(
-        _affine_lower_bound_batch,
-        mode="reduce-overhead",
-        fullgraph=True,
-    )
-except Exception:
-    pass  # torch.compile unavailable; uncompiled fallback is correct
+# torch.compile is intentionally not applied here — it requires a working
+# Triton installation on CUDA and provides only marginal gain on this
+# small kernel relative to the McCormick forward pass.  The plain function
+# is correct and portable across CPU and GPU.
