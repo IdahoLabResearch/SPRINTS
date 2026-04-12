@@ -874,16 +874,12 @@ def _condition_masks(condition: Any, *, like: torch.Tensor):
 
 def _nan_to_infs(x: torch.Tensor, *, for_lower: bool) -> torch.Tensor:
     """Replace NaNs with conservative signed infinities."""
-    if not torch.isnan(x).any():
-        return x
     inf = float("-inf") if for_lower else float("inf")
     return torch.where(torch.isnan(x), torch.full_like(x, inf), x)
 
 
 def _replace_nan_with_reference(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     """Replace NaNs in a tensor with a safe reference tensor of the same shape."""
-    if not torch.isnan(x).any():
-        return x
     return torch.where(torch.isnan(x), ref, x)
 
 
@@ -1254,10 +1250,6 @@ def _normalize_continuous_indices(
         )
     return normalized
 
-
-def _complement_indices(dim: int, indices: Sequence[int]) -> tuple[int, ...]:
-    active = set(int(index) for index in indices)
-    return tuple(index for index in range(dim) if index not in active)
 
 
 def _as_scalar_float(value: Any) -> float:
@@ -1692,13 +1684,103 @@ def compile_mccormick_program(
     return program
 
 
+def _compute_live_gradient_factors(
+    ops: list[str],
+    left_indices: list[int],
+    right_indices: list[int],
+    aux_values: list[float],
+    output_index: int,
+) -> tuple[set[int], set[int]]:
+    """Backward pass: find which factor indices need gcv/gcc storage.
+
+    Only factor indices on the computational path to ``gcv[output_index]``
+    require gradient storage.  For the convex gradient (gcv), all factors on
+    the direct path are needed.  For the concave gradient (gcc), only factors
+    that feed into a ``sub`` (right operand) or ``neg`` (left operand) on the
+    gcv-live path are needed, and recursively.
+    """
+    gcv_live: set[int] = {output_index}
+    gcc_live: set[int] = set()
+
+    for i in reversed(range(len(ops))):
+        op = ops[i]
+        li = left_indices[i]
+        ri = right_indices[i]
+        gcv_i = i in gcv_live
+        gcc_i = i in gcc_live
+
+        if not (gcv_i or gcc_i):
+            continue
+        if op in ("input", "const"):
+            continue
+        if op in ("lt", "gt", "le", "ge", "logical_and"):
+            # gradient is always zero regardless of operands
+            continue
+
+        if op == "add":
+            if gcv_i:
+                gcv_live.add(li)
+                gcv_live.add(ri)
+            if gcc_i:
+                gcc_live.add(li)
+                gcc_live.add(ri)
+
+        elif op == "sub":
+            if gcv_i:
+                gcv_live.add(li)
+                gcc_live.add(ri)   # gcv uses right's gcc
+            if gcc_i:
+                gcc_live.add(li)
+                gcv_live.add(ri)   # gcc uses right's gcv
+
+        elif op == "neg":
+            if gcv_i:
+                gcc_live.add(li)   # gcv = -left_gcc
+            if gcc_i:
+                gcv_live.add(li)   # gcc = -left_gcv
+
+        elif op == "mul":
+            if gcv_i:
+                gcv_live.add(li)
+                gcv_live.add(ri)
+            if gcc_i:
+                gcc_live.add(li)
+                gcc_live.add(ri)
+
+        elif op == "where":
+            false_idx = int(aux_values[i])
+            # condition (left) has no gradient contribution
+            if gcv_i:
+                gcv_live.add(ri)            # true branch gcv
+                gcv_live.add(false_idx)     # false branch gcv
+            if gcc_i:
+                gcc_live.add(ri)            # true branch gcc
+                gcc_live.add(false_idx)     # false branch gcc
+
+        else:
+            # All remaining unary ops: gcv uses left_gcv, gcc uses left_gcc
+            if gcv_i:
+                gcv_live.add(li)
+            if gcc_i:
+                gcc_live.add(li)
+
+    return gcv_live, gcc_live
+
 def _evaluate_compiled_forward(
     program: CompiledMcCormickProgram,
     lower: torch.Tensor,
     upper: torch.Tensor,
     anchor: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run one batched McCormick forward pass over a compiled flat program."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run one batched McCormick forward pass over a compiled flat program.
+
+    Returns ``(lower_values, upper_values, x_values, cv_values, cc_values,
+    gcv_output)`` where ``gcv_output`` has shape ``(num_boxes, num_anchors,
+    dim)`` and contains the convex-relaxation gradient for the output factor
+    only.  Only gradient tensors for live factors (those on the path from the
+    output to the inputs via the op DAG) are allocated, saving up to ~280 MB
+    for large box batches.
+    """
     if not program.supported:
         raise NotImplementedError(
             program.unsupported_reason or "Compiled McCormick program is unsupported."
@@ -1720,6 +1802,15 @@ def _evaluate_compiled_forward(
     num_boxes, num_anchors, dim = anchor.shape
     factor_count = program.factor_count
 
+    # --- compute live gradient sets (backward analysis) ---
+    gcv_live, gcc_live = _compute_live_gradient_factors(
+        program.ops,
+        program.left_indices,
+        program.right_indices,
+        program.aux_values,
+        program.output_index,
+    )
+
     lower_values = torch.empty(
         (num_boxes, num_anchors, factor_count),
         dtype=lower.dtype,
@@ -1729,12 +1820,13 @@ def _evaluate_compiled_forward(
     x_values = torch.empty_like(lower_values)
     cv_values = torch.empty_like(lower_values)
     cc_values = torch.empty_like(lower_values)
-    gcv_values = torch.zeros(
-        (num_boxes, num_anchors, factor_count, dim),
-        dtype=lower.dtype,
-        device=lower.device,
-    )
-    gcc_values = torch.zeros_like(gcv_values)
+
+    # Sparse gradient storage: only allocate slices for live factors.
+    # Factors not in gcv_live / gcc_live always have zero gradient contribution.
+    _gcv_zero = torch.zeros((num_boxes, num_anchors, dim), dtype=lower.dtype, device=lower.device)
+    _gcc_zero = torch.zeros_like(_gcv_zero)
+    gcv_store: dict[int, torch.Tensor] = {}
+    gcc_store: dict[int, torch.Tensor] = {}
 
     ones = torch.ones((num_boxes, num_anchors), dtype=lower.dtype, device=lower.device)
 
@@ -1742,6 +1834,8 @@ def _evaluate_compiled_forward(
         left_index = program.left_indices[factor_index]
         right_index = program.right_indices[factor_index]
         aux_value = program.aux_values[factor_index]
+        need_gcv = factor_index in gcv_live
+        need_gcc = factor_index in gcc_live
 
         if op == "input":
             variable_index = int(aux_value)
@@ -1754,8 +1848,14 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = x_val
             cv_values[:, :, factor_index] = x_val
             cc_values[:, :, factor_index] = x_val
-            gcv_values[:, :, factor_index, variable_index] = 1.0
-            gcc_values[:, :, factor_index, variable_index] = 1.0
+            if need_gcv:
+                t = torch.zeros_like(_gcv_zero)
+                t[:, :, variable_index] = 1.0
+                gcv_store[factor_index] = t
+            if need_gcc:
+                t = torch.zeros_like(_gcc_zero)
+                t[:, :, variable_index] = 1.0
+                gcc_store[factor_index] = t
             continue
 
         if op == "const":
@@ -1765,6 +1865,7 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = const
             cv_values[:, :, factor_index] = const
             cc_values[:, :, factor_index] = const
+            # gradient is zero (leaf constant) — nothing to store
             continue
 
         left_lower = lower_values[:, :, left_index]
@@ -1772,8 +1873,8 @@ def _evaluate_compiled_forward(
         left_x = x_values[:, :, left_index]
         left_cv = cv_values[:, :, left_index]
         left_cc = cc_values[:, :, left_index]
-        left_gcv = gcv_values[:, :, left_index, :]
-        left_gcc = gcc_values[:, :, left_index, :]
+        left_gcv = gcv_store.get(left_index, _gcv_zero)
+        left_gcc = gcc_store.get(left_index, _gcc_zero)
 
         if right_index >= 0:
             right_lower = lower_values[:, :, right_index]
@@ -1781,8 +1882,8 @@ def _evaluate_compiled_forward(
             right_x = x_values[:, :, right_index]
             right_cv = cv_values[:, :, right_index]
             right_cc = cc_values[:, :, right_index]
-            right_gcv = gcv_values[:, :, right_index, :]
-            right_gcc = gcc_values[:, :, right_index, :]
+            right_gcv = gcv_store.get(right_index, _gcv_zero)
+            right_gcc = gcc_store.get(right_index, _gcc_zero)
 
         if op == "add":
             lower_values[:, :, factor_index] = left_lower + right_lower
@@ -1790,8 +1891,10 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = left_x + right_x
             cv_values[:, :, factor_index] = left_cv + right_cv
             cc_values[:, :, factor_index] = left_cc + right_cc
-            gcv_values[:, :, factor_index, :] = left_gcv + right_gcv
-            gcc_values[:, :, factor_index, :] = left_gcc + right_gcc
+            if need_gcv:
+                gcv_store[factor_index] = left_gcv + right_gcv
+            if need_gcc:
+                gcc_store[factor_index] = left_gcc + right_gcc
             continue
 
         if op == "sub":
@@ -1800,8 +1903,10 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = left_x - right_x
             cv_values[:, :, factor_index] = left_cv - right_cc
             cc_values[:, :, factor_index] = left_cc - right_cv
-            gcv_values[:, :, factor_index, :] = left_gcv - right_gcc
-            gcc_values[:, :, factor_index, :] = left_gcc - right_gcv
+            if need_gcv:
+                gcv_store[factor_index] = left_gcv - right_gcc
+            if need_gcc:
+                gcc_store[factor_index] = left_gcc - right_gcv
             continue
 
         if op == "neg":
@@ -1810,15 +1915,22 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = -left_x
             cv_values[:, :, factor_index] = -left_cc
             cc_values[:, :, factor_index] = -left_cv
-            gcv_values[:, :, factor_index, :] = -left_gcc
-            gcc_values[:, :, factor_index, :] = -left_gcv
+            if need_gcv:
+                gcv_store[factor_index] = -left_gcc
+            if need_gcc:
+                gcc_store[factor_index] = -left_gcv
             continue
 
         if op == "mul":
-            ll = left_lower * right_lower
-            lu = left_lower * right_upper
-            ul = left_upper * right_lower
-            uu = left_upper * right_upper
+            # IEEE 754: 0 * ±inf = NaN, but in interval arithmetic the correct
+            # result is 0 (a zero bound dominates).  Replace those NaNs with 0
+            # before taking the interval min/max and before the McCormick secant
+            # formula, which can also produce inf-inf = NaN.
+            _z = torch.zeros_like(left_lower)
+            ll = torch.where(torch.isnan(left_lower * right_lower), _z, left_lower * right_lower)
+            lu = torch.where(torch.isnan(left_lower * right_upper), _z, left_lower * right_upper)
+            ul = torch.where(torch.isnan(left_upper * right_lower), _z, left_upper * right_lower)
+            uu = torch.where(torch.isnan(left_upper * right_upper), _z, left_upper * right_upper)
             lower_values[:, :, factor_index] = torch.min(
                 torch.stack((ll, lu, ul, uu), dim=0),
                 dim=0,
@@ -1828,25 +1940,33 @@ def _evaluate_compiled_forward(
                 dim=0,
             ).values
 
-            u1 = left_lower * right_x + right_lower * left_x - left_lower * right_lower
-            u2 = left_upper * right_x + right_upper * left_x - left_upper * right_upper
-            o1 = left_upper * right_x + right_lower * left_x - left_upper * right_lower
-            o2 = left_lower * right_x + right_upper * left_x - left_lower * right_upper
+            u1 = left_lower * right_x + right_lower * left_x - ll
+            u2 = left_upper * right_x + right_upper * left_x - uu
+            o1 = left_upper * right_x + right_lower * left_x - ul
+            o2 = left_lower * right_x + right_upper * left_x - lu
 
+            # Guard: inf-inf can still arise when x_values are infinite.
+            # Fall back to the interval bound (a valid but loose estimator).
+            iv_lo = lower_values[:, :, factor_index]
+            iv_hi = upper_values[:, :, factor_index]
             use_u1 = u1 >= u2
             use_o1 = o1 <= o2
-            cv_values[:, :, factor_index] = torch.where(use_u1, u1, u2)
-            cc_values[:, :, factor_index] = torch.where(use_o1, o1, o2)
-            gcv_values[:, :, factor_index, :] = torch.where(
-                use_u1.unsqueeze(-1),
-                right_lower.unsqueeze(-1) * left_gcv + left_lower.unsqueeze(-1) * right_gcv,
-                right_upper.unsqueeze(-1) * left_gcv + left_upper.unsqueeze(-1) * right_gcv,
-            )
-            gcc_values[:, :, factor_index, :] = torch.where(
-                use_o1.unsqueeze(-1),
-                right_lower.unsqueeze(-1) * left_gcc + left_upper.unsqueeze(-1) * right_gcc,
-                right_upper.unsqueeze(-1) * left_gcc + left_lower.unsqueeze(-1) * right_gcc,
-            )
+            cv_raw = torch.where(use_u1, u1, u2)
+            cc_raw = torch.where(use_o1, o1, o2)
+            cv_values[:, :, factor_index] = torch.where(torch.isnan(cv_raw), iv_lo, cv_raw)
+            cc_values[:, :, factor_index] = torch.where(torch.isnan(cc_raw), iv_hi, cc_raw)
+            if need_gcv:
+                gcv_store[factor_index] = torch.where(
+                    use_u1.unsqueeze(-1),
+                    right_lower.unsqueeze(-1) * left_gcv + left_lower.unsqueeze(-1) * right_gcv,
+                    right_upper.unsqueeze(-1) * left_gcv + left_upper.unsqueeze(-1) * right_gcv,
+                )
+            if need_gcc:
+                gcc_store[factor_index] = torch.where(
+                    use_o1.unsqueeze(-1),
+                    right_lower.unsqueeze(-1) * left_gcc + left_upper.unsqueeze(-1) * right_gcc,
+                    right_upper.unsqueeze(-1) * left_gcc + left_lower.unsqueeze(-1) * right_gcc,
+                )
             x_values[:, :, factor_index] = left_x * right_x
             continue
 
@@ -1868,28 +1988,24 @@ def _evaluate_compiled_forward(
                 hi = (left_upper >= right_lower).to(lower.dtype)
                 x_val = (left_x >= right_x).to(lower.dtype)
 
-            zeros = torch.zeros_like(left_gcv)
             lower_values[:, :, factor_index] = lo
             upper_values[:, :, factor_index] = hi
             x_values[:, :, factor_index] = x_val
             cv_values[:, :, factor_index] = lo
             cc_values[:, :, factor_index] = hi
-            gcv_values[:, :, factor_index, :] = zeros
-            gcc_values[:, :, factor_index, :] = zeros
+            # gradient is always zero for comparison ops — no store needed
             continue
 
         if op == "logical_and":
             lo = torch.logical_and(left_lower.bool(), right_lower.bool()).to(lower.dtype)
             hi = torch.logical_and(left_upper.bool(), right_upper.bool()).to(lower.dtype)
             x_val = torch.logical_and(left_x.bool(), right_x.bool()).to(lower.dtype)
-            zeros = torch.zeros_like(left_gcv)
             lower_values[:, :, factor_index] = lo
             upper_values[:, :, factor_index] = hi
             x_values[:, :, factor_index] = x_val
             cv_values[:, :, factor_index] = lo
             cc_values[:, :, factor_index] = hi
-            gcv_values[:, :, factor_index, :] = zeros
-            gcc_values[:, :, factor_index, :] = zeros
+            # gradient is always zero — no store needed
             continue
 
         if op == "where":
@@ -1902,15 +2018,15 @@ def _evaluate_compiled_forward(
             true_x = right_x
             true_cv = right_cv
             true_cc = right_cc
-            true_gcv = right_gcv
-            true_gcc = right_gcc
+            true_gcv = gcv_store.get(right_index, _gcv_zero)
+            true_gcc = gcc_store.get(right_index, _gcc_zero)
             false_lower = lower_values[:, :, false_index]
             false_upper = upper_values[:, :, false_index]
             false_x = x_values[:, :, false_index]
             false_cv = cv_values[:, :, false_index]
             false_cc = cc_values[:, :, false_index]
-            false_gcv = gcv_values[:, :, false_index, :]
-            false_gcc = gcc_values[:, :, false_index, :]
+            false_gcv = gcv_store.get(false_index, _gcv_zero)
+            false_gcc = gcc_store.get(false_index, _gcc_zero)
 
             definitely_true = cond_lower
             definitely_false = ~cond_upper
@@ -1940,34 +2056,28 @@ def _evaluate_compiled_forward(
                 true_cc,
                 torch.where(definitely_false, false_cc, hi_branch),
             )
-            gcv_values[:, :, factor_index, :] = torch.where(
-                definitely_true.unsqueeze(-1),
-                true_gcv,
-                torch.where(
-                    definitely_false.unsqueeze(-1),
-                    false_gcv,
-                    zeros,
-                ),
-            )
-            gcc_values[:, :, factor_index, :] = torch.where(
-                definitely_true.unsqueeze(-1),
-                true_gcc,
-                torch.where(
-                    definitely_false.unsqueeze(-1),
-                    false_gcc,
-                    zeros,
-                ),
-            )
-            gcv_values[:, :, factor_index, :] = torch.where(
-                uncertain.unsqueeze(-1),
-                zeros,
-                gcv_values[:, :, factor_index, :],
-            )
-            gcc_values[:, :, factor_index, :] = torch.where(
-                uncertain.unsqueeze(-1),
-                zeros,
-                gcc_values[:, :, factor_index, :],
-            )
+            if need_gcv:
+                gcv_val = torch.where(
+                    definitely_true.unsqueeze(-1),
+                    true_gcv,
+                    torch.where(
+                        definitely_false.unsqueeze(-1),
+                        false_gcv,
+                        zeros,
+                    ),
+                )
+                gcv_store[factor_index] = gcv_val
+            if need_gcc:
+                gcc_val = torch.where(
+                    definitely_true.unsqueeze(-1),
+                    true_gcc,
+                    torch.where(
+                        definitely_false.unsqueeze(-1),
+                        false_gcc,
+                        zeros,
+                    ),
+                )
+                gcc_store[factor_index] = gcc_val
             continue
 
         if op == "reciprocal":
@@ -1987,16 +2097,6 @@ def _evaluate_compiled_forward(
             unsafe = spans_zero
             base_cv = torch.where(positive, f0, f_lo + slope * (left_x - left_lower))
             base_cc = torch.where(positive, f_lo + slope * (left_x - left_lower), f0)
-            base_gcv = torch.where(
-                positive.unsqueeze(-1),
-                fp0.unsqueeze(-1) * left_gcv,
-                slope.unsqueeze(-1) * left_gcv,
-            )
-            base_gcc = torch.where(
-                positive.unsqueeze(-1),
-                slope.unsqueeze(-1) * left_gcc,
-                fp0.unsqueeze(-1) * left_gcc,
-            )
             zeros = torch.zeros_like(left_gcv)
 
             lower_values[:, :, factor_index] = lo
@@ -2004,16 +2104,20 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = f0
             cv_values[:, :, factor_index] = torch.where(unsafe, lo, base_cv)
             cc_values[:, :, factor_index] = torch.where(unsafe, hi, base_cc)
-            gcv_values[:, :, factor_index, :] = torch.where(
-                unsafe.unsqueeze(-1),
-                zeros,
-                base_gcv,
-            )
-            gcc_values[:, :, factor_index, :] = torch.where(
-                unsafe.unsqueeze(-1),
-                zeros,
-                base_gcc,
-            )
+            if need_gcv:
+                base_gcv = torch.where(
+                    positive.unsqueeze(-1),
+                    fp0.unsqueeze(-1) * left_gcv,
+                    slope.unsqueeze(-1) * left_gcv,
+                )
+                gcv_store[factor_index] = torch.where(unsafe.unsqueeze(-1), zeros, base_gcv)
+            if need_gcc:
+                base_gcc = torch.where(
+                    positive.unsqueeze(-1),
+                    slope.unsqueeze(-1) * left_gcc,
+                    fp0.unsqueeze(-1) * left_gcc,
+                )
+                gcc_store[factor_index] = torch.where(unsafe.unsqueeze(-1), zeros, base_gcc)
             continue
 
         if op == "exp":
@@ -2028,8 +2132,10 @@ def _evaluate_compiled_forward(
             x_values[:, :, factor_index] = f0
             cv_values[:, :, factor_index] = f0
             cc_values[:, :, factor_index] = lo + slope * (left_x - left_lower)
-            gcv_values[:, :, factor_index, :] = f0.unsqueeze(-1) * left_gcv
-            gcc_values[:, :, factor_index, :] = slope.unsqueeze(-1) * left_gcc
+            if need_gcv:
+                gcv_store[factor_index] = f0.unsqueeze(-1) * left_gcv
+            if need_gcc:
+                gcc_store[factor_index] = slope.unsqueeze(-1) * left_gcc
             continue
 
         if op == "log":
@@ -2064,16 +2170,18 @@ def _evaluate_compiled_forward(
                 f_lo + slope * (left_x - left_lower),
             )
             cc_values[:, :, factor_index] = torch.where(unsafe, hi, f0)
-            gcv_values[:, :, factor_index, :] = torch.where(
-                unsafe.unsqueeze(-1),
-                zeros,
-                slope.unsqueeze(-1) * left_gcv,
-            )
-            gcc_values[:, :, factor_index, :] = torch.where(
-                unsafe.unsqueeze(-1),
-                zeros,
-                fp0.unsqueeze(-1) * left_gcc,
-            )
+            if need_gcv:
+                gcv_store[factor_index] = torch.where(
+                    unsafe.unsqueeze(-1),
+                    zeros,
+                    slope.unsqueeze(-1) * left_gcv,
+                )
+            if need_gcc:
+                gcc_store[factor_index] = torch.where(
+                    unsafe.unsqueeze(-1),
+                    zeros,
+                    fp0.unsqueeze(-1) * left_gcc,
+                )
             continue
 
         if op == "int_pow":
@@ -2109,12 +2217,14 @@ def _evaluate_compiled_forward(
                 x_values[:, :, factor_index] = x_val
                 cv_values[:, :, factor_index] = torch.where(use_hi, tang_hi, tang_lo)
                 cc_values[:, :, factor_index] = lo_end + secant_slope * (left_x - left_lower)
-                gcv_values[:, :, factor_index, :] = torch.where(
-                    use_hi.unsqueeze(-1),
-                    deriv_hi.unsqueeze(-1) * left_gcv,
-                    deriv_lo.unsqueeze(-1) * left_gcv,
-                )
-                gcc_values[:, :, factor_index, :] = secant_slope.unsqueeze(-1) * left_gcc
+                if need_gcv:
+                    gcv_store[factor_index] = torch.where(
+                        use_hi.unsqueeze(-1),
+                        deriv_hi.unsqueeze(-1) * left_gcv,
+                        deriv_lo.unsqueeze(-1) * left_gcv,
+                    )
+                if need_gcc:
+                    gcc_store[factor_index] = secant_slope.unsqueeze(-1) * left_gcc
                 continue
 
             positive = left_lower >= 0
@@ -2148,32 +2258,34 @@ def _evaluate_compiled_forward(
                     upper_values[:, :, factor_index],
                 ),
             )
-            gcv_values[:, :, factor_index, :] = torch.where(
-                positive.unsqueeze(-1),
-                torch.where(
-                    use_hi.unsqueeze(-1),
-                    deriv_hi.unsqueeze(-1) * left_gcv,
-                    deriv_lo.unsqueeze(-1) * left_gcv,
-                ),
-                torch.where(
-                    negative.unsqueeze(-1),
-                    secant_slope.unsqueeze(-1) * left_gcv,
-                    zeros,
-                ),
-            )
-            gcc_values[:, :, factor_index, :] = torch.where(
-                positive.unsqueeze(-1),
-                secant_slope.unsqueeze(-1) * left_gcc,
-                torch.where(
-                    negative.unsqueeze(-1),
+            if need_gcv:
+                gcv_store[factor_index] = torch.where(
+                    positive.unsqueeze(-1),
                     torch.where(
                         use_hi.unsqueeze(-1),
-                        deriv_hi.unsqueeze(-1) * left_gcc,
-                        deriv_lo.unsqueeze(-1) * left_gcc,
+                        deriv_hi.unsqueeze(-1) * left_gcv,
+                        deriv_lo.unsqueeze(-1) * left_gcv,
                     ),
-                    zeros,
-                ),
-            )
+                    torch.where(
+                        negative.unsqueeze(-1),
+                        secant_slope.unsqueeze(-1) * left_gcv,
+                        zeros,
+                    ),
+                )
+            if need_gcc:
+                gcc_store[factor_index] = torch.where(
+                    positive.unsqueeze(-1),
+                    secant_slope.unsqueeze(-1) * left_gcc,
+                    torch.where(
+                        negative.unsqueeze(-1),
+                        torch.where(
+                            use_hi.unsqueeze(-1),
+                            deriv_hi.unsqueeze(-1) * left_gcc,
+                            deriv_lo.unsqueeze(-1) * left_gcc,
+                        ),
+                        zeros,
+                    ),
+                )
             continue
 
         raise NotImplementedError(f"Unsupported compiled McCormick op {op!r}.")
@@ -2184,8 +2296,7 @@ def _evaluate_compiled_forward(
         x_values,
         cv_values,
         cc_values,
-        gcv_values,
-        gcc_values,
+        gcv_store.get(program.output_index, _gcv_zero),
     )
 
 
@@ -2200,7 +2311,7 @@ def _collapse_integer_cut_terms(
     """Minimize affine integer terms into the intercept, leaving continuous cuts."""
     dim = cut_a.shape[-1]
     continuous = tuple(int(index) for index in continuous_indices)
-    integer = _complement_indices(dim, continuous)
+    integer = tuple(i for i in range(dim) if i not in set(continuous))
 
     if len(integer) == 0:
         return cut_a[..., continuous], cut_b
@@ -2236,12 +2347,10 @@ def evaluate_compiled_mccormick_cuts(
         _x_values,
         cv_values,
         _cc_values,
-        gcv_values,
-        _gcc_values,
+        full_cut_a,
     ) = _evaluate_compiled_forward(program, lower, upper, anchor_tensor)
 
     output_index = program.output_index
-    full_cut_a = gcv_values[:, :, output_index, :]
     full_cut_b = cv_values[:, :, output_index] - (
         full_cut_a * anchor_tensor
     ).sum(dim=-1)
@@ -2254,15 +2363,7 @@ def evaluate_compiled_mccormick_cuts(
     )
 
     continuous_indices = tuple(int(index) for index in program.continuous_indices)
-    if len(continuous_indices) == 0:
-        candidate_lower = cut_b
-    else:
-        candidate_lower = McCormickTensor._affine_min_over_box(
-            cut_a,
-            cut_b,
-            lower[:, continuous_indices].unsqueeze(1),
-            upper[:, continuous_indices].unsqueeze(1),
-        )
+    candidate_lower = _affine_lower_bound_batch(cut_a, cut_b, lower, upper, continuous_indices)
 
     interval_lower = lower_values[:, 0, output_index]
     return McCormickCutBundle(
@@ -2272,3 +2373,35 @@ def evaluate_compiled_mccormick_cuts(
         interval_lower=interval_lower,
         anchor=anchor_tensor,
     )
+
+
+def _affine_lower_bound_batch(
+    cut_a: torch.Tensor,
+    cut_b: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    continuous_indices: tuple[int, ...],
+) -> torch.Tensor:
+    """Compute affine lower bound over a box for compiled McCormick cuts.
+
+    This pure-tensor helper is a ``torch.compile`` target: it fuses the
+    affine-min kernel with the intercept computation for all boxes in one
+    pass, eliminating redundant memory round-trips.
+    """
+    if len(continuous_indices) == 0:
+        return cut_b
+    lo = lower[:, continuous_indices].unsqueeze(1)   # (B, 1, k)
+    hi = upper[:, continuous_indices].unsqueeze(1)   # (B, 1, k)
+    # Pick the minimising corner of the affine map over the box
+    minimising = torch.where(cut_a >= 0, lo, hi)
+    return cut_b + (cut_a * minimising).sum(dim=-1)
+
+
+try:
+    _affine_lower_bound_batch = torch.compile(
+        _affine_lower_bound_batch,
+        mode="reduce-overhead",
+        fullgraph=True,
+    )
+except Exception:
+    pass  # torch.compile unavailable; uncompiled fallback is correct

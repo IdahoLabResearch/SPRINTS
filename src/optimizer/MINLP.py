@@ -16,6 +16,7 @@ import torch
 
 from interval_analysis import IntervalTensor
 from utilities.utils import (
+    _normalize_box_batch_2d,
     active_variable_diameters,
     build_domain_pruner,
     build_lower_bound_fn,
@@ -63,19 +64,6 @@ def _normalize_integer_mask(
     mask[indices] = True
     return mask
 
-
-def _normalize_box_batch(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    *,
-    dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Keep all box batches in the 2-D layout expected by the loop."""
-    if lower.ndim == 1:
-        if lower.numel() == 0:
-            return lower.reshape(0, dim), upper.reshape(0, dim)
-        return lower.unsqueeze(0), upper.unsqueeze(0)
-    return lower, upper
 
 
 def _constraint_lower_matrix(values, *, num_boxes: int) -> torch.Tensor:
@@ -1476,7 +1464,7 @@ def optimize(
         mc_backend=mc_backend,
     )
 
-    root_lower, root_upper = _normalize_box_batch(X.lower, X.upper, dim=dim)
+    root_lower, root_upper = _normalize_box_batch_2d(X.lower, X.upper, dim=dim)
     A, B = _filter_box_batch(
         root_lower,
         root_upper,

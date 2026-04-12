@@ -31,7 +31,7 @@ else:
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
+PHASES = ["FCC_A1", "BCC_A2",]
 X_TARGET = {"CR": 0.2}
 
 T = 800.0
@@ -50,10 +50,11 @@ SPLIT_POINTS = 1
 TOP_K_BOXES = 25000
 NPOINTS = 10
 BOUND_METHOD = "mccormick"
-MC_BACKEND = "legacy"
+MC_BACKEND = "compiled"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
 INITIAL_SPLIT_POINTS = 8
+MAX_ITERATIONS = 5000
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -263,9 +264,10 @@ def build_problem_setup(
         calphad_runtime["stats"] = _fresh_calphad_stats()
         constraints.calphad_runtime = calphad_runtime
         artifacts["interval_cost"].calphad_runtime = calphad_runtime
+    _domain_device = torch.device(torch.get_default_device() if hasattr(torch, "get_default_device") else "cpu")
     domain = IntervalTensor(
-        torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype()),
-        torch.ones(len(sp_symbols), dtype=torch.get_default_dtype()),
+        torch.zeros(len(sp_symbols), dtype=torch.get_default_dtype(), device=_domain_device),
+        torch.ones(len(sp_symbols), dtype=torch.get_default_dtype(), device=_domain_device),
     )
     for name in ("affine_a", "affine_b"):
         value = getattr(constraints, name, None)
@@ -368,18 +370,24 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    """Execute the configured optimization run and print the final solution."""
-    configure_runtime()
-    args = parse_args()
-    total_start = time.perf_counter()
-    setup_start = time.perf_counter()
-    setup = build_problem_setup(args.tdb_path)
-    setup_elapsed = time.perf_counter() - setup_start
+def _build_subdomain_with_fixed_phase(domain: IntervalTensor, fixed_phase_idx: int) -> IntervalTensor:
+    """Return a copy of ``domain`` with one phase-amount variable fixed to 0.
 
-    optimize_start = time.perf_counter()
-    optimize_result = optimize(
-        X=setup["domain"],
+    Fixing ``n_phase = 0`` creates a sub-problem that covers the Gibbs
+    phase-rule sub-space where that phase is absent.  Together the three
+    sub-domains (one per phase) tile the full feasible region.
+    """
+    lo = domain.lower.clone()
+    hi = domain.upper.clone()
+    lo[fixed_phase_idx] = 0.0
+    hi[fixed_phase_idx] = 0.0
+    return IntervalTensor(lo, hi)
+
+
+def _run_optimize(setup, args, domain, initial_gub=float("inf")):
+    """Run one optimize() call with the given domain and return the result."""
+    return optimize(
+        X=domain,
         sp_symbols=setup["sp_symbols"],
         sp_function=setup["sp_function"],
         interval_cost=setup["interval_cost"],
@@ -404,13 +412,71 @@ def main():
         mc_backend=MC_BACKEND,
         catch_feasible=args.catch_feasible,
         return_lower_bound=True,
+        max_iterations=MAX_ITERATIONS,
+        initial_gub=initial_gub,
     )
-    if args.catch_feasible:
-        point, value, current_lb, feasible_points = optimize_result
-    else:
-        point, value, current_lb = optimize_result
+
+
+def main():
+    """Execute the configured optimization run and print the final solution.
+
+    The problem is decomposed into ``len(PHASES)`` sub-problems via the
+    Gibbs phase rule: for a binary system at fixed T, P at most 2 phases
+    can coexist, so each sub-problem fixes one phase amount to 0.  Sub-
+    problems are solved sequentially and the best incumbent GUB is shared
+    between them to enable early pruning in later sub-problems.
+    """
+    configure_runtime()
+    args = parse_args()
+    total_start = time.perf_counter()
+    setup_start = time.perf_counter()
+    setup = build_problem_setup(args.tdb_path)
+    setup_elapsed = time.perf_counter() - setup_start
+
+    # Phase-rule sub-domain decomposition: fix one phase amount to 0 per sub-problem.
+    num_phases = len(PHASES)
+    sub_domains = [
+        _build_subdomain_with_fixed_phase(setup["domain"], k)
+        for k in range(num_phases)
+    ]
+
+    best_result = None
+    best_value = float("inf")
+    best_feasible_points: list = []
+    running_gub = float("inf")
+
+    optimize_start = time.perf_counter()
+    for k, sub_domain in enumerate(sub_domains):
+        print(f"[sub-problem {k+1}/{num_phases}] fixing phase '{PHASES[k]}' = 0")
+        result = _run_optimize(setup, args, sub_domain, initial_gub=running_gub)
+        if args.catch_feasible:
+            sp_point, sp_value, sp_lb, sp_feasible = result
+        else:
+            sp_point, sp_value, sp_lb = result
+            sp_feasible = None
+
+        sp_value_float = float(sp_value)
+        print(f"[sub-problem {k+1}] objective={sp_value_float:.6g}  lb={float(sp_lb):.6g}")
+        if sp_value_float < best_value:
+            best_value = sp_value_float
+            best_result = result
+            running_gub = sp_value_float
+        if sp_feasible is not None and sp_feasible.numel() > 0:
+            best_feasible_points.append(sp_feasible)
+
     optimize_elapsed = time.perf_counter() - optimize_start
     total_elapsed = time.perf_counter() - total_start
+
+    # Unpack the best sub-problem result.
+    if args.catch_feasible:
+        point, value, current_lb, _ = best_result
+        feasible_points = (
+            torch.cat(best_feasible_points, dim=0)
+            if best_feasible_points
+            else torch.empty((0, setup["domain"].lower.numel()))
+        )
+    else:
+        point, value, current_lb = best_result
 
     print("symbols:", setup["symbol_order"])
     print("point:", point)

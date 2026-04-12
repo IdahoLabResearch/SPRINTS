@@ -25,10 +25,16 @@ def _log_safe_torch(x, eps: float = 1e-20):
     """Finite-safe log dispatcher for torch, IntervalTensor, and McCormickTensor values."""
     if hasattr(x, "log_safe"):
         return x.log_safe(eps=eps)
+    if isinstance(x, (int, float)):
+        return torch.log(torch.tensor(max(float(x), float(eps))))
     if isinstance(x, torch.Tensor):
         eps_t = torch.full_like(x, eps)
         return torch.log(torch.clamp(x, min=eps_t))
-    return torch.log(torch.clamp(torch.as_tensor(x), min=eps))
+    # _RecordedFactor (McCormick trace compilation): use only ops registered in
+    # _TORCH_DISPATCH_TRACE (gt + where + log).  torch.as_tensor and torch.clamp
+    # do NOT go through __torch_function__ and would crash the compiler.
+    safe_x = torch.where(torch.gt(x, eps), x, eps)
+    return torch.log(safe_x)
 
 
 TORCH_MODULES_FOR_LAMBDIFY = {

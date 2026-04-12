@@ -15,615 +15,6 @@ from mccormick.mccormick import (
     create_mc_tuple,
     evaluate_compiled_mccormick_cuts,
 )
-from torch.optim.optimizer import Optimizer
-
-
-
-class LBFGSB(Optimizer):
-    """Implements L-BFGS-B algorithm.
-    .. warning::
-        This optimizer doesn't support per-parameter options and parameter
-        groups (there can be only one).
-
-    .. note::
-        This is still WIP, the saving/restoring of state dict is not fully implemented.
-
-    Arguments:
-        lower_bound (shape equal to parameter vector): parameters > lower_bound
-        upper_bound (shape equal to parameter vector): parameters < upper_bound
-        max_iter (int): maximal number of iterations per optimization step
-            (default: 10)
-        tolerance_grad (float): termination tolerance on first order optimality
-            (default: 1e-5).
-        tolerance_change (float): termination tolerance on function
-            value/parameter changes (default: 1e-20).
-        history_size (int): update history size (default: 7).
-        batch_mode: True for stochastic version (default: False)
-        cost_use_gradient: set this to True when the cost function also needs the gradient, for example in TV (total variation) regularization. (default: False)
-
-    Example:
-    ------
-    >>> x=torch.rand(2,requires_grad=True,dtype=torch.float64,device=mydevice)
-    >>> x_l=torch.ones(2,device=mydevice)*(-1.0)
-    >>> x_u=torch.ones(2,device=mydevice)
-    >>> optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=7, max_iter=4, batch_mode=True)
-    >>> def cost_function():
-    >>>   f=torch.pow(1.0-x[0],2.0)+100.0*torch.pow(x[1]-x[0]*x[0],2.0)
-    >>>   return f
-    >>> for ci in range(10):
-    >>>   def closure():
-    >>>     if torch.is_grad_enabled():
-    >>>       optimizer.zero_grad()
-    >>>     loss=cost_function()
-    >>>     if loss.requires_grad:
-    >>>       loss.backward()
-    >>>     return loss
-    >>>   
-    >>>   optimizer.step(closure)
-    ------
-    """
-
-    def __init__(self, params, lower_bound, upper_bound, max_iter=10,
-                 tolerance_grad=1e-5, tolerance_change=1e-20, history_size=7,
-                 batch_mode=False, cost_use_gradient=False):
-        defaults = dict(max_iter=max_iter,
-                        tolerance_grad=tolerance_grad, tolerance_change=tolerance_change,
-                        history_size=history_size,
-                        batch_mode=batch_mode,
-                        cost_use_gradient=cost_use_gradient)
-        super(LBFGSB, self).__init__(params, defaults)
-
-        if len(self.param_groups) != 1:
-            raise ValueError("LBFGSB doesn't support per-parameter options "
-                             "(parameter groups)")
-
-        self._params = self.param_groups[0]['params']
-        self._numel_cache = None
-        self._device = self._params[0].device
-        self._dtype= self._params[0].dtype
-        self._l=lower_bound.clone(memory_format=torch.contiguous_format).to(self._device)
-        self._u=upper_bound.clone(memory_format=torch.contiguous_format).to(self._device)
-        self._m=history_size
-        self._n=self._numel()
-        # local storage as matrices (instead of curvature pairs)
-        self._W=torch.zeros(self._n,self._m*2,dtype=self._dtype).to(self._device)
-        self._Y=torch.zeros(self._n,self._m,dtype=self._dtype).to(self._device)
-        self._S=torch.zeros(self._n,self._m,dtype=self._dtype).to(self._device)
-        self._M=torch.zeros(self._m*2,self._m*2,dtype=self._dtype).to(self._device)
-
-        self._fit_to_constraints()
-
-        self._eps=tolerance_change
-        self._realmax=1e20
-        self._theta=1
-
-        # batch mode
-        self.running_avg=None
-        self.running_avg_sq=None
-        self.alphabar=1.0
-
-    def _numel(self):
-        if self._numel_cache is None:
-            self._numel_cache = reduce(lambda total, p: total + p.numel(), self._params, 0)
-        return self._numel_cache
-
-    def _gather_flat_grad(self):
-        views = []
-        for p in self._params:
-            if p.grad is None:
-                view = p.data.new(p.data.numel()).zero_()
-            elif p.grad.data.is_sparse:
-                view = p.grad.data.to_dense().contiguous().view(-1)
-            else:
-                view = p.grad.data.contiguous().view(-1)
-            views.append(view)
-        return torch.cat(views, 0)
-
-    def _add_grad(self, step_size, update):
-        offset = 0
-        for p in self._params:
-            numel = p.numel()
-            # view as to avoid deprecated pointwise semantics
-            p.data.add_(update[offset:offset + numel].view_as(p.data), alpha=step_size)
-            offset += numel
-        assert offset == self._numel()
-
-    #copy the parameter values out, create a list of vectors
-    def _copy_params_out(self):
-        return [p.detach().flatten().clone(memory_format=torch.contiguous_format) for p in self._params]
-
-    #copy the parameter values back, dividing the list appropriately
-    def _copy_params_in(self,new_params):
-        with torch.no_grad():
-          for p, pdata in zip(self._params, new_params):
-            p.copy_(pdata.view_as(p))
-
-    # restrict parameters to constraints 
-    def _fit_to_constraints(self):
-        params=[]
-        for p in self._params:
-            # make a vector
-            p = p.detach().flatten()
-            params.append(p)
-        x=torch.cat(params,0)
-        for i in range(x.numel()):
-          if (x[i]<self._l[i]):
-              x[i]=self._l[i]
-          elif (x[i]>self._u[i]):
-              x[i]=self._u[i]
-        offset = 0
-        with torch.no_grad():
-          for p in self._params:
-            numel = p.numel()
-            p.copy_(x[offset:offset + numel].view_as(p))
-            offset += numel
-        assert offset == self._numel()
-
-    def _get_optimality(self,g):
-        # get the inf-norm of the projected gradient
-        # pp. 17, (6.1)
-        # x: nx1 parameters
-        # g: nx1 gradient
-        # l: nx1 lower bound
-        # u: nx1 upper bound
-        x=torch.cat(self._copy_params_out(),0)
-        projected_g=x-g
-        for i in range(x.numel()):
-            if projected_g[i]<self._l[i]:
-                projected_g[i]=self._l[i]
-            elif projected_g[i]>self._u[i]:
-                projected_g[i]=self._u[i]
-        projected_g=projected_g-x
-        return max(abs(projected_g))
-
-    def _get_breakpoints(self,x,g):
-        # compute breakpoints for Cauchy point
-        # pp 5-6, (4.1), (4.2), pp. 8, CP initialize \mathcal{F}
-        # x: nx1 parameters
-        # g: nx1 gradient
-        # l: nx1 lower bound
-        # u: nx1 upper bound
-        # out:
-        # t: nx1 breakpoint vector
-        # d: nx1 search direction vector
-        # F: nx1 indices that sort t from low to high
-        t=torch.zeros(self._n,1,dtype=self._dtype,device=self._device)
-        d=-g
-        for i in range(self._n):
-            if (g[i]<0.0):
-                t[i]=(x[i]-self._u[i])/g[i]
-            elif (g[i]>0.0):
-                t[i]=(x[i]-self._l[i])/g[i]
-            else:
-                t[i]=self._realmax
-
-            if (t[i]<self._eps):
-                d[i]=0.0
-
-        F=torch.argsort(t.squeeze())
-
-        return t,d.unsqueeze(-1),F
-
-    def _get_cauchy_point(self,g):
-        # Generalized Cauchy point
-        # pp. 8-9, algorithm CP
-        # x: nx1 parameters
-        # g: nx1 gradient
-        # l: nx1 lower bound
-        # u: nx1 upper bound
-        # theta: >0, scaling
-        # W: nx2m 
-        # M: 2mx2m
-        # out:
-        # xc: nx1 the generalized Cauchy point
-        # c: 2mx1 initialization vector for subspace minimization
-
-        x=torch.cat(self._copy_params_out(),0)
-        tt,d,F=self._get_breakpoints(x,g)
-        xc=x.clone()
-        c=torch.zeros(2*self._m,1,dtype=self._dtype,device=self._device)
-        p=torch.mm(self._W.transpose(0,1),d)
-        fp=-torch.mm(d.transpose(0,1),d)
-        fpp=-self._theta*fp-torch.mm(p.transpose(0,1),torch.mm(self._M,p))
-        fp=fp.squeeze()
-        fpp=fpp.squeeze()
-        fpp0=-self._theta*fp
-        if (fpp != 0.0):
-          dt_min=-fp/fpp
-        else:
-          dt_min=-fp/self._eps
-        t_old=0
-        # find lowest index i where F[i] is positive (minimum t)
-        for j in range(self._n):
-            i=j
-            if F[i]>=0.0:
-                break
-        b=F[i]
-        t=tt[b]
-        dt=t-t_old
-
-        while (i<self._n) and (dt_min>dt):
-            if d[b]>0.0:
-                xc[b]=self._u[b]
-            elif d[b]<0.0:
-                xc[b]=self._l[b]
-
-            zb=xc[b]-x[b]
-            c=c+dt*p
-            gb=g[b]
-            Wbt=self._W[b,:]
-            Wbt=Wbt.unsqueeze(-1).transpose(0,1)
-            fp=fp+dt*fpp+gb*gb+self._theta*gb*zb-gb*torch.mm(Wbt,torch.mm(self._M,c))
-            fpp=fpp-self._theta*gb*gb-2.0*gb*torch.mm(Wbt,torch.mm(self._M,p))-gb*gb*torch.mm(Wbt,torch.mm(self._M,Wbt.transpose(0,1)))
-            fp=fp.squeeze()
-            fpp=fpp.squeeze()
-            fpp=max(self._eps*fpp0,fpp)
-            p=p+gb*Wbt.transpose(0,1)
-            d[b]=0.0
-            if (fpp != 0.0):
-              dt_min=-fp/fpp
-            else:
-              dt_min=-fp/self._eps
-            t_old=t
-            i=i+1
-            if i<self._n:
-                b=F[i]
-                t=tt[b]
-                dt=t-t_old
-          
-        dt_min=max(dt_min,0.0)
-        t_old=t_old+dt_min
-        for j in range(i,self._n):
-            idx=F[j]
-            xc[idx]=x[idx]+t_old*d[idx]
-
-        c = c + dt_min*p
-
-        return xc,c
-
-    def _subspace_min(self,g,xc,c):
-        # subspace minimization for the quadratic model over free variables
-        # direct primal method, pp 12
-        # x: nx1 parameters
-        # g: nx1 gradient
-        # l: nx1 lower bound
-        # u: nx1 upper bound
-        # xc: nx1 generalized Cauchy point
-        # c: 2mx 1 minimization initialization vector
-        # theta: >0, scaling
-        # W: nx2m 
-        # M: 2mx2m
-        # out:
-        # xbar: nx1 minimizer 
-        # line_search_flag: bool
-
-        line_search_flag=True
-        free_vars_index=list()
-        for i in range(self._n):
-            if (xc[i] != self._u[i]) and (xc[i] != self._l[i]):
-                free_vars_index.append(i)
-
-        n_free_vars=len(free_vars_index)
-        if n_free_vars==0:
-            xbar=xc.clone()
-            line_search_flag=False
-            return xbar,line_search_flag
-
-        WtZ=torch.zeros((2*self._m,n_free_vars),dtype=self._dtype,device=self._device)
-        # each column of WtZ (2*m values) = row of i-th free variable in W (2*m values)
-        for i in range(n_free_vars):
-            WtZ[:,i]=self._W[free_vars_index[i],:]
-
-        x=torch.cat(self._copy_params_out(),0)
-        rr=g+self._theta*(xc-x) - torch.mm(self._W,torch.mm(self._M,c)).squeeze()
-        r=torch.zeros(n_free_vars,1,dtype=self._dtype,device=self._device)
-        for i in range(n_free_vars):
-            r[i]=rr[free_vars_index[i]]
-
-        invtheta=1.0/self._theta
-        v=torch.mm(self._M,torch.mm(WtZ,r))
-        N=invtheta*torch.mm(WtZ,WtZ.transpose(0,1))
-        N=torch.eye(2*self._m).to(self._device)-torch.mm(self._M,N)
-        v,_,_,_=torch.linalg.lstsq(N,v,rcond=None)
-        du=-invtheta*r-invtheta*invtheta*torch.mm(WtZ.transpose(0,1),v)
-
-        alpha_star=self._find_alpha(xc,du,free_vars_index)
-        d_star=alpha_star*du
-        xbar=xc.clone()
-        for i in range(n_free_vars):
-            idx=free_vars_index[i]
-            xbar[idx]=xbar[idx]+d_star[i]
-
-        return xbar,line_search_flag
-
-    def _find_alpha(self, xc, du, free_vars_index):
-        # pp. 11, (5.8)
-        # l: nx1 lower bound
-        # u: nx1 upper bound
-        # xc: nx1 generalized Cauchy point
-        # du: n_free_varsx1
-        # free_vars_index:  n_free_varsx1 indices of free variables
-        # out:
-        # alpha_star: positive scaling parameter
-
-        n_free_vars=len(free_vars_index)
-        alpha_star=1.0
-        for i in range(n_free_vars):
-            idx=free_vars_index[i]
-            if du[i]>0.0:
-                alpha_star=min(alpha_star,(self._u[idx]-xc[idx])/du[i])
-            elif du[i]<0.0:
-                alpha_star=min(alpha_star,(self._l[idx]-xc[idx])/du[i])
-
-        return alpha_star
-
-
-    def _linesearch_backtrack(self, closure, f_old, gk, pk, alphabar):
-        """Line search (backtracking)
-
-        Arguments:
-            closure (callable): A closure that reevaluates the model
-                and returns the loss.
-            f_old: original cost
-            gk: gradient vector
-            pk: step direction vector
-            alphabar: max step size
-        """
-        c1=1e-4
-        citer=35
-        alphak=alphabar
-
-        x0list=self._copy_params_out()
-        xk=[x.clone() for x in x0list]
-        self._add_grad(alphak,pk)
-        f_new=float(closure())
-        s=gk
-        prodterm=c1*s.dot(pk)
-        ci=0
-        while (ci<citer and (math.isnan(f_new) or f_new>f_old+alphak*prodterm)):
-            alphak=0.5*alphak
-            self._copy_params_in(xk)
-            self._add_grad(alphak,pk)
-            f_new=float(closure())
-            ci=ci+1
-
-        self._copy_params_in(xk)
-        return alphak
-
-
-    def _strong_wolfe(self, closure, f0, g0, p):
-        # line search to satisfy strong Wolfe conditions
-        # Alg 3.5, pp. 60, Numerical optimization Nocedal & Wright
-        # cost: cost function R^n -> 1
-        # gradient: gradient function R^n -> R^n
-        # x0: nx1 initial parameters
-        # f0: 1 intial cost
-        # g0: nx1 initial gradient
-        # p: nx1 intial search direction
-        # out:
-        # alpha: step length
-
-        c1=1e-4
-        c2=0.9
-        alpha_max=2.5
-        alpha_im1=0
-        alpha_i=1
-        f_im1=f0
-        dphi0=torch.dot(g0,p)
-
-        # make a copy of original params
-        x0list=self._copy_params_out()
-        x0=[x.clone() for x in x0list]
-
-        i=0
-        max_iters=20
-        while 1:
-            # x=x0+alpha_i*p
-            self._copy_params_in(x0)
-            self._add_grad(alpha_i,p)
-            f_i=float(closure())
-            if (f_i>f0+c1*dphi0) or ((i>1) and (f_i>f_im1)):
-                alpha=self._alpha_zoom(closure,x0,f0,g0,p,alpha_im1,alpha_i)
-                break
-            g_i=self._gather_flat_grad()
-            dphi=torch.dot(g_i,p)
-            if (abs(dphi)<=-c2*dphi0):
-                alpha=alpha_i
-                break
-            if (dphi>=0.0):
-                alpha=self._alpha_zoom(closure,x0,f0,g0,p,alpha_i,alpha_im1)
-                break
-            alpha_im1=alpha_i
-            f_im1=f_i
-            alpha_i=alpha_i+0.8*(alpha_max-alpha_i)
-            if (i>max_iters):
-                alpha=alpha_i
-                break
-            i=i+1
-
-        # restore original params
-        self._copy_params_in(x0)
-        return alpha
-
-
-    def _alpha_zoom(self, closure, x0, f0, g0, p, alpha_lo, alpha_hi):
-        # Alg 3.6, pp. 61, Numerical optimization Nocedal & Wright
-        # cost: cost function R^n -> 1
-        # gradient: gradient function R^n -> R^n
-        # x0: list() initial parameters
-        # f0: 1 intial cost
-        # g0: nx1 initial gradient
-        # p: nx1 intial search direction
-        # alpha_lo: low limit for alpha
-        # alpha_hi: high limit for alpha
-        # out:
-        # alpha: zoomed step length
-        c1=1e-4
-        c2=0.9
-        i=0
-        max_iters=20
-        dphi0=torch.dot(g0,p)
-        while 1:
-            alpha_i=0.5*(alpha_lo+alpha_hi)
-            alpha=alpha_i
-            # x=x0+alpha_i*p
-            self._copy_params_in(x0)
-            self._add_grad(alpha_i,p)
-            f_i=float(closure())
-            g_i=self._gather_flat_grad()
-            # x_lo=x0+alpha_lo*p
-            self._copy_params_in(x0)
-            self._add_grad(alpha_lo,p)
-            f_lo=float(closure())
-            if ((f_i>f0+c1*alpha_i*dphi0) or (f_i>=f_lo)):
-                alpha_hi=alpha_i
-            else:
-                dphi=torch.dot(g_i,p)
-                if ((abs(dphi)<=-c2*dphi0)):
-                    alpha=alpha_i
-                    break
-                if (dphi*(alpha_hi-alpha_lo)>=0.0):
-                    alpha_hi=alpha_lo
-                alpha_lo=alpha_i
-            i=i+1
-            if (i>max_iters):
-                alpha=alpha_i
-                break
-
-        return alpha
-
-
-
-
-    def step(self, closure):
-        """Performs a single optimization step.
-
-        Arguments:
-            closure (callable): A closure that reevaluates the model
-                and returns the loss.
-        """
-        assert len(self.param_groups) == 1
-
-        group = self.param_groups[0]
-        max_iter = group['max_iter']
-        tolerance_grad = group['tolerance_grad']
-        tolerance_change = group['tolerance_change']
-        history_size = group['history_size']
-
-        batch_mode = group['batch_mode']
-        cost_use_gradient = group['cost_use_gradient']
-
-
-        # NOTE: LBFGS has only global state, but we register it as state for
-        # the first param, because this helps with casting in load_state_dict
-        state = self.state[self._params[0]]
-        state.setdefault('func_evals', 0)
-        state.setdefault('n_iter', 0)
-
-
-        # evaluate initial f(x) and df/dx
-        orig_loss = closure()
-        f= float(orig_loss)
-        current_evals = 1
-        state['func_evals'] += 1
-
-        g=self._gather_flat_grad()
-        abs_grad_sum = g.abs().sum()
-
-        if torch.isnan(abs_grad_sum) or abs_grad_sum <= tolerance_grad:
-            return orig_loss
-
-        n_iter=0
-
-        if batch_mode and state['n_iter']==0:
-            self.running_avg=torch.zeros_like(g.data)
-            self.running_avg_sq=torch.zeros_like(g.data)
-
-        while (self._get_optimality(g)>tolerance_change) and  n_iter<max_iter:
-            x_old=torch.cat(self._copy_params_out(),0)
-            g_old=g.clone()
-            xc,c=self._get_cauchy_point(g)
-            xbar,line_search_flag=self._subspace_min(g,xc,c)
-            alpha=1.0
-            p=xbar-x_old
-            if (line_search_flag):
-                if not batch_mode:
-                  alpha=self._strong_wolfe(closure,f,g,p)
-                else:
-                  if not cost_use_gradient:
-                        torch.set_grad_enabled(False)
-                  alpha=self._linesearch_backtrack(closure,f,g,p,self.alphabar)
-                  if not cost_use_gradient:
-                        torch.set_grad_enabled(True)
-
-            self._add_grad(alpha,p)
-
-            f=float(closure())
-            g=self._gather_flat_grad()
-            y=g-g_old
-            x=torch.cat(self._copy_params_out(),0)
-            s=x-x_old
-            curv=(torch.dot(s,y))
-            n_iter +=1
-            state['n_iter'] +=1
-
-
-            batch_changed=batch_mode and (n_iter==1 and state['n_iter']>1)
-            if batch_changed:
-                tmp_grad_1=g_old.clone(memory_format=torch.contiguous_format)
-                tmp_grad_1.add_(self.running_avg,alpha=-1.0) # grad-oldmean
-                self.running_avg.add_(tmp_grad_1,alpha=1.0/state['n_iter'])
-                tmp_grad_2=g_old.clone(memory_format=torch.contiguous_format)
-                tmp_grad_2.add_(self.running_avg,alpha=-1.0) # grad-newmean
-                self.running_avg_sq.addcmul_(tmp_grad_2,tmp_grad_1,value=1) # # +(grad-newmean)(grad-oldmean)
-                self.alphabar=1.0/(1.0+self.running_avg_sq.sum()/((state['n_iter']-1)*g_old.norm().item()))
-
-
-            if (curv<self._eps):
-                n_iter+=1
-                continue
-            # in batch mode, do not update Y and S if the batch has changed
-            if not batch_changed:
-                if (n_iter<self._m):
-                    self._Y[:,n_iter]=y.squeeze()
-                    self._S[:,n_iter]=s.squeeze()
-                else:
-                    self._Y[:,0:self._m-1]=self._Y[:,1:self._m]
-                    self._S[:,0:self._m-1]=self._S[:,1:self._m]
-                    self._Y[:,-1]=y.squeeze()
-                    self._S[:,-1]=s.squeeze()
-
-                self._theta=torch.dot(y,y)/torch.dot(y,s)
-                self._W[:,0:self._m]=self._Y
-                self._W[:,self._m:2*self._m]=self._theta*self._S
-                A=torch.mm(self._S.transpose(0,1),self._Y)
-                L=torch.tril(A,-1)
-                D=-1.0*torch.diag(torch.diag(A))
-                MM=torch.zeros(2*self._m,2*self._m,dtype=self._dtype,device=self._device)
-                MM[0:self._m,0:self._m]=D
-                MM[0:self._m,self._m:2*self._m]=L.transpose(0,1)
-                MM[self._m:2*self._m,0:self._m]=L
-                MM[self._m:2*self._m,self._m:2*self._m]=self._theta*torch.mm(self._S.transpose(0,1),self._S)
-                self._M=torch.linalg.pinv(MM) 
-        return f
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 def sympy_grad_lambdas(expr, sym_vars,):
     """Return symbolic partial derivatives and one batched torch callable."""
@@ -735,70 +126,6 @@ def sympy_constraint_hessian_lambdas(constraint_exprs, sym_vars):
     return hessian_exprs, hessian_fn
 
 
-def optim(f,constraints,bounds,init_guess = None):
-    """Run a local bound-constrained optimization, optionally with penalties.
-
-    This helper is used only for local incumbent search inside selected boxes.
-    It wraps the custom ``LBFGSB`` optimizer and applies a simple quadratic
-    penalty scheme when deferred inequality constraints are present.
-    """
-    rho = 1
-
-    b = bounds.packed()
-
-    init_midpoint = torch.mean(b,axis = 1)
-    if init_guess is None:
-        x = init_midpoint.detach().clone()
-    else:
-        x = torch.tensor(init_guess)
-    x.requires_grad_()
-    if constraints is not None:
-        lam = torch.ones((2,)).requires_grad_()
-
-        x_l=torch.cat([bounds.lower,torch.zeros((2,))])
-
-        x_u=torch.cat([bounds.upper,1e20*torch.ones((2,))])
-
-        optimizer=LBFGSB([x,lam],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=250, batch_mode=True,cost_use_gradient=True)
-
-        for _ in range(150):
-            def closure():
-                
-                optimizer.zero_grad()
-
-                loss = f(x) + (torch.dot(lam,constraints(x))) + torch.sum(torch.max(torch.zeros(len(constraints(x))),torch.dot(lam,constraints(x))**2))*rho/2
-
-                loss.backward()
-
-                return loss
-            
-            rho *= 1.08
-
-            optimizer.step(closure)
-
-        return x.detach().clone()
-    else:
-
-        x_l=bounds.lower
-
-        x_u=bounds.upper
-
-        optimizer=LBFGSB([x],lower_bound=x_l, upper_bound=x_u, history_size=100, max_iter=250, batch_mode=True,cost_use_gradient=True)
-
-        for _ in range(150):
-            def closure():
-
-                optimizer.zero_grad()
-
-                loss = f(x)
-
-                loss.backward()
-
-                return loss
-
-            optimizer.step(closure)
-
-        return x.detach().clone()
 def create_tensor_tuple(lower,upper):
     """Convert packed box bounds into a tuple of per-variable ``IntervalTensor`` objects."""
 
@@ -1466,20 +793,32 @@ def build_constraint_dependency_mask(
     return mask
 
 
+# Cache for _aligned_constraint_dependency_mask.
+# Keyed on (id(mask), dim, num_constraints, device_str).  Safe to use id() because
+# the constraint_dependency_mask tensor is held alive by the prune_domains closure
+# for the entire optimization run, so Python will not recycle its id.
+_aligned_mask_cache: dict = {}
+
+
 def _aligned_constraint_dependency_mask(
     constraint_dependency_mask: torch.Tensor | None,
     dim: int,
     num_constraints: int,
     device,
 ) -> torch.Tensor:
-    aligned_mask = torch.zeros((dim, num_constraints), dtype=torch.bool, device=device)
+    device_obj = torch.device(device)
     if constraint_dependency_mask is None or num_constraints == 0:
-        return aligned_mask
-
-    source = constraint_dependency_mask.to(device=device, dtype=torch.bool)
+        return torch.zeros((dim, num_constraints), dtype=torch.bool, device=device_obj)
+    cache_key = (id(constraint_dependency_mask), dim, num_constraints, str(device_obj))
+    cached = _aligned_mask_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    aligned_mask = torch.zeros((dim, num_constraints), dtype=torch.bool, device=device_obj)
+    source = constraint_dependency_mask.to(device=device_obj, dtype=torch.bool)
     rows = min(dim, source.shape[0])
     cols = min(num_constraints, source.shape[1])
     aligned_mask[:rows, :cols] = source[:rows, :cols]
+    _aligned_mask_cache[cache_key] = aligned_mask
     return aligned_mask
 
 
@@ -1564,6 +903,20 @@ def _normalize_box_batch(
         )
 
     return lower_t, upper_t, squeeze_batch
+
+
+def _normalize_box_batch_2d(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ensure box bounds are 2-D (num_boxes, dim), promoting a single box from 1-D."""
+    if lower.ndim == 1:
+        if lower.numel() == 0:
+            return lower.reshape(0, dim), upper.reshape(0, dim)
+        return lower.unsqueeze(0), upper.unsqueeze(0)
+    return lower, upper
 
 
 def _default_constraint_chunk_size(
@@ -2079,13 +1432,6 @@ def active_variable_diameters(lower: torch.Tensor, upper: torch.Tensor) -> torch
     return upper.max(dim=0).values - lower.min(dim=0).values
 
 
-def convergence_width(A, B, epsilon):
-    """Check convergence by requiring every active box width to be <= epsilon."""
-    if len(A) == 0:
-        return True
-    box_widths = B - A
-    return bool(torch.all(box_widths <= epsilon))
-
 
 @lru_cache(maxsize=64)
 def _cached_child_indices(k: int, segments: int) -> torch.Tensor:
@@ -2102,6 +1448,7 @@ def split_boxes_multidim(
     upper_bounds,
     n: int,
     split_points: int = 1,
+    smear_weights: torch.Tensor | None = None,
 ):
     """
     Vectorized split of many boxes along up to `n` widest dimensions per box.
@@ -2117,6 +1464,10 @@ def split_boxes_multidim(
     split_points : int
         Number of uniform interior split points per selected dimension.
         `split_points=1` reproduces midpoint splitting.
+    smear_weights : torch.Tensor or None
+        Shape (dim,) absolute gradient sensitivity weights.  When provided,
+        dimension selection is by ``width_i * |∂f/∂x_i|`` (smear factor)
+        rather than raw width, concentrating splits on high-sensitivity dims.
     Returns
     -------
     sub_lower : torch.Tensor
@@ -2142,7 +1493,12 @@ def split_boxes_multidim(
     num_children = segments ** k
 
     widths = upper - lower
-    split_dims = torch.topk(widths, k=k, dim=1).indices
+    if smear_weights is not None:
+        w = smear_weights.to(dtype=lower.dtype, device=lower.device).abs()
+        scores = widths * w.unsqueeze(0)  # (B, dim)
+        split_dims = torch.topk(scores, k=k, dim=1).indices
+    else:
+        split_dims = torch.topk(widths, k=k, dim=1).indices
     split_codes = _cached_child_indices(k, segments).to(device=lower.device)
 
     sub_lower = lower.repeat_interleave(num_children, dim=0)
@@ -2168,6 +1524,7 @@ def split_boxes_multidim_golden(
     upper_bounds,
     n: int,
     split_points: int = 1,
+    smear_weights: torch.Tensor | None = None,
 ):
     """Split boxes with one golden-section cut per selected dimension."""
     if int(split_points) != 1:
@@ -2196,7 +1553,12 @@ def split_boxes_multidim_golden(
     )
 
     widths = upper - lower
-    split_dims = torch.topk(widths, k=k, dim=1).indices
+    if smear_weights is not None:
+        w = smear_weights.to(dtype=lower.dtype, device=lower.device).abs()
+        scores = widths * w.unsqueeze(0)
+        split_dims = torch.topk(scores, k=k, dim=1).indices
+    else:
+        split_dims = torch.topk(widths, k=k, dim=1).indices
     split_codes = _cached_child_indices(k, segments).to(device=lower.device)
 
     sub_lower = lower.repeat_interleave(num_children, dim=0)
@@ -2555,388 +1917,6 @@ def _build_kkt_interval_jacobian_batch(
         upper[:, dim + num_constraints :, dim + num_constraints :] = torch.diag_embed(lambda_upper)
 
     return IntervalTensor(lower, upper)
-
-
-def _attempt_unconstrained_newton_box(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    *,
-    grad_fn: Callable,
-    hessian_fn: Callable,
-) -> tuple[torch.Tensor | int, dict[str, Any]]:
-    """Attempt one Krawczyk/Hansen-Sengupta refinement on ``∇f(x)=0``."""
-    device = lower.device
-    dtype = lower.dtype
-    dim = lower.numel()
-    stats = {
-        "status": "fallback",
-        "reason": "unknown",
-        "certified_unique": False,
-        "certified_local_minimum": False,
-        "kkt_consistent": False,
-    }
-
-    gradient_box = _normalize_interval_vector(
-        _call_box_function(grad_fn, lower, upper),
-        size=dim,
-        dtype=dtype,
-        device=device,
-    )
-    if bool(torch.any((gradient_box.lower > 0) | (gradient_box.upper < 0))):
-        stats["reason"] = "no_stationary_point_in_box"
-        return -1, stats
-
-    midpoint = (lower + upper) / 2
-    gradient_mid = _normalize_point_vector(
-        _call_point_function(grad_fn, midpoint),
-        size=dim,
-        dtype=dtype,
-        device=device,
-    )
-    hessian_mid = _normalize_point_matrix(
-        _call_point_function(hessian_fn, midpoint),
-        rows=dim,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    )
-    hessian_box = _normalize_interval_matrix(
-        _call_box_function(hessian_fn, lower, upper),
-        rows=dim,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    )
-    if not bool(torch.isfinite(hessian_box.lower).all() and torch.isfinite(hessian_box.upper).all()):
-        stats["reason"] = "nonfinite_interval_derivatives"
-        return -1, stats
-
-    try:
-        preconditioner = torch.linalg.inv(hessian_mid)
-    except RuntimeError:
-        stats["reason"] = "singular_midpoint_system"
-        return -1, stats
-
-    preconditioned_jacobian = _real_matmul_interval_matrix(preconditioner, hessian_box)
-    identity = torch.eye(dim, dtype=dtype, device=device)
-    correction_matrix = IntervalTensor(
-        identity - preconditioned_jacobian.upper,
-        identity - preconditioned_jacobian.lower,
-    )
-    shifted_box = _interval_matrix_vector_product(
-        correction_matrix,
-        lower - midpoint,
-        upper - midpoint,
-    )
-    center = midpoint - preconditioner @ gradient_mid
-    krawczyk_lower = center + shifted_box.lower
-    krawczyk_upper = center + shifted_box.upper
-    contracted_lower, contracted_upper, feasible = _interval_intersection(
-        lower,
-        upper,
-        krawczyk_lower,
-        krawczyk_upper,
-    )
-    if not feasible:
-        stats["reason"] = "krawczyk_empty_intersection"
-        return -1, stats
-
-    if bool(torch.allclose(contracted_lower, lower) and torch.allclose(contracted_upper, upper)):
-        stats["reason"] = "krawczyk_noncontraction"
-        return -1, stats
-
-    hs_lower, hs_upper, hs_feasible = _hansen_sengupta_refine(
-        midpoint,
-        contracted_lower,
-        contracted_upper,
-        preconditioned_jacobian,
-        -preconditioner @ gradient_mid,
-    )
-    if hs_feasible:
-        contracted_lower, contracted_upper, _ = _interval_intersection(
-            contracted_lower,
-            contracted_upper,
-            hs_lower,
-            hs_upper,
-        )
-
-    stats["status"] = "success"
-    stats["reason"] = "success"
-    stats["certified_unique"] = bool(
-        torch.all(krawczyk_lower > lower) and torch.all(krawczyk_upper < upper)
-    )
-    stats["certified_local_minimum"] = _interval_matrix_is_positive_definite(hessian_box)
-    candidate = (contracted_lower + contracted_upper) / 2
-    return candidate, stats
-
-
-def _attempt_kkt_newton_box(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    *,
-    constraints: Callable,
-    grad_fn: Callable,
-    hessian_fn: Callable,
-    constraint_jacobian_fn: Callable,
-    constraint_hessian_fn: Callable,
-) -> tuple[torch.Tensor | int, dict[str, Any]]:
-    """Attempt one Krawczyk/Hansen-Sengupta refinement on the primal-dual KKT system."""
-    device = lower.device
-    dtype = lower.dtype
-    dim = lower.numel()
-    stats = {
-        "status": "fallback",
-        "reason": "unknown",
-        "certified_unique": False,
-        "certified_local_minimum": False,
-        "kkt_consistent": False,
-    }
-
-    def _heuristic_kkt_candidate(augmented_point: torch.Tensor) -> tuple[torch.Tensor | int, bool]:
-        x_candidate = torch.minimum(torch.maximum(augmented_point[:dim], lower), upper)
-        lambda_candidate = torch.clamp(augmented_point[dim: dim + num_constraints], min=0.0)
-        slack_candidate = torch.clamp(augmented_point[dim + num_constraints:], min=0.0)
-        if not point_is_feasible(x_candidate, constraints, max_constraint_violation=1e-6):
-            return -1, False
-        candidate_constraint_mid = _normalize_point_vector(
-            stack_constraint_values(constraints, x_candidate),
-            size=num_constraints,
-            dtype=dtype,
-            device=device,
-        )
-        candidate_grad_mid = _normalize_point_vector(
-            _call_point_function(grad_fn, x_candidate),
-            size=dim,
-            dtype=dtype,
-            device=device,
-        )
-        candidate_hessian_mid = _normalize_point_matrix(
-            _call_point_function(hessian_fn, x_candidate),
-            rows=dim,
-            cols=dim,
-            dtype=dtype,
-            device=device,
-        )
-        candidate_jacobian_mid = _normalize_point_matrix(
-            _call_point_function(constraint_jacobian_fn, x_candidate),
-            rows=num_constraints,
-            cols=dim,
-            dtype=dtype,
-            device=device,
-        )
-        candidate_constraint_hessian_mid = _normalize_point_matrix(
-            _call_point_function(constraint_hessian_fn, x_candidate),
-            rows=num_constraints * dim,
-            cols=dim,
-            dtype=dtype,
-            device=device,
-        ).reshape(num_constraints, dim, dim)
-        residual, _ = _build_kkt_point_system(
-            x_candidate,
-            lambda_candidate,
-            slack_candidate,
-            grad_mid=candidate_grad_mid,
-            hessian_mid=candidate_hessian_mid,
-            constraint_mid=candidate_constraint_mid,
-            jacobian_mid=candidate_jacobian_mid,
-            constraint_hessian_mid=candidate_constraint_hessian_mid,
-        )
-        if float(torch.max(torch.abs(residual)).item()) > 5e-2:
-            return -1, False
-        return x_candidate, True
-
-    midpoint = (lower + upper) / 2
-    constraint_mid = _normalize_point_vector(
-        stack_constraint_values(constraints, midpoint),
-        size=int(stack_constraint_values(constraints, midpoint).reshape(-1).numel()),
-        dtype=dtype,
-        device=device,
-    )
-    num_constraints = constraint_mid.numel()
-    if num_constraints == 0:
-        return _attempt_unconstrained_newton_box(
-            lower,
-            upper,
-            grad_fn=grad_fn,
-            hessian_fn=hessian_fn,
-        )
-
-    grad_mid = _normalize_point_vector(
-        _call_point_function(grad_fn, midpoint),
-        size=dim,
-        dtype=dtype,
-        device=device,
-    )
-    hessian_mid = _normalize_point_matrix(
-        _call_point_function(hessian_fn, midpoint),
-        rows=dim,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    )
-    jacobian_mid = _normalize_point_matrix(
-        _call_point_function(constraint_jacobian_fn, midpoint),
-        rows=num_constraints,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    )
-    constraint_hessian_mid = _normalize_point_matrix(
-        _call_point_function(constraint_hessian_fn, midpoint),
-        rows=num_constraints * dim,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    ).reshape(num_constraints, dim, dim)
-
-    active_mask = constraint_mid >= -1e-6
-    lambda_mid = _estimate_multiplier_midpoint(grad_mid, jacobian_mid, active_mask)
-    slack_mid = torch.clamp(-constraint_mid, min=1e-6)
-
-    constraint_box = _evaluate_box_constraints(constraints, lower, upper)
-    jacobian_box = _normalize_interval_matrix(
-        _call_box_function(constraint_jacobian_fn, lower, upper),
-        rows=num_constraints,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    )
-    hessian_box = _normalize_interval_matrix(
-        _call_box_function(hessian_fn, lower, upper),
-        rows=dim,
-        cols=dim,
-        dtype=dtype,
-        device=device,
-    )
-    constraint_hessian_box = _normalize_interval_tensor_shape(
-        _call_box_function(constraint_hessian_fn, lower, upper),
-        shape=(num_constraints, dim, dim),
-        dtype=dtype,
-        device=device,
-    )
-    if not bool(torch.isfinite(jacobian_box.lower).all() and torch.isfinite(jacobian_box.upper).all()):
-        stats["reason"] = "nonfinite_interval_derivatives"
-        return -1, stats
-
-    lambda_upper = torch.maximum(2.0 * lambda_mid + 1.0, torch.ones_like(lambda_mid))
-    slack_upper = torch.maximum(
-        torch.maximum(torch.clamp(-constraint_box.lower, min=0.0), 2.0 * slack_mid),
-        torch.ones_like(slack_mid),
-    )
-
-    residual_mid, jacobian_mid_kkt = _build_kkt_point_system(
-        midpoint,
-        lambda_mid,
-        slack_mid,
-        grad_mid=grad_mid,
-        hessian_mid=hessian_mid,
-        constraint_mid=constraint_mid,
-        jacobian_mid=jacobian_mid,
-        constraint_hessian_mid=constraint_hessian_mid,
-    )
-    try:
-        preconditioner = torch.linalg.inv(jacobian_mid_kkt)
-    except RuntimeError:
-        stats["reason"] = "singular_midpoint_system"
-        return -1, stats
-
-    kkt_box = _build_kkt_interval_jacobian(
-        lower,
-        upper,
-        torch.zeros_like(lambda_mid),
-        lambda_upper,
-        torch.zeros_like(slack_mid),
-        slack_upper,
-        hessian_interval=hessian_box,
-        jacobian_interval=jacobian_box,
-        constraint_hessian_interval=constraint_hessian_box,
-    )
-    if not bool(torch.isfinite(kkt_box.lower).all() and torch.isfinite(kkt_box.upper).all()):
-        stats["reason"] = "nonfinite_interval_derivatives"
-        return -1, stats
-
-    augmented_midpoint = torch.cat((midpoint, lambda_mid, slack_mid), dim=0)
-    augmented_lower = torch.cat(
-        (lower, torch.zeros_like(lambda_mid), torch.zeros_like(slack_mid)),
-        dim=0,
-    )
-    augmented_upper = torch.cat((upper, lambda_upper, slack_upper), dim=0)
-
-    preconditioned_jacobian = _real_matmul_interval_matrix(preconditioner, kkt_box)
-    identity = torch.eye(augmented_midpoint.numel(), dtype=dtype, device=device)
-    correction_matrix = IntervalTensor(
-        identity - preconditioned_jacobian.upper,
-        identity - preconditioned_jacobian.lower,
-    )
-    shifted_box = _interval_matrix_vector_product(
-        correction_matrix,
-        augmented_lower - augmented_midpoint,
-        augmented_upper - augmented_midpoint,
-    )
-    center = augmented_midpoint - preconditioner @ residual_mid
-    krawczyk_lower = center + shifted_box.lower
-    krawczyk_upper = center + shifted_box.upper
-    contracted_lower, contracted_upper, feasible = _interval_intersection(
-        augmented_lower,
-        augmented_upper,
-        krawczyk_lower,
-        krawczyk_upper,
-    )
-    if not feasible:
-        heuristic_candidate, heuristic_ok = _heuristic_kkt_candidate(center)
-        if heuristic_ok:
-            stats["status"] = "success"
-            stats["reason"] = "heuristic_kkt_newton"
-            stats["kkt_consistent"] = True
-            return heuristic_candidate, stats
-        stats["reason"] = "krawczyk_empty_intersection"
-        return -1, stats
-
-    if bool(torch.allclose(contracted_lower, augmented_lower) and torch.allclose(contracted_upper, augmented_upper)):
-        heuristic_candidate, heuristic_ok = _heuristic_kkt_candidate(center)
-        if heuristic_ok:
-            stats["status"] = "success"
-            stats["reason"] = "heuristic_kkt_newton"
-            stats["kkt_consistent"] = True
-            return heuristic_candidate, stats
-        stats["reason"] = "krawczyk_noncontraction"
-        return -1, stats
-
-    hs_lower, hs_upper, hs_feasible = _hansen_sengupta_refine(
-        augmented_midpoint,
-        contracted_lower,
-        contracted_upper,
-        preconditioned_jacobian,
-        -preconditioner @ residual_mid,
-    )
-    if hs_feasible:
-        contracted_lower, contracted_upper, _ = _interval_intersection(
-            contracted_lower,
-            contracted_upper,
-            hs_lower,
-            hs_upper,
-        )
-
-    candidate = (contracted_lower[:dim] + contracted_upper[:dim]) / 2
-    candidate_lambda = (contracted_lower[dim: dim + num_constraints] + contracted_upper[dim: dim + num_constraints]) / 2
-    candidate_slack = (contracted_lower[dim + num_constraints:] + contracted_upper[dim + num_constraints:]) / 2
-    candidate_constraints = _normalize_point_vector(
-        stack_constraint_values(constraints, candidate),
-        size=num_constraints,
-        dtype=dtype,
-        device=device,
-    )
-    stats["status"] = "success"
-    stats["reason"] = "success"
-    stats["certified_unique"] = bool(
-        torch.all(krawczyk_lower > augmented_lower) and torch.all(krawczyk_upper < augmented_upper)
-    )
-    stats["kkt_consistent"] = bool(
-        torch.all(candidate_lambda >= -1e-8)
-        and torch.all(candidate_slack >= -1e-8)
-        and torch.max(torch.abs(candidate_constraints + candidate_slack)).item() <= 1e-5
-    )
-    return candidate, stats
 
 
 def _point_feasibility_mask_batch(
@@ -4228,8 +3208,16 @@ def compute_compiled_mc_lower_bounds(
     *,
     mc_artifacts: CompiledMcCormickProgram | None = None,
     integer_indices: Sequence[int] | torch.Tensor | None = None,
+    incumbent: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute compiled batched McCormick lower bounds for one objective."""
+    """Compute compiled batched McCormick lower bounds for one objective.
+
+    When ``incumbent`` is provided (shape ``(dim,)``), it is used as a second
+    McCormick anchor alongside the box midpoint.  Two anchors produce two
+    families of affine cutting planes; the per-box lower bound is the max over
+    both, tightening the relaxation whenever the incumbent is close to the
+    true minimum in a given box.
+    """
     if len(lower) == 0:
         return torch.empty((0,), dtype=lower.dtype, device=lower.device)
 
@@ -4256,10 +3244,21 @@ def compute_compiled_mc_lower_bounds(
             program.unsupported_reason or "Compiled McCormick program is unsupported."
         )
 
+    # Build anchor tensor: midpoint only, or midpoint + incumbent when available.
+    # The incumbent must be clamped to each box — it may lie outside a child box,
+    # but clamping keeps the cut valid (it is no longer tight but still a lower bound).
+    anchor: torch.Tensor | None = None
+    if incumbent is not None:
+        mid = (lower + upper) / 2                                          # (B, dim)
+        inc = incumbent.to(dtype=lower.dtype, device=lower.device)
+        inc_clamped = torch.clamp(inc.unsqueeze(0), min=lower, max=upper)  # (B, dim)
+        anchor = torch.stack([mid, inc_clamped], dim=1)                    # (B, 2, dim)
+
     bundle = evaluate_compiled_mccormick_cuts(
         program,
         lower,
         upper,
+        anchor=anchor,
     )
     fallback = bundle.interval_lower.unsqueeze(1).expand_as(bundle.candidate_lower)
     safe_candidate = _sanitize_mc_candidate_bounds(
@@ -4280,6 +3279,7 @@ def compute_mc_lower_bounds(
     mc_backend: str = "auto",
     integer_indices: Sequence[int] | torch.Tensor | None = None,
     mc_stats: dict[str, Any] | None = None,
+    incumbent: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute scalar certified McCormick lower bounds with compiled fallback logic."""
     backend = mc_backend.lower()
@@ -4298,6 +3298,7 @@ def compute_mc_lower_bounds(
                 interval_cost,
                 mc_artifacts=mc_artifacts,
                 integer_indices=integer_indices,
+                incumbent=incumbent,
             )
         except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
             elapsed = time.perf_counter() - start
@@ -4368,7 +3369,11 @@ def build_lower_bound_fn(
 
         compiled_artifacts = mc_artifacts
 
-        def lower_bound_fn(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+        def lower_bound_fn(
+            lower: torch.Tensor,
+            upper: torch.Tensor,
+            incumbent: torch.Tensor | None = None,
+        ) -> torch.Tensor:
             nonlocal compiled_artifacts
             if (
                 compiled_artifacts is None
@@ -4393,6 +3398,7 @@ def build_lower_bound_fn(
                 mc_backend=mc_backend,
                 integer_indices=integer_indices,
                 mc_stats=mc_stats,
+                incumbent=incumbent,
             )
             runtime = getattr(interval_cost, "calphad_runtime", None)
             if runtime is not None and mc_stats is not None:
@@ -4479,35 +3485,7 @@ def select_local_min_candidate(
             catch_feasible=catch_feasible,
         )
 
-    local_best = -1
-    best_val = torch.tensor(float("inf"), dtype=selected_lower.dtype, device=selected_lower.device)
-    feasible_chunks: list[torch.Tensor] = []
-    for idx in range(len(selected_lower)):
-        candidate_bounds = IntervalTensor(selected_lower[idx], selected_upper[idx])
-        candidate = optim(
-            interval_cost,
-            lambda x: stack_constraint_values(constraints, x),
-            candidate_bounds,
-        )
-        if isinstance(candidate, int):
-            continue
-        if point_is_feasible(candidate, constraints, max_constraint_violation):
-            if catch_feasible:
-                feasible_chunks.append(candidate.detach().reshape(1, -1).cpu())
-            cand_val = interval_cost(candidate)
-            if cand_val < best_val:
-                best_val = cand_val
-                local_best = candidate
-    if catch_feasible:
-        if feasible_chunks:
-            captured_feasible = torch.cat(feasible_chunks, dim=0)
-        else:
-            captured_feasible = torch.empty(
-                (0, selected_lower.shape[1]),
-                dtype=selected_lower.dtype,
-            )
-        return local_best, captured_feasible
-    return local_best
+    raise ValueError(f"Unknown optimizer_rule: {optimizer_rule!r}. Valid choices are 'points' and 'newton'.")
 
 
 def get_convergence_checker(epsilon: float):
@@ -4515,14 +3493,13 @@ def get_convergence_checker(epsilon: float):
     epsilon = float(epsilon)
 
     def check_convergence(current_gub, current_lb, current_lower, current_upper):
-        finite_gap = bool((torch.isfinite(current_gub) & torch.isfinite(current_lb)).item())
+        finite_gap = (torch.isfinite(current_gub) & torch.isfinite(current_lb)).item()
         if finite_gap:
             scale = torch.maximum(torch.abs(current_gub), torch.ones_like(current_gub))
-            gap_converged = bool(torch.abs(current_gub - current_lb) / scale < epsilon)
+            gap_converged = (torch.abs(current_gub - current_lb) / scale < epsilon).item()
         else:
             gap_converged = False
-        #width_converged = convergence_width(current_lower, current_upper, epsilon)
-        return gap_converged #or width_converged
+        return gap_converged
 
     return check_convergence
 
