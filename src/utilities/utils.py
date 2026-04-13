@@ -1042,6 +1042,98 @@ def _propagate_pass(
     return new_lower, new_upper, new_feasible
 
 
+def _propagate_bilinear_pass(
+    lower: torch.Tensor,     # (B, D)
+    upper: torch.Tensor,     # (B, D)
+    bilinear_terms: list,    # list of (i, j, coeff, rhs_lo, rhs_hi) tuples
+    tol: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tighten box bounds using bilinear equality constraints.
+
+    For each bilinear term ``coeff * x[i] * x[j] ≈ rhs`` (where rhs is the
+    target contribution), derive hyperbolic bounds::
+
+        x[j] ∈ [rhs_lo / (coeff * x[i]_hi), rhs_hi / (coeff * x[i]_lo)]
+
+    and intersect with the current bounds.  This is fully vectorized over the
+    box batch (B,) and runs entirely on GPU with no Python-loop over boxes.
+
+    Parameters
+    ----------
+    bilinear_terms
+        Each entry is ``(i, j, coeff, rhs_lo, rhs_hi)`` where the constraint
+        is ``coeff * x[i] * x[j] ∈ [rhs_lo, rhs_hi]``.  Both *i→j* and *j→i*
+        directions are tightened.
+    """
+    if not bilinear_terms or lower.shape[0] == 0:
+        return lower, upper
+
+    lo = lower.clone()
+    hi = upper.clone()
+    eps = tol
+
+    for idx_a, idx_b, coeff, rhs_lo, rhs_hi in bilinear_terms:
+        # Tighten x[idx_b] from x[idx_a] bounds.
+        # coeff * x[a] * x[b] ∈ [rhs_lo, rhs_hi]
+        # → x[b] ∈ [rhs_lo, rhs_hi] / (coeff * x[a])
+        # Safe only when coeff * x[a] is bounded away from zero.
+        a_lo = lo[:, idx_a]  # (B,)
+        a_hi = hi[:, idx_a]  # (B,)
+        ca_lo = coeff * a_lo
+        ca_hi = coeff * a_hi
+
+        # Only tighten when the denominator interval doesn't contain zero.
+        if coeff > 0:
+            safe = a_lo > eps  # (B,) — all boxes where x[a] is strictly positive
+        else:
+            safe = a_hi < -eps
+
+        # For safe boxes: x[b] ∈ [rhs_lo / ca_hi, rhs_hi / ca_lo]
+        # (Note: dividing by the UPPER bound of the denominator gives the
+        # LOWER bound of the quotient, and vice versa, when denom > 0.)
+        safe_ca_lo = torch.where(safe, ca_lo, torch.ones_like(ca_lo))
+        safe_ca_hi = torch.where(safe, ca_hi, torch.ones_like(ca_hi))
+
+        if coeff > 0:
+            b_lo_cand = rhs_lo / safe_ca_hi  # (B,)
+            b_hi_cand = rhs_hi / safe_ca_lo  # (B,)
+        else:
+            b_lo_cand = rhs_hi / safe_ca_hi
+            b_hi_cand = rhs_lo / safe_ca_lo
+
+        # Apply only to safe boxes; leave others unchanged.
+        lo[:, idx_b] = torch.where(safe, torch.maximum(lo[:, idx_b], b_lo_cand), lo[:, idx_b])
+        hi[:, idx_b] = torch.where(safe, torch.minimum(hi[:, idx_b], b_hi_cand), hi[:, idx_b])
+
+        # Symmetric: tighten x[idx_a] from x[idx_b] bounds.
+        b_lo = lo[:, idx_b]
+        b_hi = hi[:, idx_b]
+        cb_lo = coeff * b_lo
+        cb_hi = coeff * b_hi
+
+        if coeff > 0:
+            safe2 = b_lo > eps
+        else:
+            safe2 = b_hi < -eps
+
+        safe_cb_lo = torch.where(safe2, cb_lo, torch.ones_like(cb_lo))
+        safe_cb_hi = torch.where(safe2, cb_hi, torch.ones_like(cb_hi))
+
+        if coeff > 0:
+            a_lo_cand = rhs_lo / safe_cb_hi
+            a_hi_cand = rhs_hi / safe_cb_lo
+        else:
+            a_lo_cand = rhs_hi / safe_cb_hi
+            a_hi_cand = rhs_lo / safe_cb_lo
+
+        lo[:, idx_a] = torch.where(safe2, torch.maximum(lo[:, idx_a], a_lo_cand), lo[:, idx_a])
+        hi[:, idx_a] = torch.where(safe2, torch.minimum(hi[:, idx_a], a_hi_cand), hi[:, idx_a])
+
+    # Repair any inversions from floating-point rounding.
+    lo = torch.minimum(lo, hi)
+    return lo, hi
+
+
 def _maybe_squeeze_box_batch(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1282,6 +1374,17 @@ def propagate_constraint_boxes(
         feas_tol=feas_tol,
         constraint_chunk_size=constraint_chunk_size,
     )
+
+    # Bilinear (hyperbolic) constraint propagation: tighten bounds using the
+    # structure of bilinear mass-balance constraints (n_k * y_k ≈ target).
+    # The affine pass above cannot exploit the product structure; this pass
+    # derives x_j ∈ [rhs / x_i_hi, rhs / x_i_lo] from the hyperbolic
+    # relationship, tightening both variables in each bilinear term.
+    bilinear_terms = getattr(constraints, "bilinear_terms", None)
+    if bilinear_terms and tightened_lower.shape[0] > 0:
+        tightened_lower, tightened_upper = _propagate_bilinear_pass(
+            tightened_lower, tightened_upper, bilinear_terms, tol=feas_tol,
+        )
 
     # McCormick infeasibility filter: catches non-affine constraints (e.g. bilinear
     # mass-balance) that the affine pass above cannot reach.  For each per-constraint

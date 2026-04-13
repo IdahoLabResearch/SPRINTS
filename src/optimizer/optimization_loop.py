@@ -49,6 +49,7 @@ def optimize(
     return_lower_bound: bool = False,
     max_iterations: int = 5000,
     initial_gub: float = float("inf"),
+    initial_incumbent: torch.Tensor | None = None,
 ):
     """Run the branch-and-bound search on the reduced Gibbs minimization problem."""
     check_convergence = get_convergence_checker(epsilon)
@@ -140,6 +141,37 @@ def optimize(
 
     C = lower_bound_fn(A, B)
 
+    # Warm-start: if an incumbent point is provided (e.g., projected from a
+    # prior sub-problem), evaluate it and use as the initial GUB if it is
+    # feasible and improves on initial_gub.  This MUST happen before initial
+    # fathoming so the tighter GUB enables more boxes to be fathomed.
+    if initial_incumbent is not None:
+        inc = initial_incumbent.to(dtype=X.lower.dtype, device=device)
+        inc = torch.clamp(inc, min=X.lower, max=X.upper)
+        # Check feasibility before accepting as incumbent.
+        if constraints is not None:
+            cv = stack_constraint_values(constraints, inc)
+            _tol = torch.as_tensor(
+                max_constraint_violation, dtype=inc.dtype, device=device,
+            )
+            inc_feasible = torch.all(cv <= _tol)
+        else:
+            inc_feasible = torch.tensor(True, device=device)
+        if inc_feasible:
+            inc_value = interval_cost(inc)
+            if inc_value < gub:
+                gub = inc_value
+
+    # Fathom initial boxes whose lower bound exceeds the (possibly
+    # warm-started) GUB.  Without this, the first B&B iteration would
+    # wastefully evaluate the full pipeline before discovering the boxes
+    # are suboptimal.
+    if len(C) > 0 and torch.isfinite(gub):
+        initial_keep = C <= gub
+        A = A[initial_keep]
+        B = B[initial_keep]
+        C = C[initial_keep]
+
     if len(C) == 0:
         # Every initial box was pruned — the feasible region is at most a
         # single point (the domain midpoint).  Evaluate it and return
@@ -158,7 +190,14 @@ def optimize(
         return midpoint, value
 
     converged = False
-    current_place = ((A[0] + B[0]) / 2) if len(A) > 0 else (X.lower + X.upper) / 2
+    # Use the warm-started incumbent as the initial point if available.
+    if initial_incumbent is not None and torch.isfinite(gub):
+        current_place = torch.clamp(
+            initial_incumbent.to(dtype=X.lower.dtype, device=device),
+            min=X.lower, max=X.upper,
+        )
+    else:
+        current_place = ((A[0] + B[0]) / 2) if len(A) > 0 else (X.lower + X.upper) / 2
     current_lb = C.min()
     captured_feasible_points: list[torch.Tensor] = []
     its = 0

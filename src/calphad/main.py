@@ -60,7 +60,7 @@ MAX_ITERATIONS = 5000
 # GPU saturation targets — parameters are scaled per sub-problem so that
 # every iteration produces at least TARGET_BOXES_PER_ITER boxes through
 # the McCormick / lower-bound pipeline, regardless of dimensionality.
-TARGET_BOXES_PER_ITER = 4000
+TARGET_BOXES_PER_ITER = 10000
 TARGET_INITIAL_BOXES = 2000
 TARGET_SAMPLE_POINTS = 200_000
 NPOINTS_PER_BOX = 100
@@ -516,6 +516,70 @@ def _reconstruct_full_point(
     return full
 
 
+def _extract_bilinear_terms(
+    constraint_exprs,
+    constraint_source_names,
+    reduced_symbols,
+    target_value: float = 0.4,
+    tol: float = 5e-11,
+):
+    """Extract bilinear product metadata from mass-balance constraint expressions.
+
+    For a mass-balance constraint of the form
+    ``sum_k coeff_k * x_{i_k} * x_{j_k} = target`` (expressed as two
+    inequalities with tolerance), identify each bilinear term and return
+    metadata for hyperbolic constraint propagation.
+
+    Returns a list of ``(idx_a, idx_b, coeff, rhs_lo, rhs_hi)`` tuples where
+    each bilinear product ``coeff * x[idx_a] * x[idx_b]`` is constrained to
+    lie in ``[rhs_lo, rhs_hi]`` via the mass-balance equality.
+    """
+    # Find mass-balance constraint pairs (c_expr <= 0 and -c_expr <= 0).
+    mb_indices = [
+        i for i, name in enumerate(constraint_source_names)
+        if "mass_balance" in name
+    ]
+    if len(mb_indices) < 2:
+        return []
+
+    # Use the first mass-balance expression: sum_k a_k*x_i*x_j - target - tol <= 0
+    # The positive version gives the equality form.
+    expr = constraint_exprs[mb_indices[0]]
+    sym_set = {s: i for i, s in enumerate(reduced_symbols)}
+
+    # Decompose into bilinear terms.  Each term in the sum is either:
+    # - coeff * sym_a * sym_b  (bilinear product)
+    # - coeff * sym_a          (linear term)
+    # - constant               (the -target part)
+    bilinear_terms = []
+    for term in sp.Add.make_args(expr):
+        # Look for products of exactly two symbols.
+        free = term.free_symbols
+        if len(free) != 2:
+            continue
+        syms = list(free)
+        if syms[0] not in sym_set or syms[1] not in sym_set:
+            continue
+        # Extract the coefficient: term / (sym_a * sym_b).
+        product = syms[0] * syms[1]
+        coeff_expr = sp.simplify(term / product)
+        if not coeff_expr.free_symbols:
+            coeff = float(coeff_expr)
+            if coeff <= 0:
+                continue  # Only positive bilinear terms (n_k * y_k > 0 in CALPHAD)
+            idx_a = sym_set[syms[0]]
+            idx_b = sym_set[syms[1]]
+            # Each bilinear term's contribution is in [0, coeff*1*1] for
+            # non-negative variables.  The full constraint says the SUM
+            # equals target (within tolerance), so each term is in
+            # [0, target + tol] as a conservative bound.
+            rhs_lo = 0.0
+            rhs_hi = target_value + tol
+            bilinear_terms.append((idx_a, idx_b, coeff, rhs_lo, rhs_hi))
+
+    return bilinear_terms
+
+
 def _build_sub_calphad_runtime(problem, sp_symbols, sub_dict, present_phases, absent_phases):
     """Build a per-sub-problem calphad_runtime dict with reduced-dimension evaluators.
 
@@ -858,7 +922,7 @@ def _adaptive_params(free_dims: int) -> dict:
     }
 
 
-def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_override=None, artifacts_override=None):
+def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_override=None, artifacts_override=None, initial_incumbent=None):
     """Run one optimize() call with the given domain and return the result.
 
     ``constraints_override`` allows per-sub-problem constraint bundles (e.g.,
@@ -913,6 +977,7 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
         return_lower_bound=True,
         max_iterations=MAX_ITERATIONS,
         initial_gub=initial_gub,
+        initial_incumbent=initial_incumbent,
     )
 
 
@@ -1080,6 +1145,18 @@ def main():
                             pass
                 sub_constraints = _augmented_constraints
 
+        # 3b. Extract bilinear term metadata for hyperbolic propagation.
+        bilinear_terms = _extract_bilinear_terms(
+            sub_constraint_exprs,
+            list(getattr(sub_constraints, "constraint_source_names", ())),
+            reduced_symbols,
+            target_value=float(X_TARGET.get("CR", 0.4)),
+            tol=CONSTRAINT_EPS,
+        )
+        sub_constraints.bilinear_terms = bilinear_terms
+        if bilinear_terms:
+            print(f"  bilinear terms for hyperbolic propagation: {len(bilinear_terms)}")
+
         # 4. Compile all per-sub-problem artifacts in reduced dimensions.
         sub_artifacts = _build_sub_artifacts(
             problem, reduced_expr, reduced_symbols,
@@ -1156,10 +1233,20 @@ def main():
                 sp_feasible = midpoint.unsqueeze(0)
             print(f"  domain is a single point — skipping B&B (objective={float(sp_value):.6g})")
         else:
+            # Warm-start: project best known full-dim incumbent into this
+            # sub-problem's reduced space for tighter initial McCormick cuts.
+            projected_incumbent = None
+            if best_result is not None:
+                best_full_point = best_result[0]
+                projected_incumbent = best_full_point[
+                    torch.tensor(reduced_to_full, dtype=torch.long, device=device)
+                ]
+
             result = _run_optimize(
                 setup, args, sub_domain,
                 initial_gub=running_gub,
                 artifacts_override=sub_artifacts,
+                initial_incumbent=projected_incumbent,
             )
             if args.catch_feasible:
                 sp_point_reduced, sp_value, sp_lb, sp_feasible = result
