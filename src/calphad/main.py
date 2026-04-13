@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 
 import torch
@@ -31,29 +32,29 @@ else:
 DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
-PHASES = ["FCC_A1", "BCC_A2",]
+PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
 X_TARGET = {"CR": 0.2}
 
 T = 800.0
 P = 1.0
 N_TOTAL = 1.0
 
-CONSTRAINT_EPS = 5e-9
+CONSTRAINT_EPS = 5e-11
 PHASE_RULE_MODE = "generic_hard"
 COMPOSITION_HULL_MODE = "binary_attainable"
 OBJECTIVE_RELAXATION_MODE = "off"
 OPTIMIZER_RULE = "points"
-EPSILON = 1e-4
-MAX_CONSTRAINT_VIOLATION = 5e-9
-SPLIT_DIMENSIONS = 7
-SPLIT_POINTS = 1
-TOP_K_BOXES = 25000
-NPOINTS = 10
+EPSILON = 1e-3
+MAX_CONSTRAINT_VIOLATION = 5e-11
+SPLIT_DIMENSIONS = 1
+SPLIT_POINTS = 2
+TOP_K_BOXES = 500
+NPOINTS = 100
 BOUND_METHOD = "mccormick"
 MC_BACKEND = "compiled"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-INITIAL_SPLIT_POINTS = 8
+INITIAL_SPLIT_POINTS = 4
 MAX_ITERATIONS = 5000
 
 
@@ -370,28 +371,198 @@ def parse_args():
     return parser.parse_args()
 
 
-def _build_subdomain_with_fixed_phase(domain: IntervalTensor, fixed_phase_idx: int) -> IntervalTensor:
-    """Return a copy of ``domain`` with one phase-amount variable fixed to 0.
+def _get_phase_var_indices(
+    symbol_order: list[str], phases: list[str]
+) -> dict[str, list[int]]:
+    """Return per-phase lists of indices into the reduced decision vector.
 
-    Fixing ``n_phase = 0`` creates a sub-problem that covers the Gibbs
-    phase-rule sub-space where that phase is absent.  Together the three
-    sub-domains (one per phase) tile the full feasible region.
+    Variable names follow the convention ``n(PHASE)`` for phase amounts and
+    ``PHASE...SPECIES`` for site fractions (after pycalphad sanitization), so
+    the phase name always appears as a substring.  Every index is assigned to
+    the first matching phase.
+    """
+    phase_var_indices: dict[str, list[int]] = {ph: [] for ph in phases}
+    for i, name in enumerate(symbol_order):
+        for ph in phases:
+            if ph in name:
+                phase_var_indices[ph].append(i)
+                break
+    return phase_var_indices
+
+
+def _get_phase_amount_indices(
+    symbol_order: list[str],
+    phases: list[str],
+    phase_var_indices: dict[str, list[int]],
+) -> dict[str, int | None]:
+    """Return the decision-vector index of n(PHASE), or None if eliminated.
+
+    The total-amount constraint ``sum(n_k) = N`` allows one phase amount to be
+    expressed as a function of the others and eliminated from the free variable
+    vector.  When that happens there is no direct index to pin.
+    """
+    result: dict[str, int | None] = {}
+    for ph in phases:
+        found = None
+        for idx in phase_var_indices.get(ph, []):
+            if symbol_order[idx] == f"n({ph})":
+                found = idx
+                break
+        result[ph] = found
+    return result
+
+
+def _build_subdomain_with_absent_phases(
+    domain: IntervalTensor,
+    present_phases: list[str],
+    absent_phases: list[str],
+    phase_var_indices: dict[str, list[int]],
+    phase_amount_indices: dict[str, int | None],
+) -> IntervalTensor:
+    """Return a copy of ``domain`` with all absent-phase variables fixed to 0.
+
+    Additionally, for single-phase sub-problems the present phase amount is
+    fixed to 1 (since N_TOTAL = 1 and all other phases are absent).  This
+    lets the constraint propagation immediately tighten the site fractions via
+    the mass-balance constraint, often reducing the problem to a single point.
+
+    The Gibbs objective is ``G = sum_k n_k * G_k(y_k)``.  When ``n_k = 0``
+    the ``y_k`` site fractions are irrelevant — pinning them to 0 removes
+    those dimensions from the B&B search without affecting correctness.
     """
     lo = domain.lower.clone()
     hi = domain.upper.clone()
-    lo[fixed_phase_idx] = 0.0
-    hi[fixed_phase_idx] = 0.0
+    for ph in absent_phases:
+        for idx in phase_var_indices.get(ph, []):
+            lo[idx] = 0.0
+            hi[idx] = 0.0
+    # Single-phase: with N_TOTAL = 1 and all other phases absent, the present
+    # phase holds all the material, so n_present = 1.
+    if len(present_phases) == 1:
+        ph = present_phases[0]
+        idx = phase_amount_indices.get(ph)
+        if idx is not None:
+            lo[idx] = 1.0
+            hi[idx] = 1.0
     return IntervalTensor(lo, hi)
 
 
-def _run_optimize(setup, args, domain, initial_gub=float("inf")):
-    """Run one optimize() call with the given domain and return the result."""
+def _build_subproblem_constraints(
+    base_constraints,
+    present_phases: list[str],
+    absent_phases: list[str],
+    phase_amount_indices: dict[str, int | None],
+    n_vars: int,
+    device: torch.device,
+    dtype: torch.dtype,
+):
+    """Return a constraint bundle patched for this specific sub-problem.
+
+    For two-phase sub-problems where an absent phase amount was symbolically
+    eliminated (e.g. n_SIGMA = 1 - n_FCC - n_BCC is not a free variable),
+    pinning the absent phase's site fractions to 0 does not by itself enforce
+    n_absent = 0.  This function adds the linear constraint
+
+        sum(n_k  for k in present_phases) >= 1
+
+    in the form  ``-sum(n_k) + 1 <= 0``, both to the affine propagation
+    matrices (so constraint propagation tightens the domain immediately) and
+    to the constraint callable (so feasibility checks are correct).
+
+    For all other sub-problems the base bundle is returned unchanged.
+    """
+    # Collect free-variable indices for present phase amounts.
+    present_amount_idxs: list[int] = [
+        idx
+        for ph in present_phases
+        if (idx := phase_amount_indices.get(ph)) is not None
+    ]
+
+    # The extra constraint is only needed when at least one absent phase has
+    # no free amount variable (it was eliminated) AND we have present amounts
+    # that we can constrain.
+    needs_extra = (
+        present_amount_idxs
+        and any(phase_amount_indices.get(ph) is None for ph in absent_phases)
+    )
+    if not needs_extra:
+        return base_constraints
+
+    # --- Affine patch ---
+    # Constraint row: a[k] = -1 for each present amount index, b = 1
+    # Interpretation: -sum(n_k) + 1 <= 0  →  sum(n_k) >= 1
+    new_row = torch.zeros(1, n_vars, dtype=dtype, device=device)
+    for idx in present_amount_idxs:
+        new_row[0, idx] = -1.0
+    new_bias = torch.ones(1, dtype=dtype, device=device)
+
+    # --- Callable wrapper ---
+    # x shape: (n_vars, n_points) in point-eval contexts; (n_vars,) for single points.
+    _base = base_constraints
+    _idxs = present_amount_idxs
+
+    def _augmented_constraints(x):
+        base_val = _base(x)
+        # extra = 1 - sum(x[k]) for k in present amount indices
+        extra_val = torch.ones(1, dtype=x.dtype, device=x.device)
+        for k in _idxs:
+            xk = x[k]
+            extra_val = extra_val - (xk.reshape(1) if x.ndim == 1 else xk.unsqueeze(0))
+        if x.ndim > 1:
+            extra_val = extra_val.reshape(1, -1)
+        return torch.cat([base_val, extra_val], dim=0)
+
+    # Copy all attributes used by the optimizer from the base bundle.
+    for attr in (
+        "constraint_exprs",
+        "constraint_symbols",
+        "constraint_source_names",
+        "phase_rule_rows",
+        "pairwise_rows",
+        "other_constraint_rows",
+        "raw_eval",
+        "pruning_backend",
+    ):
+        val = getattr(base_constraints, attr, None)
+        if val is not None:
+            setattr(_augmented_constraints, attr, val)
+
+    old_a = getattr(base_constraints, "affine_a", None)
+    old_b = getattr(base_constraints, "affine_b", None)
+    if old_a is not None and old_b is not None:
+        _augmented_constraints.affine_a = torch.cat(
+            [old_a.to(device=device, dtype=dtype), new_row], dim=0
+        )
+        _augmented_constraints.affine_b = torch.cat(
+            [old_b.to(device=device, dtype=dtype), new_bias], dim=0
+        )
+
+    return _augmented_constraints
+
+
+def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_override=None):
+    """Run one optimize() call with the given domain and return the result.
+
+    ``constraints_override`` allows per-sub-problem constraint bundles (e.g.,
+    augmented with the ``sum(n_k) >= 1`` row for two-phase sub-problems where
+    one phase amount was eliminated from the free variable vector).
+
+    ``split_dimensions`` is set to the number of free (non-fixed) variables in
+    the domain so that ``split_boxes_multidim`` never branches on zero-width
+    dimensions (which would produce duplicate boxes and balloon the frontier).
+    """
+    constraints = constraints_override if constraints_override is not None else setup["constraints"]
+    # Count dimensions where the sub-domain has strictly positive width.
+    # Fixed variables (lower == upper) contribute zero width and must not be
+    # selected by topk; using the active count prevents exponential box bloat.
+    free_dim_count = int((domain.upper - domain.lower).gt(0).sum().item())
+    active_split_dims = max(1, free_dim_count)
     return optimize(
         X=domain,
         sp_symbols=setup["sp_symbols"],
         sp_function=setup["sp_function"],
         interval_cost=setup["interval_cost"],
-        constraints=setup["constraints"],
+        constraints=constraints,
         constraint_map=setup["constraint_map"],
         grad_fn=setup["grad_fn"],
         hessian_fn=setup["hessian_fn"],
@@ -401,7 +572,7 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf")):
         optimizer_rule=args.optimizer_rule,
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
-        split_dimensions=SPLIT_DIMENSIONS,
+        split_dimensions=active_split_dims,
         split_points=SPLIT_POINTS,
         initial_split_points=INITIAL_SPLIT_POINTS,
         initial_split_strategy=args.initial_split_strategy,
@@ -420,11 +591,22 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf")):
 def main():
     """Execute the configured optimization run and print the final solution.
 
-    The problem is decomposed into ``len(PHASES)`` sub-problems via the
-    Gibbs phase rule: for a binary system at fixed T, P at most 2 phases
-    can coexist, so each sub-problem fixes one phase amount to 0.  Sub-
-    problems are solved sequentially and the best incumbent GUB is shared
-    between them to enable early pruning in later sub-problems.
+    The Gibbs phase rule for a binary at fixed T, P allows at most 2 phases to
+    coexist.  The problem is therefore decomposed into 6 sub-problems that
+    together tile the full feasible region:
+
+      Single-phase (3): each sub-problem has exactly one phase present.  All
+        variables of the other two phases are fixed to 0, giving the smallest
+        possible search space (~2 free variables for FCC/BCC, a few more for
+        SIGMA).  These are solved first to get a tight global upper bound (GUB)
+        quickly.
+
+      Two-phase (3): each sub-problem has exactly one phase absent.  Its phase
+        amount AND all its site-fraction variables are fixed to 0, reducing the
+        effective dimension relative to the unconstrained problem.
+
+    Sub-problems are solved sequentially; the best incumbent GUB is shared so
+    that later sub-problems benefit from aggressive early pruning.
     """
     configure_runtime()
     args = parse_args()
@@ -433,22 +615,113 @@ def main():
     setup = build_problem_setup(args.tdb_path)
     setup_elapsed = time.perf_counter() - setup_start
 
-    # Phase-rule sub-domain decomposition: fix one phase amount to 0 per sub-problem.
-    num_phases = len(PHASES)
-    sub_domains = [
-        _build_subdomain_with_fixed_phase(setup["domain"], k)
-        for k in range(num_phases)
-    ]
+    symbol_order = setup["symbol_order"]
+    phase_var_indices = _get_phase_var_indices(symbol_order, PHASES)
+    phase_amount_indices = _get_phase_amount_indices(symbol_order, PHASES, phase_var_indices)
+    for ph, idxs in phase_var_indices.items():
+        names = [symbol_order[i] for i in idxs]
+        print(f"[phase vars] {ph}: {names}")
+    for ph, idx in phase_amount_indices.items():
+        status = f"index {idx}" if idx is not None else "eliminated"
+        print(f"[phase amount] n({ph}): {status}")
 
+    # Build the ordered sub-problem schedule using the Gibbs phase rule.
+    # For a binary system at fixed T, P: at most C = len(non-VA components) phases
+    # can coexist.  Sub-problems are enumerated from smallest to largest (fewest
+    # present phases first) so that single-phase runs — the cheapest — produce a
+    # tight GUB before the more expensive multi-phase searches begin.
+    n_components = len([c for c in COMPONENTS if c != "VA"])
+    max_coexisting = min(n_components, len(PHASES))
+    all_subproblems: list[tuple[list[str], list[str]]] = []
+    for n_present in range(1, max_coexisting + 1):
+        for present_combo in combinations(PHASES, n_present):
+            present_phases = list(present_combo)
+            absent_phases = [ph for ph in PHASES if ph not in present_combo]
+            all_subproblems.append((present_phases, absent_phases))
+    num_subproblems = len(all_subproblems)
+
+    device = setup["domain"].lower.device
+    dtype = setup["domain"].lower.dtype
     best_result = None
     best_value = float("inf")
     best_feasible_points: list = []
     running_gub = float("inf")
 
+    # Print the shared Gibbs energy objective once — it is the same symbolic
+    # expression for all sub-problems (the domain and constraints vary, not G).
+    print("\n" + "=" * 70)
+    print("GIBBS ENERGY OBJECTIVE (shared across all sub-problems):")
+    print("  symbols:", symbol_order)
+    print("  G =", setup["sp_function"])
+    print("=" * 70 + "\n")
+
     optimize_start = time.perf_counter()
-    for k, sub_domain in enumerate(sub_domains):
-        print(f"[sub-problem {k+1}/{num_phases}] fixing phase '{PHASES[k]}' = 0")
-        result = _run_optimize(setup, args, sub_domain, initial_gub=running_gub)
+    for sp_idx, (present_phases, absent_phases) in enumerate(all_subproblems):
+        label = "+".join(present_phases)
+        zeroed = sum(len(phase_var_indices.get(ph, [])) for ph in absent_phases)
+        # For single-phase, the present amount is fixed to 1 (not 0), so
+        # 'zeroed' still reflects the absent-variable count accurately.
+        free = len(symbol_order) - zeroed
+        # Active split dimensions = free vars (non-fixed widths in the domain).
+        # Computed again here for the diagnostic; _run_optimize computes the
+        # same value from the domain it receives.
+        active_split_dims = max(1, free)
+        print(
+            f"[sub-problem {sp_idx+1}/{num_subproblems}] "
+            f"phases={label}  free_vars={free}  zeroed_vars={zeroed}  "
+            f"split_dims={active_split_dims}"
+        )
+        sub_domain = _build_subdomain_with_absent_phases(
+            setup["domain"], present_phases, absent_phases,
+            phase_var_indices, phase_amount_indices,
+        )
+        sub_constraints = _build_subproblem_constraints(
+            setup["constraints"], present_phases, absent_phases,
+            phase_amount_indices, len(symbol_order), device, dtype,
+        )
+
+        # --- Diagnostic: domain bounds ---
+        print(f"  domain bounds ({len(symbol_order)} vars):")
+        for i, name in enumerate(symbol_order):
+            lo_val = sub_domain.lower[i].item()
+            hi_val = sub_domain.upper[i].item()
+            tag = " [FIXED]" if lo_val == hi_val else ""
+            print(f"    [{i}] {name}: [{lo_val:.4g}, {hi_val:.4g}]{tag}")
+
+        # --- Diagnostic: non-affine constraint expressions ---
+        exprs = getattr(sub_constraints, "constraint_exprs", None)
+        if exprs:
+            print(f"  constraint expressions ({len(exprs)} total):")
+            for j, expr in enumerate(exprs):
+                src = (
+                    getattr(sub_constraints, "constraint_source_names", None) or []
+                )
+                name_tag = f"  [{src[j]}]" if j < len(src) else ""
+                print(f"    c[{j}]{name_tag}: {expr} <= 0")
+        else:
+            print("  constraint expressions: none")
+
+        # --- Diagnostic: affine constraint rows (A x + b <= 0) ---
+        aff_a = getattr(sub_constraints, "affine_a", None)
+        aff_b = getattr(sub_constraints, "affine_b", None)
+        if aff_a is not None and aff_b is not None and aff_a.numel() > 0:
+            print(f"  affine constraints ({aff_a.shape[0]} rows, A x + b <= 0):")
+            print(f"    variables: {symbol_order}")
+            for row_idx in range(aff_a.shape[0]):
+                row = aff_a[row_idx].tolist()
+                b_val = aff_b[row_idx].item()
+                # Print only non-zero coefficients for readability
+                nonzero = {symbol_order[k]: f"{v:+.4g}" for k, v in enumerate(row) if v != 0.0}
+                print(f"    row[{row_idx}]: {nonzero}  +  b={b_val:+.4g}  <= 0")
+        else:
+            print("  affine constraints: none")
+        print()
+
+        result = _run_optimize(
+            setup, args, sub_domain,
+            initial_gub=running_gub,
+            constraints_override=sub_constraints,
+        )
         if args.catch_feasible:
             sp_point, sp_value, sp_lb, sp_feasible = result
         else:
@@ -456,7 +729,7 @@ def main():
             sp_feasible = None
 
         sp_value_float = float(sp_value)
-        print(f"[sub-problem {k+1}] objective={sp_value_float:.6g}  lb={float(sp_lb):.6g}")
+        print(f"[sub-problem {sp_idx+1}] objective={sp_value_float:.6g}  lb={float(sp_lb):.6g}")
         if sp_value_float < best_value:
             best_value = sp_value_float
             best_result = result
