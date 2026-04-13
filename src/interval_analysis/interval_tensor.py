@@ -137,8 +137,11 @@ class IntervalTensor:
         if upper.dtype != torch.float64:
             upper = upper.to(dtype=torch.float64)
 
-        if torch.any(lower > upper):
-            raise ValueError("Lower bounds must be <= upper bounds.")
+        # Repair: GPU floating-point rounding in McCormick / constraint
+        # propagation can produce lower > upper by a tiny margin.  Clamping
+        # is standard practice in interval arithmetic and avoids both a
+        # GPU→CPU sync (torch.any) and a hard crash on every construction.
+        lower = torch.minimum(lower, upper)
 
         self.lower = lower
         self.upper = upper

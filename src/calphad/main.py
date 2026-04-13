@@ -33,28 +33,31 @@ DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
-X_TARGET = {"CR": 0.2}
+X_TARGET = {"CR": 0.4}
 
 T = 800.0
 P = 1.0
 N_TOTAL = 1.0
 
 CONSTRAINT_EPS = 5e-11
-PHASE_RULE_MODE = "generic_hard"
+# Phase rule constraints are redundant: the sub-problem decomposition
+# explicitly fixes absent-phase amounts to 0 in the domain, which makes
+# the product constraint n_i * n_j * n_k = 0 trivially satisfied.
+PHASE_RULE_MODE = "off"
 COMPOSITION_HULL_MODE = "binary_attainable"
-OBJECTIVE_RELAXATION_MODE = "off"
+OBJECTIVE_RELAXATION_MODE = "on"
 OPTIMIZER_RULE = "points"
-EPSILON = 1e-3
+EPSILON = 1e-2
 MAX_CONSTRAINT_VIOLATION = 5e-11
 SPLIT_DIMENSIONS = 1
-SPLIT_POINTS = 2
-TOP_K_BOXES = 500
-NPOINTS = 100
+SPLIT_POINTS = 1
+TOP_K_BOXES = 2000
+NPOINTS = 1000
 BOUND_METHOD = "mccormick"
 MC_BACKEND = "compiled"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-INITIAL_SPLIT_POINTS = 4
+INITIAL_SPLIT_POINTS = 5
 MAX_ITERATIONS = 5000
 
 
@@ -513,6 +516,8 @@ def _build_subproblem_constraints(
         return torch.cat([base_val, extra_val], dim=0)
 
     # Copy all attributes used by the optimizer from the base bundle.
+    # constraint_callables carries the compiled per-constraint McCormick programs —
+    # the extra affine row added here is linear and doesn't need one.
     for attr in (
         "constraint_exprs",
         "constraint_symbols",
@@ -522,6 +527,7 @@ def _build_subproblem_constraints(
         "other_constraint_rows",
         "raw_eval",
         "pruning_backend",
+        "constraint_callables",
     ):
         val = getattr(base_constraints, attr, None)
         if val is not None:

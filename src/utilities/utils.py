@@ -938,6 +938,40 @@ def _default_constraint_chunk_size(
 
 
 # ---------------------------------------------------------------------------
+# GPU-side stat accumulators — avoids per-call GPU→CPU syncs
+# ---------------------------------------------------------------------------
+
+def _gpu_acc_add(
+    stats: dict,
+    key: str,
+    value: torch.Tensor,
+    device: torch.device,
+) -> None:
+    """Add *value* to a GPU-resident accumulator in *stats*."""
+    acc = stats.get(key)
+    v = value.to(dtype=torch.long, device=device)
+    stats[key] = v if acc is None else acc + v
+
+
+def flush_gpu_stats(stats: dict) -> None:
+    """Transfer all ``_gpu_*`` accumulators to their CPU counterparts.
+
+    For each key like ``_gpu_phase_rule_pruned``, the accumulated GPU tensor
+    is synced once, added to ``phase_rule_pruned``, and removed from the dict.
+    Call once at the end of the optimization loop.
+    """
+    gpu_keys = [k for k in stats if k.startswith("_gpu_")]
+    if not gpu_keys:
+        return
+    tensors = [stats[k] for k in gpu_keys]
+    cpu_values = torch.stack(tensors).tolist()
+    for key, cpu_val in zip(gpu_keys, cpu_values):
+        target_key = key[len("_gpu_"):]
+        stats[target_key] = stats.get(target_key, 0) + int(cpu_val)
+        del stats[key]
+
+
+# ---------------------------------------------------------------------------
 # Core vectorized propagation
 # ---------------------------------------------------------------------------
 
@@ -998,6 +1032,12 @@ def _propagate_pass(
     new_upper = torch.minimum(upper, tightest_upper)
     new_lower = torch.maximum(lower, tightest_lower)
     new_feasible = new_feasible & (new_lower <= new_upper + tol).all(dim=-1)
+
+    # Repair: GPU floating-point rounding can produce lower > upper by a tiny
+    # margin for boxes that still pass the tolerance check above.  Clamp to
+    # maintain the invariant so downstream IntervalTensor / McCormick code
+    # never sees inverted bounds.
+    new_lower = torch.minimum(new_lower, new_upper)
 
     return new_lower, new_upper, new_feasible
 
@@ -1242,6 +1282,17 @@ def propagate_constraint_boxes(
         feas_tol=feas_tol,
         constraint_chunk_size=constraint_chunk_size,
     )
+
+    # McCormick infeasibility filter: catches non-affine constraints (e.g. bilinear
+    # mass-balance) that the affine pass above cannot reach.  For each per-constraint
+    # compiled callable, compute a McCormick lower bound over every surviving box;
+    # any box whose lower bound exceeds feas_tol is provably infeasible.
+    constraint_callables = getattr(constraints, "constraint_callables", None)
+    if constraint_callables is not None and tightened_lower.shape[0] > 0:
+        for fn_i in constraint_callables:
+            lb_i = compute_compiled_mc_lower_bounds(tightened_lower, tightened_upper, fn_i)
+            feasible &= lb_i <= feas_tol
+
     return _maybe_squeeze_box_batch(
         tightened_lower,
         tightened_upper,
@@ -1297,22 +1348,22 @@ def rule_out_domains(
             phase_rule_keep = torch.all(consts_lower[list(phase_rule_rows)] <= 0, dim=0)
             pruned = keep & ~phase_rule_keep
             if calphad_stats is not None:
-                calphad_stats["phase_rule_pruned"] += int(pruned.sum().item())
+                _gpu_acc_add(calphad_stats, "_gpu_phase_rule_pruned", pruned.sum(), device)
             keep &= phase_rule_keep
 
-        if pairwise_rows and bool(torch.any(keep)):
+        if pairwise_rows:
             pairwise_keep = torch.all(consts_lower[list(pairwise_rows)] <= 0, dim=0)
             pruned = keep & ~pairwise_keep
             if calphad_stats is not None:
-                calphad_stats["pairwise_pruned"] += int(pruned.sum().item())
+                _gpu_acc_add(calphad_stats, "_gpu_pairwise_pruned", pruned.sum(), device)
             keep &= pairwise_keep
 
-        if other_rows and bool(torch.any(keep)):
+        if other_rows:
             keep &= torch.all(consts_lower[list(other_rows)] <= 0, dim=0)
         elif not phase_rule_rows and not pairwise_rows:
             keep &= torch.all(consts_lower <= 0, dim=0)
 
-    if bool(torch.any(keep)) and calphad_runtime is not None:
+    if calphad_runtime is not None:
         composition_hull_mode = calphad_runtime.get("composition_hull_mode", "off")
         if composition_hull_mode != "off":
             surviving_indices = torch.nonzero(keep, as_tuple=False).flatten()
@@ -1323,12 +1374,11 @@ def rule_out_domains(
                 surviving_upper,
                 calphad_runtime,
             )
-            pruned = ~hull_keep
             if calphad_stats is not None:
-                calphad_stats["composition_hull_pruned"] += int(pruned.sum().item())
+                _gpu_acc_add(calphad_stats, "_gpu_composition_hull_pruned", (~hull_keep).sum(), device)
             keep[surviving_indices] = hull_keep
 
-    if grad_fn is not None and mins is not None and maxes is not None and bool(torch.any(keep)):
+    if grad_fn is not None and mins is not None and maxes is not None:
         grad_lower = lower[keep]
         grad_upper = upper[keep]
         grads = _evaluate_pruning_bounds(
@@ -2778,6 +2828,23 @@ def _evaluate_pruning_bounds(
     if not use_mccormick:
         return None
 
+    # Fast compiled path: use the per-constraint compiled McCormick programs when
+    # available.  This avoids creating Python McCormickTensor objects and the
+    # associated GPU→CPU syncs from torch.isnan checks in create_mc_tuple.
+    # Returns IntervalTensor with .lower shape (C, B) matching the affine convention.
+    constraint_callables = getattr(fn, "constraint_callables", None)
+    if constraint_callables is not None and not unpack:
+        lb_parts = []
+        for fn_i in constraint_callables:
+            lb_i = compute_compiled_mc_lower_bounds(lower, upper, fn_i)  # (B,)
+            lb_parts.append(lb_i)
+        lb_stacked = torch.stack(lb_parts, dim=0)  # (C, B)
+        ub_stacked = torch.full_like(lb_stacked, float("inf"))
+        return IntervalTensor(lb_stacked, ub_stacked)
+
+    # Legacy McCormick path: creates Python McCormickTensor objects per call.
+    # Used when no compiled per-constraint callables are present, or when unpack=True
+    # (gradient functions, which are vector-valued and not handled by the compiled path).
     mc_anchor = (lower + upper) / 2
     mc_tuple = create_mc_tuple(lower, upper, mc_anchor)
     raw_eval = getattr(fn, "raw_eval", None)
@@ -2848,7 +2915,6 @@ def feasibility_via_points(
         device=lower.device,
     )
 
-    best_point = None
     best_cost = torch.full((), float("inf"), dtype=lower.dtype, device=lower.device)
     feasible_chunks: list[torch.Tensor] = []
 
@@ -2866,16 +2932,24 @@ def feasibility_via_points(
     if midpoint_values.ndim == 1:
         midpoint_values = midpoint_values.reshape(1, -1)
     midpoint_feasible = torch.all(midpoint_values <= tol, dim=0)
-    # Boolean indexing resolves the output size via one GPU→CPU sync;
-    # a prior any().item() check would add a redundant second sync.
-    feasible_midpoints = midpoint_points[midpoint_feasible]
-    if feasible_midpoints.shape[0] > 0:
-        if catch_feasible:
+
+    # Evaluate cost for ALL midpoints; mask infeasible ones with +inf.
+    # Avoids boolean indexing (GPU→CPU sync) in the common path.
+    midpoint_costs = interval_cost(midpoint_points.T).reshape(-1)
+    _inf = torch.full((), float("inf"), dtype=lower.dtype, device=lower.device)
+    midpoint_costs = torch.where(
+        midpoint_feasible & torch.isfinite(midpoint_costs), midpoint_costs, _inf,
+    )
+    mid_best_idx = midpoint_costs.argmin(dim=0)
+    mid_best_cost = midpoint_costs[mid_best_idx]
+    improved = mid_best_cost < best_cost
+    best_cost = torch.where(improved, mid_best_cost, best_cost)
+    best_point_tensor = midpoint_points[mid_best_idx]
+    if catch_feasible:
+        # Boolean indexing needed only when collecting feasible points.
+        feasible_midpoints = midpoint_points[midpoint_feasible]
+        if feasible_midpoints.shape[0] > 0:
             feasible_chunks.append(feasible_midpoints.detach())
-        feasible_costs = interval_cost(feasible_midpoints.T).reshape(-1)
-        best_idx = int(feasible_costs.argmin().item())
-        best_cost = feasible_costs[best_idx]
-        best_point = feasible_midpoints[best_idx]
 
     bytes_per_element = torch.empty((), dtype=lower.dtype).element_size()
     if sampling_batch_target_bytes is None:
@@ -2903,34 +2977,43 @@ def feasibility_via_points(
         if values.ndim == 1:
             values = values.reshape(1, -1)
         feasible_mask = torch.all(values <= tol, dim=0)
-        # Boolean indexing forces a single GPU→CPU sync to resolve the output
-        # size; a separate feasible_mask.any().item() check would add a second
-        # sync for no benefit.  Instead, rely on the CPU-side shape of the
-        # indexed result to skip the cost evaluation on empty batches.
-        feasible_points = points_flat[feasible_mask]
-        if feasible_points.shape[0] == 0:
-            continue
+
+        # Evaluate cost for ALL sampled points; mask infeasible ones with +inf.
+        # This avoids the boolean indexing GPU→CPU sync in the hot path and the
+        # per-batch (candidate_cost < best_cost).item() comparison.
+        all_costs = interval_cost(points_flat.T).reshape(-1)
+        all_costs = torch.where(
+            feasible_mask & torch.isfinite(all_costs), all_costs, _inf,
+        )
+        batch_best_idx = all_costs.argmin(dim=0)
+        candidate_cost = all_costs[batch_best_idx]
+
+        batch_improved = candidate_cost < best_cost
+        best_cost = torch.where(batch_improved, candidate_cost, best_cost)
+        candidate_point = points_flat[batch_best_idx]
+        best_point_tensor = torch.where(batch_improved, candidate_point, best_point_tensor)
+
         if catch_feasible:
-            feasible_chunks.append(feasible_points.detach())
-        feasible_costs = interval_cost(feasible_points.T).reshape(-1)
-        best_idx = feasible_costs.argmin(dim=0)
-        candidate_cost = feasible_costs[best_idx]
-        if (candidate_cost < best_cost).item():
-            best_cost = candidate_cost
-            best_point = feasible_points[best_idx]
+            # Boolean indexing only needed when collecting feasible points.
+            feasible_points = points_flat[feasible_mask]
+            if feasible_points.shape[0] > 0:
+                feasible_chunks.append(feasible_points.detach())
+
+    # One sync at the end to determine if any feasible point was found.
+    found_feasible = torch.isfinite(best_cost).item()
 
     if catch_feasible:
         if feasible_chunks:
             captured_feasible = torch.cat(feasible_chunks, dim=0)
         else:
             captured_feasible = torch.empty((0, dim), dtype=lower.dtype, device=lower.device)
-        if best_point is None:
+        if not found_feasible:
             return -1, captured_feasible
-        return best_point, captured_feasible
+        return best_point_tensor, captured_feasible
 
-    if best_point is None:
+    if not found_feasible:
         return -1
-    return best_point
+    return best_point_tensor
 
 def evaluate_affine_cut_candidates(
     cut_a: torch.Tensor,
@@ -3332,6 +3415,8 @@ def compute_interval_lower_bounds(
     lower: torch.Tensor,
     upper: torch.Tensor,
     interval_cost: Callable,
+    *,
+    incumbent: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute interval lower bounds over a batch of boxes."""
     if len(lower) == 0:
@@ -3424,15 +3509,17 @@ def build_lower_bound_fn(
                 return base_bounds
 
             improved = relaxed_bounds > base_bounds
-            if runtime is not None:
-                runtime_stats = runtime.get("stats")
-                if runtime_stats is not None:
-                    runtime_stats["objective_relaxation_improved"] += int(
-                        improved.sum().item()
-                    )
+            # Accumulate on GPU; the caller flushes at end of optimization.
+            count = improved.sum().to(torch.long)
+            acc = lower_bound_fn._relaxation_improved_acc
+            if acc is None:
+                lower_bound_fn._relaxation_improved_acc = count
+            else:
+                lower_bound_fn._relaxation_improved_acc = acc + count
             lower_bound_fn.last_relaxation_improved = improved
             return torch.maximum(base_bounds, relaxed_bounds)
 
+        lower_bound_fn._relaxation_improved_acc = None
         lower_bound_fn.mc_stats = mc_stats
         lower_bound_fn.mc_backend = mc_backend
         return lower_bound_fn
@@ -3491,17 +3578,20 @@ def select_local_min_candidate(
 
 
 def get_convergence_checker(epsilon: float):
-    """Return the combined incumbent-gap or box-width convergence predicate."""
+    """Return a convergence predicate that returns a GPU scalar bool tensor.
+
+    The returned callable evaluates the relative-gap convergence criterion
+    entirely on the GPU to avoid CPU syncs.  The caller batches the result
+    with other scalars for a single transfer at the end of the iteration.
+    """
     epsilon = float(epsilon)
 
     def check_convergence(current_gub, current_lb, current_lower, current_upper):
-        finite_gap = (torch.isfinite(current_gub) & torch.isfinite(current_lb)).item()
-        if finite_gap:
-            scale = torch.maximum(torch.abs(current_gub), torch.ones_like(current_gub))
-            gap_converged = (torch.abs(current_gub - current_lb) / scale < epsilon).item()
-        else:
-            gap_converged = False
-        return gap_converged
+        scale = torch.maximum(torch.abs(current_gub), torch.ones_like(current_gub))
+        return (
+            torch.isfinite(current_gub) & torch.isfinite(current_lb)
+            & (torch.abs(current_gub - current_lb) / scale < epsilon)
+        )
 
     return check_convergence
 
@@ -3576,5 +3666,20 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
             or name.startswith("pairwise_structure:")
         )
     )
+
+    # Per-constraint compiled callables for the fast McCormick path.
+    # Each callable fn_i(x) accepts a 1-D tensor x of shape (dim,) and returns
+    # a scalar, matching the calling convention of compute_compiled_mc_lower_bounds.
+    _lambdify_mods = problem._lambdify_modules()
+    _dim = len(symbols)
+    _constraint_callables = []
+    for norm_expr in normalized_exprs:
+        _raw = sp.lambdify(symbols, norm_expr, modules=_lambdify_mods)
+        def _make_constraint_fn(raw_fn, d):
+            def _fn(x):
+                return raw_fn(*[x[j] for j in range(d)])
+            return _fn
+        _constraint_callables.append(_make_constraint_fn(_raw, _dim))
+    constraints.constraint_callables = _constraint_callables
 
     return constraints, constraint_exprs, constraint_map

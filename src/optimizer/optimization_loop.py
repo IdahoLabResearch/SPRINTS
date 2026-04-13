@@ -7,12 +7,13 @@ from utilities.utils import (
     build_constraint_dependency_mask,
     build_domain_pruner,
     build_lower_bound_fn,
+    flush_gpu_stats,
     get_convergence_checker,
-    point_is_feasible,
     propagate_constraint_boxes,
     select_local_min_candidate,
     split_boxes_multidim,
     split_boxes_multidim_golden,
+    stack_constraint_values,
     sympy_grad_lambdas,
     sympy_constraint_hessian_lambdas,
     sympy_constraint_jacobian_lambdas,
@@ -147,9 +148,15 @@ def optimize(
     current_lb = C.min()
     captured_feasible_points: list[torch.Tensor] = []
     its = 0
-    # Cache smear weights: only recompute gradient when the incumbent changes.
-    _last_smear_incumbent: torch.Tensor | None = None
-    _cached_smear_weights: torch.Tensor | None = None
+    # Accumulate fathomed stats as a GPU tensor; sync only at end.
+    _fathomed_acc = torch.tensor(0, dtype=torch.long, device=device)
+    _max_cv_tol = torch.as_tensor(
+        max_constraint_violation, dtype=X.lower.dtype, device=device,
+    )
+    # Track gub finiteness as a Python bool to avoid GPU syncs.
+    # Updated from the convergence sync at the end of each iteration.
+    # One-iteration delay in enabling smear weights is harmless.
+    _gub_is_finite = initial_gub != float("inf")
     while not converged:
         k = min(top_k_boxes, len(C))
 
@@ -180,15 +187,16 @@ def optimize(
         else:
             local_min = local_result
 
-        if not isinstance(local_min, int) and point_is_feasible(
-            local_min,
-            constraints,
-            max_constraint_violation,
-        ):
+        # Incumbent update — entirely on GPU, no CPU sync required.
+        # Evaluate cost and feasibility as tensors; use torch.where to
+        # conditionally update gub and current_place without branching.
+        if not isinstance(local_min, int):
+            cv = stack_constraint_values(constraints, local_min)
+            is_feasible = torch.all(cv <= _max_cv_tol)
             local_value = interval_cost(local_min)
-            if (local_value < gub).item():
-                gub = local_value
-                current_place = local_min
+            improved = is_feasible & (local_value < gub)
+            gub = torch.where(improved, local_value, gub)
+            current_place = torch.where(improved, local_min, current_place)
 
         keep_mask = torch.ones(len(C), dtype=torch.bool, device=C.device)
         keep_mask[selected_indices] = False
@@ -198,21 +206,18 @@ def optimize(
         kept_bounds = C[keep_mask]
 
         # Smear-factor branching: weight dimensions by |∂f/∂x_i| × width_i.
-        # Only recompute the gradient when the incumbent changes — it's the
-        # same point for potentially hundreds of iterations between improvements.
+        # Only active once gub becomes finite (tracked as a Python bool from
+        # the previous iteration's convergence sync — no extra GPU sync).
         smear_weights: torch.Tensor | None = None
-        if grad_fn is not None and torch.isfinite(gub).item():
-            if current_place is not _last_smear_incumbent:
-                try:
-                    with torch.no_grad():
-                        g = grad_fn(*current_place.unbind(0))
-                        if isinstance(g, (list, tuple)):
-                            g = torch.stack([t.reshape(()) for t in g])
-                        _cached_smear_weights = g.abs().detach()
-                except Exception:
-                    _cached_smear_weights = None
-                _last_smear_incumbent = current_place
-            smear_weights = _cached_smear_weights
+        if grad_fn is not None and _gub_is_finite:
+            try:
+                with torch.no_grad():
+                    g = grad_fn(*current_place.unbind(0))
+                    if isinstance(g, (list, tuple)):
+                        g = torch.stack([t.reshape(()) for t in g])
+                    smear_weights = g.abs().detach()
+            except Exception:
+                pass
 
         new_A, new_B = split_boxes(
             selected_lower,
@@ -241,11 +246,13 @@ def optimize(
             pruned_upper = prop_upper[feasible_mask]
 
         if len(pruned_lower) > 0:
-            # Pass the current incumbent as a second McCormick anchor when
-            # one exists.  This tightens per-box lower bounds at no extra
-            # constraint evaluation cost.
-            incumbent_for_lb = current_place if torch.isfinite(gub).item() else None
-            candidate_bounds = lower_bound_fn(pruned_lower, pruned_upper, incumbent=incumbent_for_lb)
+            # Always pass the incumbent as a second McCormick anchor — it is
+            # clamped to each box inside compute_compiled_mc_lower_bounds, so
+            # it is always valid.  Before a feasible point is found it is the
+            # domain midpoint, which still produces a valid (if loose) cut.
+            candidate_bounds = lower_bound_fn(
+                pruned_lower, pruned_upper, incumbent=current_place,
+            )
             if calphad_runtime is not None:
                 calphad_stats = calphad_runtime.get("stats")
                 base_bounds = getattr(lower_bound_fn, "last_base_bounds", None)
@@ -254,12 +261,13 @@ def optimize(
                     calphad_stats is not None
                     and base_bounds is not None
                     and improved_mask is not None
-                    and torch.isfinite(gub).item()
                 ):
-                    fathomed = improved_mask & (base_bounds <= gub) & (candidate_bounds > gub)
-                    calphad_stats["objective_relaxation_fathomed"] += int(
-                        fathomed.sum().item()
+                    gub_finite = torch.isfinite(gub)  # stays on GPU
+                    fathomed = (
+                        gub_finite & improved_mask
+                        & (base_bounds <= gub) & (candidate_bounds > gub)
                     )
+                    _fathomed_acc = _fathomed_acc + fathomed.sum().to(torch.long)
             candidate_keep = candidate_bounds <= gub
             candidate_lower = pruned_lower[candidate_keep]
             candidate_upper = pruned_upper[candidate_keep]
@@ -278,9 +286,35 @@ def optimize(
             B = torch.cat((kept_upper, candidate_upper), dim=0)
             C = torch.cat((kept_bounds, candidate_bounds), dim=0)
         its += 1
-        current_lb = C.min() if len(C) > 0 else gub
-        converged = len(A) == 0 or check_convergence(gub, current_lb, A, B) or its >= max_iterations
-        print(len(A), current_lb.item(), gub.item(), f"[it={its}]")
+
+        # --- Single GPU→CPU sync per iteration for convergence + logging ---
+        if len(A) == 0:
+            current_lb = gub
+            converged = True
+        else:
+            current_lb = C.min()
+            gap_converged = check_convergence(gub, current_lb, A, B)
+            # Batch all scalars into one transfer.
+            _gap_t = torch.as_tensor(gap_converged, dtype=gub.dtype, device=device)
+            _info = torch.stack([current_lb, gub, _gap_t])
+            _info_cpu = _info.tolist()
+            converged = bool(_info_cpu[2]) or its >= max_iterations
+            # Update gub finiteness from the synced values — no extra sync.
+            _gub_is_finite = _gub_is_finite or (_info_cpu[1] != float("inf"))
+            print(len(A), _info_cpu[0], _info_cpu[1], f"[it={its}]")
+
+    # Flush all GPU-resident stat accumulators in one batched sync.
+    if calphad_runtime is not None:
+        calphad_stats = calphad_runtime.get("stats")
+        if calphad_stats is not None:
+            # Inject loop-level accumulators into the dict before flushing.
+            _gpu_acc = calphad_stats.setdefault
+            _gpu_acc("_gpu_objective_relaxation_fathomed", _fathomed_acc)
+            relaxation_acc = getattr(lower_bound_fn, "_relaxation_improved_acc", None)
+            if relaxation_acc is not None:
+                calphad_stats["_gpu_objective_relaxation_improved"] = relaxation_acc
+            flush_gpu_stats(calphad_stats)
+
     value = interval_cost(current_place)
     if catch_feasible:
         if captured_feasible_points:
