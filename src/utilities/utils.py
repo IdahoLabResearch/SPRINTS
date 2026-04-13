@@ -1105,10 +1105,11 @@ def _tighten_affine_boxes_via_propagation(
                 tol,
                 feasible,
             )
-            if not bool(feasible.any().item()):
-                break
-        if not bool(feasible.any().item()):
-            break
+        # Early-exit checks (feasible.any()) are intentionally omitted here.
+        # They would force GPU→CPU synchronisations on every chunk/outer iteration.
+        # _propagate_pass correctly propagates the infeasible state through its
+        # feasibility mask, so running extra passes on fully-infeasible batches
+        # is harmless and avoids the sync overhead.
 
     return _maybe_squeeze_box_batch(
         cur_lower,
@@ -1170,30 +1171,19 @@ def tighten_linear_boxes_via_lp(
             feas_tol=feas_tol,
             constraint_chunk_size=objective_chunk_size,
         )
-        if not bool(next_feasible.all().item()):
-            return _maybe_squeeze_box_batch(
-                next_lower,
-                next_upper,
-                next_feasible,
-                squeeze_batch=squeeze_batch,
-            )
-
-        lower_converged = torch.all(torch.abs(next_lower - cur_lower) <= bound_tol)
-        upper_converged = torch.all(torch.abs(next_upper - cur_upper) <= bound_tol)
         cur_lower = next_lower
         cur_upper = next_upper
         feasible = next_feasible
-        if bool((lower_converged & upper_converged).item()):
-            return _maybe_squeeze_box_batch(
-                cur_lower,
-                cur_upper,
-                feasible,
-                squeeze_batch=squeeze_batch,
-            )
+        # Infeasibility and convergence early-exits are intentionally omitted.
+        # Both required GPU→CPU synchronisations on every outer iteration.
+        # Infeasible boxes stay infeasible across subsequent passes (mask is
+        # monotonically decreasing), so running extra passes is harmless.
+        # For the typical max_iters=2 CALPHAD call this changes nothing in
+        # practice while eliminating 2 syncs per propagate_constraint_boxes call.
 
     return _maybe_squeeze_box_batch(
-        lower_t,
-        upper_t,
+        cur_lower,
+        cur_upper,
         feasible,
         squeeze_batch=squeeze_batch,
     )
@@ -2840,10 +2830,17 @@ def feasibility_via_points(
     if samples_per_domain < 1:
         raise ValueError(f"npoints must be >= 1, got {npoints}")
 
+    # Determine whether any dimensions are integer-valued before moving the mask
+    # to the target device, so we can avoid a GPU→CPU sync in the common case
+    # where no integer variables are present (integer_mask is None or all-False).
+    _has_integers: bool
     if integer_mask is None:
         integer_mask = torch.zeros((dim,), dtype=torch.bool, device=lower.device)
+        _has_integers = False
     else:
         integer_mask = integer_mask.to(device=lower.device, dtype=torch.bool)
+        # Only pay the GPU→CPU sync cost when the caller actually provided a mask.
+        _has_integers = bool(integer_mask.any().item())
 
     tol = torch.as_tensor(
         max_constraint_violation,
@@ -2856,7 +2853,7 @@ def feasibility_via_points(
     feasible_chunks: list[torch.Tensor] = []
 
     midpoint_points = (lower + upper) / 2.0
-    if bool(integer_mask.any().item()):
+    if _has_integers:
         int_idx = torch.nonzero(integer_mask, as_tuple=False).flatten()
         midpoint_points[:, int_idx] = torch.round(midpoint_points[:, int_idx])
         midpoint_points[:, int_idx] = torch.minimum(
@@ -2869,14 +2866,16 @@ def feasibility_via_points(
     if midpoint_values.ndim == 1:
         midpoint_values = midpoint_values.reshape(1, -1)
     midpoint_feasible = torch.all(midpoint_values <= tol, dim=0)
-    if bool(midpoint_feasible.any().item()):
-        feasible_points = midpoint_points[midpoint_feasible]
+    # Boolean indexing resolves the output size via one GPU→CPU sync;
+    # a prior any().item() check would add a redundant second sync.
+    feasible_midpoints = midpoint_points[midpoint_feasible]
+    if feasible_midpoints.shape[0] > 0:
         if catch_feasible:
-            feasible_chunks.append(feasible_points.detach())
-        feasible_costs = interval_cost(feasible_points.T).reshape(-1)
+            feasible_chunks.append(feasible_midpoints.detach())
+        feasible_costs = interval_cost(feasible_midpoints.T).reshape(-1)
         best_idx = int(feasible_costs.argmin().item())
         best_cost = feasible_costs[best_idx]
-        best_point = feasible_points[best_idx]
+        best_point = feasible_midpoints[best_idx]
 
     bytes_per_element = torch.empty((), dtype=lower.dtype).element_size()
     if sampling_batch_target_bytes is None:
@@ -2904,16 +2903,19 @@ def feasibility_via_points(
         if values.ndim == 1:
             values = values.reshape(1, -1)
         feasible_mask = torch.all(values <= tol, dim=0)
-        if not feasible_mask.any().item():
-            continue
-
+        # Boolean indexing forces a single GPU→CPU sync to resolve the output
+        # size; a separate feasible_mask.any().item() check would add a second
+        # sync for no benefit.  Instead, rely on the CPU-side shape of the
+        # indexed result to skip the cost evaluation on empty batches.
         feasible_points = points_flat[feasible_mask]
+        if feasible_points.shape[0] == 0:
+            continue
         if catch_feasible:
             feasible_chunks.append(feasible_points.detach())
         feasible_costs = interval_cost(feasible_points.T).reshape(-1)
         best_idx = feasible_costs.argmin(dim=0)
         candidate_cost = feasible_costs[best_idx]
-        if bool(candidate_cost < best_cost):
+        if (candidate_cost < best_cost).item():
             best_cost = candidate_cost
             best_point = feasible_points[best_idx]
 
