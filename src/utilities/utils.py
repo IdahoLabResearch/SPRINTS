@@ -1543,7 +1543,8 @@ def split_boxes_multidim(
 
     sub_lower = lower.repeat_interleave(num_children, dim=0)
     sub_upper = upper.repeat_interleave(num_children, dim=0)
-    repeated_codes = split_codes.repeat(num_boxes, 1)
+    repeated_codes = split_codes.to(dtype=lower.dtype).repeat(num_boxes, 1)
+    row_idx = torch.arange(sub_lower.shape[0], device=lower.device)
 
     for rank in range(k):
         dim_idx = split_dims[:, rank]
@@ -1551,8 +1552,7 @@ def split_boxes_multidim(
         split_l = lower.gather(1, dim_idx.unsqueeze(1)).repeat_interleave(num_children, dim=0).squeeze(1)
         split_u = upper.gather(1, dim_idx.unsqueeze(1)).repeat_interleave(num_children, dim=0).squeeze(1)
         segment_width = (split_u - split_l) / segments
-        child_code = repeated_codes[:, rank].to(dtype=lower.dtype)
-        row_idx = torch.arange(sub_lower.shape[0], device=lower.device)
+        child_code = repeated_codes[:, rank]
         sub_lower[row_idx, repeated_dim_idx] = split_l + child_code * segment_width
         sub_upper[row_idx, repeated_dim_idx] = split_l + (child_code + 1.0) * segment_width
 
@@ -1604,6 +1604,7 @@ def split_boxes_multidim_golden(
     sub_lower = lower.repeat_interleave(num_children, dim=0)
     sub_upper = upper.repeat_interleave(num_children, dim=0)
     repeated_codes = split_codes.repeat(num_boxes, 1)
+    row_idx = torch.arange(sub_lower.shape[0], device=lower.device)
 
     for rank in range(k):
         dim_idx = split_dims[:, rank]
@@ -1612,7 +1613,6 @@ def split_boxes_multidim_golden(
         split_u = upper.gather(1, dim_idx.unsqueeze(1)).repeat_interleave(num_children, dim=0).squeeze(1)
         cut = split_l + tau * (split_u - split_l)
         child_code = repeated_codes[:, rank].to(dtype=torch.long)
-        row_idx = torch.arange(sub_lower.shape[0], device=lower.device)
         sub_lower[row_idx, repeated_dim_idx] = torch.where(child_code == 0, split_l, cut)
         sub_upper[row_idx, repeated_dim_idx] = torch.where(child_code == 0, cut, split_u)
 

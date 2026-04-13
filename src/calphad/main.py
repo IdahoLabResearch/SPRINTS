@@ -49,16 +49,20 @@ OBJECTIVE_RELAXATION_MODE = "on"
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-2
 MAX_CONSTRAINT_VIOLATION = 5e-11
-SPLIT_DIMENSIONS = 1
 SPLIT_POINTS = 1
-TOP_K_BOXES = 2000
-NPOINTS = 1000
 BOUND_METHOD = "mccormick"
 MC_BACKEND = "compiled"
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-INITIAL_SPLIT_POINTS = 5
 MAX_ITERATIONS = 5000
+
+# GPU saturation targets — parameters are scaled per sub-problem so that
+# every iteration produces at least TARGET_BOXES_PER_ITER boxes through
+# the McCormick / lower-bound pipeline, regardless of dimensionality.
+TARGET_BOXES_PER_ITER = 4000
+TARGET_INITIAL_BOXES = 2000
+TARGET_SAMPLE_POINTS = 200_000
+NPOINTS_PER_BOX = 100
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -546,6 +550,41 @@ def _build_subproblem_constraints(
     return _augmented_constraints
 
 
+def _adaptive_params(free_dims: int) -> dict:
+    """Compute per-sub-problem B&B parameters that saturate the GPU.
+
+    The goal: every iteration should push at least ``TARGET_BOXES_PER_ITER``
+    boxes through the McCormick / lower-bound pipeline.  With ``f`` free
+    dimensions and ``s`` split points, each selected box produces
+    ``(s+1)^f`` children.  We scale ``top_k``, ``initial_split_points``,
+    and ``npoints`` so that low-dimensional problems still fill the GPU.
+    """
+    f = max(free_dims, 1)
+    s = SPLIT_POINTS
+
+    # Children per selected box = (s+1)^f
+    children_per_box = (s + 1) ** f
+
+    # top_k: enough selected boxes so that children_per_box * top_k ≈ target
+    top_k = max(1, TARGET_BOXES_PER_ITER // children_per_box)
+
+    # initial_split_points: create ≈ TARGET_INITIAL_BOXES on the root split.
+    # (isp+1)^f ≈ target  →  isp ≈ target^(1/f) - 1
+    isp = max(1, round(TARGET_INITIAL_BOXES ** (1.0 / f)) - 1)
+
+    # npoints: scale so that top_k * npoints ≈ TARGET_SAMPLE_POINTS
+    npoints = max(1, TARGET_SAMPLE_POINTS // max(top_k, 1))
+    # Also respect a per-box floor so sparse problems get enough samples.
+    npoints = max(npoints, NPOINTS_PER_BOX)
+
+    return {
+        "top_k_boxes": top_k,
+        "initial_split_points": isp,
+        "npoints": npoints,
+        "split_points": s,
+    }
+
+
 def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_override=None):
     """Run one optimize() call with the given domain and return the result.
 
@@ -563,6 +602,7 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
     # selected by topk; using the active count prevents exponential box bloat.
     free_dim_count = int((domain.upper - domain.lower).gt(0).sum().item())
     active_split_dims = max(1, free_dim_count)
+    params = _adaptive_params(free_dim_count)
     return optimize(
         X=domain,
         sp_symbols=setup["sp_symbols"],
@@ -579,12 +619,12 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
         split_dimensions=active_split_dims,
-        split_points=SPLIT_POINTS,
-        initial_split_points=INITIAL_SPLIT_POINTS,
+        split_points=params["split_points"],
+        initial_split_points=params["initial_split_points"],
         initial_split_strategy=args.initial_split_strategy,
         split_strategy=args.split_strategy,
-        top_k_boxes=TOP_K_BOXES,
-        npoints=NPOINTS,
+        top_k_boxes=params["top_k_boxes"],
+        npoints=params["npoints"],
         bound_method=args.bound_method,
         mc_backend=MC_BACKEND,
         catch_feasible=args.catch_feasible,
@@ -672,10 +712,16 @@ def main():
         # Computed again here for the diagnostic; _run_optimize computes the
         # same value from the domain it receives.
         active_split_dims = max(1, free)
+        params = _adaptive_params(free)
+        children_per_box = (params["split_points"] + 1) ** free
         print(
             f"[sub-problem {sp_idx+1}/{num_subproblems}] "
             f"phases={label}  free_vars={free}  zeroed_vars={zeroed}  "
-            f"split_dims={active_split_dims}"
+            f"split_dims={active_split_dims}  "
+            f"top_k={params['top_k_boxes']}  "
+            f"isp={params['initial_split_points']}  "
+            f"npoints={params['npoints']}  "
+            f"children/box={children_per_box}"
         )
         sub_domain = _build_subdomain_with_absent_phases(
             setup["domain"], present_phases, absent_phases,
