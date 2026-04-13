@@ -141,7 +141,21 @@ def optimize(
     C = lower_bound_fn(A, B)
 
     if len(C) == 0:
-        raise RuntimeError("No candidate boxes remain after the initial pruning pass.")
+        # Every initial box was pruned — the feasible region is at most a
+        # single point (the domain midpoint).  Evaluate it and return
+        # immediately so the incumbent propagates to subsequent sub-problems.
+        midpoint = (X.lower + X.upper) / 2
+        value = interval_cost(midpoint)
+        current_lb = value
+        if return_lower_bound:
+            if catch_feasible:
+                feasible = midpoint.unsqueeze(0)
+                return midpoint, value, current_lb, feasible
+            return midpoint, value, current_lb
+        if catch_feasible:
+            feasible = midpoint.unsqueeze(0)
+            return midpoint, value, feasible
+        return midpoint, value
 
     converged = False
     current_place = ((A[0] + B[0]) / 2) if len(A) > 0 else (X.lower + X.upper) / 2

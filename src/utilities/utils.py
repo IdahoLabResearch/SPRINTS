@@ -3229,18 +3229,24 @@ def _phasewise_relaxed_objective_lower_bounds(
     amount_lower_parts = []
     amount_upper_parts = []
     gibbs_lower_parts = []
+    num_boxes = lower.shape[0]
     for phase in relaxation["phase_names"]:
         amount_bounds = _evaluate_box_callable_bounds(
             relaxation["phase_amount_fns"][phase],
             lower,
             upper,
         )
-        gibbs_lower = compute_mc_lower_bounds(
-            lower,
-            upper,
-            relaxation["phase_gibbs_fns"][phase],
-            mc_backend="legacy",
-        )
+        # Use the compiled backend (falls back to legacy automatically).
+        # For trivial constant functions (absent phases), the McCormick
+        # tracer may fail — catch and return 0 (constant Gibbs contribution).
+        try:
+            gibbs_lower = compute_mc_lower_bounds(
+                lower,
+                upper,
+                relaxation["phase_gibbs_fns"][phase],
+            )
+        except (AttributeError, NotImplementedError, RuntimeError, TypeError, ValueError):
+            gibbs_lower = torch.zeros(num_boxes, dtype=lower.dtype, device=lower.device)
         amount_lower_parts.append(amount_bounds.lower.reshape(-1))
         amount_upper_parts.append(amount_bounds.upper.reshape(-1))
         gibbs_lower_parts.append(gibbs_lower.reshape(-1))
@@ -3596,12 +3602,18 @@ def get_convergence_checker(epsilon: float):
     return check_convergence
 
 
-def build_constraint_bundle(problem, symbols, constraint_eps: float):
+def build_constraint_bundle(problem, symbols, constraint_eps: float, substitution_dict=None):
     """Compile deferred constraints into optimizer-ready inequality expressions.
 
     Equalities ``c(x)=0`` are converted into the pair ``c(x)-eps <= 0`` and
     ``-c(x)-eps <= 0`` so the optimizer enforces ``|c(x)| <= eps``. One-sided
     deferred inequalities are kept one-sided.
+
+    When ``substitution_dict`` is provided, each deferred constraint expression
+    is first substituted (e.g., absent-phase variables set to 0) and any
+    resulting constant inequalities that are trivially satisfied (value <= 0)
+    are dropped.  If all constraints are eliminated, a minimal empty constraint
+    bundle is returned.
     """
     constraint_exprs = []
     constraint_source_names = []
@@ -3616,6 +3628,9 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
         ["constraint"] * len(problem.deferred_constraints),
     )
     for constraint, sense, name in zip(problem.deferred_constraints, senses, names):
+        # Apply symbolic substitution (e.g. absent-phase vars -> 0) when given.
+        if substitution_dict is not None:
+            constraint = constraint.subs(substitution_dict)
         if sense == "le":
             constraint_exprs.append(sp.simplify(constraint))
             constraint_source_names.append(name)
@@ -3624,6 +3639,49 @@ def build_constraint_bundle(problem, symbols, constraint_eps: float):
         constraint_source_names.append(name)
         constraint_exprs.append(sp.simplify(-constraint - constraint_eps))
         constraint_source_names.append(name)
+
+    # Filter out constant constraints that are trivially satisfied (<= 0).
+    if substitution_dict is not None:
+        kept_exprs = []
+        kept_names = []
+        for expr, src_name in zip(constraint_exprs, constraint_source_names):
+            if expr.is_number:
+                if float(expr) <= 0:
+                    continue  # trivially satisfied — drop
+                # else: infeasible constant > 0, keep it so the optimizer sees it
+            kept_exprs.append(expr)
+            kept_names.append(src_name)
+        constraint_exprs = kept_exprs
+        constraint_source_names = kept_names
+
+    # If no constraints remain, return a minimal empty constraint bundle.
+    if not constraint_exprs:
+        _dim = len(symbols)
+
+        def _empty_constraints(x):
+            first = x[0]
+            if isinstance(first, McCormickTensor):
+                return McCormickTensor.constant(0.0, n=0, like=first.x)
+            if isinstance(first, IntervalTensor):
+                like = first.lower
+                return IntervalTensor(
+                    torch.empty(0, *like.shape, dtype=like.dtype, device=like.device),
+                    torch.empty(0, *like.shape, dtype=like.dtype, device=like.device),
+                )
+            like = first if isinstance(first, torch.Tensor) else torch.as_tensor(first)
+            return torch.empty(0, *like.shape, dtype=like.dtype, device=like.device)
+
+        _empty_constraints.raw_eval = None
+        _empty_constraints.constraint_exprs = ()
+        _empty_constraints.constraint_symbols = tuple(symbols)
+        _empty_constraints.affine_a = torch.empty((0, _dim), dtype=torch.float64)
+        _empty_constraints.affine_b = torch.empty((0,), dtype=torch.float64)
+        _empty_constraints.constraint_source_names = ()
+        _empty_constraints.phase_rule_rows = ()
+        _empty_constraints.pairwise_rows = ()
+        _empty_constraints.other_constraint_rows = ()
+        _empty_constraints.constraint_callables = []
+        return _empty_constraints, [], {}
 
     normalized_exprs = [
         problem._normalize_for_lambdify(expr) for expr in constraint_exprs

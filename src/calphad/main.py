@@ -8,6 +8,7 @@ from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
 
+import sympy as sp
 import torch
 
 if __package__ in (None, ""):
@@ -419,6 +420,278 @@ def _get_phase_amount_indices(
     return result
 
 
+def _substitute_absent_phases(
+    sp_function,
+    sp_symbols,
+    symbol_order,
+    present_phases,
+    absent_phases,
+    phase_var_indices,
+    phase_amount_indices,
+):
+    """Build a substitution dict and reduce the symbolic expression for a sub-problem.
+
+    Absent-phase variables are set to 0 (both phase amounts and site fractions).
+    For single-phase sub-problems the present phase amount is set to 1
+    (since N_TOTAL = 1 and all other phases are absent).
+
+    Returns
+    -------
+    reduced_expr : sp.Expr
+        The Gibbs expression with substitutions applied (NOT simplified).
+    reduced_symbols : list[sp.Symbol]
+        The surviving free symbols, preserving the original order.
+    reduced_to_full : list[int]
+        ``reduced_to_full[i]`` is the index in the full symbol vector of the
+        *i*-th reduced symbol.
+    fixed_values : dict[int, float]
+        ``fixed_values[full_idx]`` = constant value for each eliminated variable.
+    sub_dict : dict[sp.Symbol, sp.Expr]
+        The raw substitution dict (for reuse on constraint expressions).
+    """
+    sub_dict = {}
+    fixed_values = {}
+
+    # Absent phases: all variables -> 0
+    for ph in absent_phases:
+        for idx in phase_var_indices.get(ph, []):
+            sym = sp_symbols[idx]
+            sub_dict[sym] = sp.Integer(0)
+            fixed_values[idx] = 0.0
+
+    # Single-phase: present amount -> 1
+    if len(present_phases) == 1:
+        ph = present_phases[0]
+        idx = phase_amount_indices.get(ph)
+        if idx is not None:
+            sym = sp_symbols[idx]
+            sub_dict[sym] = sp.Integer(1)
+            fixed_values[idx] = 1.0
+
+    # Apply substitution — do NOT call .simplify() (it is slow and unnecessary).
+    reduced_expr = sp_function.subs(sub_dict)
+
+    # Build reduced symbol list preserving original order.
+    fixed_indices = set(fixed_values.keys())
+    reduced_symbols = []
+    reduced_to_full = []
+    for i, sym in enumerate(sp_symbols):
+        if i not in fixed_indices:
+            reduced_symbols.append(sym)
+            reduced_to_full.append(i)
+
+    return reduced_expr, reduced_symbols, reduced_to_full, fixed_values, sub_dict
+
+
+def _reconstruct_full_point(
+    reduced_point,
+    reduced_to_full,
+    fixed_values,
+    full_dim,
+    device=None,
+    dtype=None,
+):
+    """Map a reduced-dimension solution point back to the full decision vector.
+
+    Parameters
+    ----------
+    reduced_point : torch.Tensor
+        1-D tensor of shape ``(reduced_dim,)``.
+    reduced_to_full : list[int]
+        Mapping from reduced dimension index to full dimension index.
+    fixed_values : dict[int, float]
+        Constant values for each eliminated dimension.
+    full_dim : int
+        Number of variables in the full (unreduced) problem.
+    """
+    if device is None:
+        device = reduced_point.device
+    if dtype is None:
+        dtype = reduced_point.dtype
+    full = torch.zeros(full_dim, device=device, dtype=dtype)
+    for r_idx, f_idx in enumerate(reduced_to_full):
+        full[f_idx] = reduced_point[r_idx]
+    for f_idx, val in fixed_values.items():
+        full[f_idx] = val
+    return full
+
+
+def _build_sub_calphad_runtime(problem, sp_symbols, sub_dict, present_phases, absent_phases):
+    """Build a per-sub-problem calphad_runtime dict with reduced-dimension evaluators.
+
+    For absent phases, phase_amount and phase_gibbs evaluators return trivial
+    constants (0 for amounts, 0 for Gibbs — the product n_k * G_k is 0 anyway).
+    For present phases, the symbolic expressions are substituted via ``sub_dict``
+    and compiled against the reduced ``sp_symbols``.
+
+    The structure mirrors ``_build_calphad_runtime_template`` exactly.
+    """
+    runtime = {
+        "phase_names": tuple(problem.phases),
+        "composition_hull_mode": COMPOSITION_HULL_MODE,
+        "objective_relaxation_mode": OBJECTIVE_RELAXATION_MODE,
+        "stats": None,
+    }
+
+    def _make_constant_fn(value):
+        """Return a callable that ignores its input and returns a constant.
+
+        The runtime functions are called with ``x`` as a tuple of
+        ``IntervalTensor`` or plain ``torch.Tensor`` objects (one per variable),
+        following the ``_compile_scalar_from_sympy`` calling convention.
+        """
+        _val = float(value)
+        def _fn(x):
+            first = x[0]
+            if isinstance(first, IntervalTensor):
+                t = torch.full_like(first.lower, _val)
+                return IntervalTensor(t, t)
+            if isinstance(first, torch.Tensor):
+                return torch.full_like(first, _val)
+            return torch.tensor(_val)
+        return _fn
+
+    def _compile_sub_expr(expr):
+        """Substitute and compile an expression against the reduced symbols."""
+        sub_expr = expr.subs(sub_dict)
+        return problem._compile_scalar_from_sympy(sub_expr, sp_symbols, normalize=False)
+
+    # --- Composition hull ---
+    hull_metadata = getattr(problem, "composition_hull_metadata", None)
+    if hull_metadata is not None:
+        target_component = hull_metadata.target_component
+        phase_amount_fns = {}
+        phase_component_fns = {}
+        for phase in problem.phases:
+            if phase in absent_phases:
+                phase_amount_fns[phase] = _make_constant_fn(0.0)
+            else:
+                phase_amount_fns[phase] = _compile_sub_expr(
+                    problem.reduced_phase_amount_exprs[phase]
+                )
+        for phase in hull_metadata.phase_names:
+            if phase in absent_phases:
+                phase_component_fns[phase] = _make_constant_fn(0.0)
+            else:
+                phase_component_fns[phase] = _compile_sub_expr(
+                    problem.reduced_phase_component_exprs[phase][target_component]
+                )
+        runtime["composition_hull"] = {
+            "phase_names": hull_metadata.phase_names,
+            "target_component": target_component,
+            "target_value": hull_metadata.target_value,
+            "total_amount": hull_metadata.total_amount,
+            "phase_amount_fns": phase_amount_fns,
+            "phase_component_fns": phase_component_fns,
+        }
+
+    # --- Objective relaxation ---
+    if OBJECTIVE_RELAXATION_MODE != "off":
+        phase_amount_fns_relax = {}
+        phase_gibbs_fns_relax = {}
+        for phase in problem.phases:
+            if phase in absent_phases:
+                phase_amount_fns_relax[phase] = _make_constant_fn(0.0)
+                phase_gibbs_fns_relax[phase] = _make_constant_fn(0.0)
+            else:
+                phase_amount_fns_relax[phase] = _compile_sub_expr(
+                    problem.reduced_phase_amount_exprs[phase]
+                )
+                sub_gibbs = problem.reduced_phase_gibbs_exprs[phase].subs(sub_dict)
+                phase_gibbs_fns_relax[phase] = problem._compile_scalar_from_sympy(
+                    sub_gibbs, sp_symbols,
+                )
+        runtime["objective_relaxation"] = {
+            "phase_names": tuple(problem.phases),
+            "total_amount": float(N_TOTAL),
+            "phase_amount_fns": phase_amount_fns_relax,
+            "phase_gibbs_fns": phase_gibbs_fns_relax,
+        }
+
+    return runtime
+
+
+def _build_sub_artifacts(
+    problem,
+    reduced_expr,
+    reduced_symbols,
+    constraint_exprs,
+    constraint_map,
+    constraints,
+    sub_dict,
+    present_phases,
+    absent_phases,
+    device,
+    dtype,
+):
+    """Compile ALL per-sub-problem artifacts for the reduced-dimension problem.
+
+    Returns a dict containing: interval_cost, grad_fn, hessian_fn,
+    constraint_jacobian_fn, constraint_hessian_fn, constraint_map,
+    constraint_dependency_mask, constraints, calphad_runtime,
+    sp_function, sp_symbols.
+    """
+    # Compile reduced objective.
+    interval_cost = problem._compile_scalar_from_sympy(
+        reduced_expr, reduced_symbols, normalize=False,
+    )
+
+    # Gradient and Hessian of the reduced objective.
+    _, grad_fn = sympy_grad_lambdas(reduced_expr, reduced_symbols)
+    _, hessian_fn = sympy_hessian_lambdas(reduced_expr, reduced_symbols)
+
+    # Constraint Jacobian and Hessian (against the reduced constraint exprs).
+    if constraint_exprs:
+        _, constraint_jacobian_fn = sympy_constraint_jacobian_lambdas(
+            constraint_exprs, reduced_symbols,
+        )
+        _, constraint_hessian_fn = sympy_constraint_hessian_lambdas(
+            constraint_exprs, reduced_symbols,
+        )
+    else:
+        # No constraints — provide trivial callables.
+        def constraint_jacobian_fn(*x):
+            return None
+        def constraint_hessian_fn(*x):
+            return None
+
+    # Constraint dependency mask in reduced dimensions.
+    constraint_dependency_mask = build_constraint_dependency_mask(
+        constraint_map,
+        dim=len(reduced_symbols),
+        num_constraints=len(constraint_exprs),
+        device=device,
+    )
+
+    # Calphad runtime for the reduced sub-problem.
+    calphad_runtime = _build_sub_calphad_runtime(
+        problem, reduced_symbols, sub_dict, present_phases, absent_phases,
+    )
+    calphad_runtime["stats"] = _fresh_calphad_stats()
+
+    # Wire calphad_runtime into constraints and interval_cost.
+    constraints.calphad_runtime = calphad_runtime
+    interval_cost.calphad_runtime = calphad_runtime
+
+    # Set pruning backends.
+    constraints.pruning_backend = "mccormick_only"
+    grad_fn.pruning_backend = "mccormick_only"
+
+    return {
+        "sp_function": reduced_expr,
+        "sp_symbols": reduced_symbols,
+        "interval_cost": interval_cost,
+        "grad_fn": grad_fn,
+        "hessian_fn": hessian_fn,
+        "constraint_jacobian_fn": constraint_jacobian_fn,
+        "constraint_hessian_fn": constraint_hessian_fn,
+        "constraint_map": constraint_map,
+        "constraint_dependency_mask": constraint_dependency_mask,
+        "constraints": constraints,
+        "calphad_runtime": calphad_runtime,
+    }
+
+
 def _build_subdomain_with_absent_phases(
     domain: IntervalTensor,
     present_phases: list[str],
@@ -585,18 +858,27 @@ def _adaptive_params(free_dims: int) -> dict:
     }
 
 
-def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_override=None):
+def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_override=None, artifacts_override=None):
     """Run one optimize() call with the given domain and return the result.
 
     ``constraints_override`` allows per-sub-problem constraint bundles (e.g.,
     augmented with the ``sum(n_k) >= 1`` row for two-phase sub-problems where
     one phase amount was eliminated from the free variable vector).
 
+    ``artifacts_override``, when provided, supplies per-sub-problem compiled
+    artifacts (interval_cost, grad_fn, hessian_fn, etc.) that operate on the
+    reduced-dimension symbol vector.  This is the primary mechanism for the
+    per-sub-problem symbolic substitution path.
+
     ``split_dimensions`` is set to the number of free (non-fixed) variables in
     the domain so that ``split_boxes_multidim`` never branches on zero-width
     dimensions (which would produce duplicate boxes and balloon the frontier).
     """
-    constraints = constraints_override if constraints_override is not None else setup["constraints"]
+    src = artifacts_override if artifacts_override is not None else setup
+    constraints = constraints_override if constraints_override is not None else src.get("constraints", setup["constraints"])
+    # When artifacts_override is provided, prefer its constraints.
+    if artifacts_override is not None and constraints_override is None:
+        constraints = artifacts_override.get("constraints", setup["constraints"])
     # Count dimensions where the sub-domain has strictly positive width.
     # Fixed variables (lower == upper) contribute zero width and must not be
     # selected by topk; using the active count prevents exponential box bloat.
@@ -605,16 +887,16 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
     params = _adaptive_params(free_dim_count)
     return optimize(
         X=domain,
-        sp_symbols=setup["sp_symbols"],
-        sp_function=setup["sp_function"],
-        interval_cost=setup["interval_cost"],
+        sp_symbols=src.get("sp_symbols", setup["sp_symbols"]),
+        sp_function=src.get("sp_function", setup["sp_function"]),
+        interval_cost=src.get("interval_cost", setup["interval_cost"]),
         constraints=constraints,
-        constraint_map=setup["constraint_map"],
-        grad_fn=setup["grad_fn"],
-        hessian_fn=setup["hessian_fn"],
-        constraint_jacobian_fn=setup["constraint_jacobian_fn"],
-        constraint_hessian_fn=setup["constraint_hessian_fn"],
-        constraint_dependency_mask=setup["constraint_dependency_mask"],
+        constraint_map=src.get("constraint_map", setup["constraint_map"]),
+        grad_fn=src.get("grad_fn", setup["grad_fn"]),
+        hessian_fn=src.get("hessian_fn", setup["hessian_fn"]),
+        constraint_jacobian_fn=src.get("constraint_jacobian_fn", setup["constraint_jacobian_fn"]),
+        constraint_hessian_fn=src.get("constraint_hessian_fn", setup["constraint_hessian_fn"]),
+        constraint_dependency_mask=src.get("constraint_dependency_mask", setup["constraint_dependency_mask"]),
         optimizer_rule=args.optimizer_rule,
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
@@ -701,49 +983,141 @@ def main():
     print("  G =", setup["sp_function"])
     print("=" * 70 + "\n")
 
+    full_dim = len(symbol_order)
+    sp_symbols_full = setup["sp_symbols"]
+    sp_function_full = setup["sp_function"]
+    problem = setup["problem"]
+
     optimize_start = time.perf_counter()
     for sp_idx, (present_phases, absent_phases) in enumerate(all_subproblems):
         label = "+".join(present_phases)
-        zeroed = sum(len(phase_var_indices.get(ph, [])) for ph in absent_phases)
-        # For single-phase, the present amount is fixed to 1 (not 0), so
-        # 'zeroed' still reflects the absent-variable count accurately.
-        free = len(symbol_order) - zeroed
-        # Active split dimensions = free vars (non-fixed widths in the domain).
-        # Computed again here for the diagnostic; _run_optimize computes the
-        # same value from the domain it receives.
-        active_split_dims = max(1, free)
-        params = _adaptive_params(free)
-        children_per_box = (params["split_points"] + 1) ** free
+
+        # 1. Symbolic substitution: reduce the expression and symbols.
+        reduced_expr, reduced_symbols, reduced_to_full, fixed_values, sub_dict = (
+            _substitute_absent_phases(
+                sp_function_full, sp_symbols_full, symbol_order,
+                present_phases, absent_phases,
+                phase_var_indices, phase_amount_indices,
+            )
+        )
+        reduced_dim = len(reduced_symbols)
+        reduced_symbol_names = [str(s) for s in reduced_symbols]
+        eliminated = full_dim - reduced_dim
+        params = _adaptive_params(reduced_dim)
+        children_per_box = (params["split_points"] + 1) ** reduced_dim
         print(
             f"[sub-problem {sp_idx+1}/{num_subproblems}] "
-            f"phases={label}  free_vars={free}  zeroed_vars={zeroed}  "
-            f"split_dims={active_split_dims}  "
+            f"phases={label}  reduced_dim={reduced_dim}  eliminated={eliminated}  "
+            f"split_dims={max(1, reduced_dim)}  "
             f"top_k={params['top_k_boxes']}  "
             f"isp={params['initial_split_points']}  "
             f"npoints={params['npoints']}  "
             f"children/box={children_per_box}"
         )
-        sub_domain = _build_subdomain_with_absent_phases(
-            setup["domain"], present_phases, absent_phases,
-            phase_var_indices, phase_amount_indices,
-        )
-        sub_constraints = _build_subproblem_constraints(
-            setup["constraints"], present_phases, absent_phases,
-            phase_amount_indices, len(symbol_order), device, dtype,
+
+        # 2. Build reduced constraint bundle with substitution.
+        sub_constraints, sub_constraint_exprs, sub_constraint_map = (
+            build_constraint_bundle(
+                problem, reduced_symbols, CONSTRAINT_EPS,
+                substitution_dict=sub_dict,
+            )
         )
 
-        # --- Diagnostic: domain bounds ---
-        print(f"  domain bounds ({len(symbol_order)} vars):")
-        for i, name in enumerate(symbol_order):
+        # 3. Handle the extra affine row for two-phase sub-problems where an
+        #    absent phase amount was symbolically eliminated.
+        present_amount_idxs_full = [
+            idx for ph in present_phases
+            if (idx := phase_amount_indices.get(ph)) is not None
+        ]
+        needs_extra_row = (
+            present_amount_idxs_full
+            and any(phase_amount_indices.get(ph) is None for ph in absent_phases)
+        )
+        if needs_extra_row:
+            # Map full-dimension present-amount indices to reduced-dimension indices.
+            full_to_reduced = {f_idx: r_idx for r_idx, f_idx in enumerate(reduced_to_full)}
+            present_amount_idxs_reduced = [
+                full_to_reduced[f_idx]
+                for f_idx in present_amount_idxs_full
+                if f_idx in full_to_reduced
+            ]
+            if present_amount_idxs_reduced:
+                new_row = torch.zeros(1, reduced_dim, dtype=dtype, device=device)
+                for r_idx in present_amount_idxs_reduced:
+                    new_row[0, r_idx] = -1.0
+                new_bias = torch.ones(1, dtype=dtype, device=device)
+                old_a = getattr(sub_constraints, "affine_a", None)
+                old_b = getattr(sub_constraints, "affine_b", None)
+                if old_a is not None and old_b is not None:
+                    sub_constraints.affine_a = torch.cat(
+                        [old_a.to(device=device, dtype=dtype), new_row], dim=0
+                    )
+                    sub_constraints.affine_b = torch.cat(
+                        [old_b.to(device=device, dtype=dtype), new_bias], dim=0
+                    )
+
+                # Wrap the callable so the extra constraint is also evaluated
+                # by point-feasibility checks (not only by affine propagation).
+                _base_fn = sub_constraints
+                _extra_idxs = present_amount_idxs_reduced
+
+                def _augmented_constraints(x, _base=_base_fn, _idxs=_extra_idxs):
+                    base_val = _base(x)
+                    extra = torch.ones(1, dtype=x.dtype, device=x.device)
+                    for k in _idxs:
+                        xk = x[k]
+                        extra = extra - (xk.reshape(1) if x.ndim == 1 else xk.unsqueeze(0))
+                    if x.ndim > 1:
+                        extra = extra.reshape(1, -1)
+                    return torch.cat([base_val, extra], dim=0)
+
+                # Carry all attributes from the base bundle.
+                for attr in dir(_base_fn):
+                    if not attr.startswith("_"):
+                        try:
+                            setattr(_augmented_constraints, attr, getattr(_base_fn, attr))
+                        except (AttributeError, TypeError):
+                            pass
+                sub_constraints = _augmented_constraints
+
+        # 4. Compile all per-sub-problem artifacts in reduced dimensions.
+        sub_artifacts = _build_sub_artifacts(
+            problem, reduced_expr, reduced_symbols,
+            sub_constraint_exprs, sub_constraint_map, sub_constraints,
+            sub_dict, present_phases, absent_phases, device, dtype,
+        )
+
+        # 5. Build reduced-dimension domain (all vars in [0, 1]).
+        sub_domain = IntervalTensor(
+            torch.zeros(reduced_dim, dtype=dtype, device=device),
+            torch.ones(reduced_dim, dtype=dtype, device=device),
+        )
+
+        # Tighten via constraint propagation on the reduced domain.
+        tightened_lower, tightened_upper, feasible = propagate_constraint_boxes(
+            sub_domain.lower, sub_domain.upper, sub_constraints,
+        )
+        if bool(feasible.all().item()):
+            sub_domain = IntervalTensor(tightened_lower, tightened_upper)
+        else:
+            print(f"  WARNING: reduced domain infeasible after tightening, using [0,1]^{reduced_dim}")
+
+        # --- Diagnostic: domain bounds (reduced) ---
+        print(f"  domain bounds ({reduced_dim} reduced vars, {eliminated} eliminated):")
+        for i, name in enumerate(reduced_symbol_names):
             lo_val = sub_domain.lower[i].item()
             hi_val = sub_domain.upper[i].item()
             tag = " [FIXED]" if lo_val == hi_val else ""
             print(f"    [{i}] {name}: [{lo_val:.4g}, {hi_val:.4g}]{tag}")
+        if fixed_values:
+            print(f"  fixed (eliminated) variables:")
+            for f_idx in sorted(fixed_values.keys()):
+                print(f"    [{f_idx}] {symbol_order[f_idx]}: {fixed_values[f_idx]}")
 
         # --- Diagnostic: non-affine constraint expressions ---
         exprs = getattr(sub_constraints, "constraint_exprs", None)
         if exprs:
-            print(f"  constraint expressions ({len(exprs)} total):")
+            print(f"  constraint expressions ({len(exprs)} total, reduced):")
             for j, expr in enumerate(exprs):
                 src = (
                     getattr(sub_constraints, "constraint_source_names", None) or []
@@ -751,43 +1125,75 @@ def main():
                 name_tag = f"  [{src[j]}]" if j < len(src) else ""
                 print(f"    c[{j}]{name_tag}: {expr} <= 0")
         else:
-            print("  constraint expressions: none")
+            print("  constraint expressions: none (all trivially satisfied)")
 
         # --- Diagnostic: affine constraint rows (A x + b <= 0) ---
         aff_a = getattr(sub_constraints, "affine_a", None)
         aff_b = getattr(sub_constraints, "affine_b", None)
         if aff_a is not None and aff_b is not None and aff_a.numel() > 0:
             print(f"  affine constraints ({aff_a.shape[0]} rows, A x + b <= 0):")
-            print(f"    variables: {symbol_order}")
+            print(f"    variables: {reduced_symbol_names}")
             for row_idx in range(aff_a.shape[0]):
                 row = aff_a[row_idx].tolist()
                 b_val = aff_b[row_idx].item()
-                # Print only non-zero coefficients for readability
-                nonzero = {symbol_order[k]: f"{v:+.4g}" for k, v in enumerate(row) if v != 0.0}
+                nonzero = {reduced_symbol_names[k]: f"{v:+.4g}" for k, v in enumerate(row) if v != 0.0}
                 print(f"    row[{row_idx}]: {nonzero}  +  b={b_val:+.4g}  <= 0")
         else:
             print("  affine constraints: none")
         print()
 
-        result = _run_optimize(
-            setup, args, sub_domain,
-            initial_gub=running_gub,
-            constraints_override=sub_constraints,
-        )
-        if args.catch_feasible:
-            sp_point, sp_value, sp_lb, sp_feasible = result
-        else:
-            sp_point, sp_value, sp_lb = result
+        # 6. Solve the reduced sub-problem.
+        # If constraint propagation collapsed the domain to a single point
+        # (all widths ≈ 0), evaluate the objective directly and skip B&B.
+        widths = sub_domain.upper - sub_domain.lower
+        if (widths <= 1e-12).all():
+            midpoint = (sub_domain.lower + sub_domain.upper) / 2
+            sp_value = sub_artifacts["interval_cost"](midpoint)
+            sp_lb = sp_value
+            sp_point_reduced = midpoint
             sp_feasible = None
+            if args.catch_feasible:
+                sp_feasible = midpoint.unsqueeze(0)
+            print(f"  domain is a single point — skipping B&B (objective={float(sp_value):.6g})")
+        else:
+            result = _run_optimize(
+                setup, args, sub_domain,
+                initial_gub=running_gub,
+                artifacts_override=sub_artifacts,
+            )
+            if args.catch_feasible:
+                sp_point_reduced, sp_value, sp_lb, sp_feasible = result
+            else:
+                sp_point_reduced, sp_value, sp_lb = result
+                sp_feasible = None
+
+        # 7. Map solution back to full dimensions.
+        sp_point = _reconstruct_full_point(
+            sp_point_reduced, reduced_to_full, fixed_values,
+            full_dim, device=device, dtype=dtype,
+        )
 
         sp_value_float = float(sp_value)
         print(f"[sub-problem {sp_idx+1}] objective={sp_value_float:.6g}  lb={float(sp_lb):.6g}")
         if sp_value_float < best_value:
             best_value = sp_value_float
-            best_result = result
+            # Store full-dimension result tuple for final reporting.
+            if args.catch_feasible:
+                best_result = (sp_point, sp_value, sp_lb, sp_feasible)
+            else:
+                best_result = (sp_point, sp_value, sp_lb)
             running_gub = sp_value_float
         if sp_feasible is not None and sp_feasible.numel() > 0:
-            best_feasible_points.append(sp_feasible)
+            # Map all feasible points back to full dimensions.
+            full_feasible = torch.zeros(
+                sp_feasible.shape[0], full_dim,
+                device=device, dtype=dtype,
+            )
+            for r_idx, f_idx in enumerate(reduced_to_full):
+                full_feasible[:, f_idx] = sp_feasible[:, r_idx]
+            for f_idx, val in fixed_values.items():
+                full_feasible[:, f_idx] = val
+            best_feasible_points.append(full_feasible)
 
     optimize_elapsed = time.perf_counter() - optimize_start
     total_elapsed = time.perf_counter() - total_start
