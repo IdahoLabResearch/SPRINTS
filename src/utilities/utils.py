@@ -3125,37 +3125,71 @@ def feasibility_via_points(
             if feasible_points.shape[0] > 0:
                 feasible_chunks.append(feasible_points.detach())
 
-    # Gradient-descent polish: from the best sampled point, take a few
-    # projected gradient steps to find a nearby local minimum.  Only
-    # active when constraint projection metadata is available (CALPHAD
-    # mass-balance problems) — the projection keeps iterates feasible.
+    # Batched gradient-descent polish: from multiple feasible starting points,
+    # run projected gradient descent in parallel on GPU.  This is much more
+    # effective than polishing a single point — different start points converge
+    # to different local minima, and the best one becomes the incumbent.
     _proj_rows = getattr(constraints, "projection_rows", None) if constraints is not None else None
     if torch.isfinite(best_cost) and grad_fn is not None and _proj_rows:
-        point = best_point_tensor.clone()
         _lo_ref = lower.min(dim=0).values
         _hi_ref = upper.max(dim=0).values
         _widths = (_hi_ref - _lo_ref).clamp(min=1e-12)
-        lr = 0.05 * _widths
-        for _ in range(10):
+
+        # Collect starting points: the best sampled point + additional random
+        # projected points as diverse starts for multi-start optimization.
+        n_starts = min(64, num_domains)
+        starts = torch.rand(n_starts, dim, dtype=lower.dtype, device=lower.device)
+        starts = starts * _widths + _lo_ref
+        # Project onto constraint hyperplane(s).
+        for a_row, target_val in _proj_rows:
+            residual = starts @ a_row - target_val
+            a_norm_sq = a_row @ a_row
+            if a_norm_sq > 1e-30:
+                starts = starts - (residual / a_norm_sq).unsqueeze(1) * a_row.unsqueeze(0)
+        starts = torch.clamp(starts, min=_lo_ref, max=_hi_ref)
+        # Prepend the best sampled point.
+        starts = torch.cat([best_point_tensor.unsqueeze(0), starts], dim=0)
+
+        # Batched projected gradient descent — all starts updated in parallel.
+        points = starts.clone()
+        lr = 0.05 * _widths.unsqueeze(0)  # (1, dim) broadcasts to (N, dim)
+        for _ in range(20):
             try:
                 with torch.no_grad():
-                    g = grad_fn(*point.unbind(0))
+                    # Evaluate gradient at each point: grad_fn takes scalar args,
+                    # so evaluate on each column via the transpose convention.
+                    g = grad_fn(*points.T.unbind(0))
                     if isinstance(g, (list, tuple)):
-                        g = torch.stack([t.reshape(()) for t in g])
-                    point = point - lr * g
-                    point = torch.clamp(point, min=_lo_ref, max=_hi_ref)
-                    for a_row, target in _proj_rows:
-                        residual = point @ a_row - target
+                        g = torch.stack(g, dim=-1)  # (N, dim)
+                    else:
+                        g = g.T if g.shape[0] == dim else g
+                    points = points - lr * g
+                    points = torch.clamp(points, min=_lo_ref, max=_hi_ref)
+                    for a_row, target_val in _proj_rows:
+                        residual = points @ a_row - target_val
                         a_norm_sq = a_row @ a_row
                         if a_norm_sq > 1e-30:
-                            point = point - (residual / a_norm_sq) * a_row
-                    point = torch.clamp(point, min=_lo_ref, max=_hi_ref)
+                            points = points - (residual / a_norm_sq).unsqueeze(1) * a_row.unsqueeze(0)
+                    points = torch.clamp(points, min=_lo_ref, max=_hi_ref)
             except Exception:
                 break
-        polish_cost = interval_cost(point)
-        if torch.isfinite(polish_cost) and polish_cost < best_cost:
-            best_point_tensor = point
-            best_cost = polish_cost
+
+        # Evaluate all polished points and pick the best.
+        polish_costs = interval_cost(points.T).reshape(-1)
+        # Check feasibility of polished points.
+        polish_cv = _fast_point_constraint_values(constraints, points.T)
+        polish_cv = polish_cv.to(dtype=lower.dtype, device=lower.device)
+        if polish_cv.ndim == 1:
+            polish_cv = polish_cv.reshape(1, -1)
+        polish_feasible = torch.all(polish_cv <= tol, dim=0)
+        polish_costs = torch.where(
+            polish_feasible & torch.isfinite(polish_costs), polish_costs, _inf,
+        )
+        polish_best_idx = polish_costs.argmin(dim=0)
+        polish_best_cost = polish_costs[polish_best_idx]
+        if polish_best_cost < best_cost:
+            best_point_tensor = points[polish_best_idx]
+            best_cost = polish_best_cost
 
     # One sync at the end to determine if any feasible point was found.
     found_feasible = torch.isfinite(best_cost).item()
