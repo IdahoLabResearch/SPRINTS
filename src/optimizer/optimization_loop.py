@@ -341,14 +341,6 @@ def optimize(
             B = torch.cat((kept_upper, candidate_upper), dim=0)
             C = torch.cat((kept_bounds, candidate_bounds), dim=0)
 
-        # Cap the frontier to prevent unbounded growth.  Only active once
-        # a finite GUB exists — without a GUB the lower-bound ordering is
-        # not meaningful for deciding which boxes to discard.
-        _max_frontier = top_k_boxes * 4
-        if _gub_is_finite and len(C) > _max_frontier:
-            _keep_idx = torch.topk(C, k=_max_frontier, largest=False).indices
-            A, B, C = A[_keep_idx], B[_keep_idx], C[_keep_idx]
-
         its += 1
 
         # --- Single GPU→CPU sync per iteration for convergence + logging ---
@@ -358,14 +350,30 @@ def optimize(
         else:
             current_lb = C.min()
             gap_converged = check_convergence(gub, current_lb, A, B)
+
+            # Variable-width convergence: if every variable's total span
+            # across the entire frontier is < epsilon, the solution is
+            # determined to within epsilon regardless of the objective gap.
+            frontier_lo = A.min(dim=0).values
+            frontier_hi = B.max(dim=0).values
+            frontier_widths = frontier_hi - frontier_lo
+            width_converged = (frontier_widths < epsilon).all()
+
             # Batch all scalars into one transfer.
             _gap_t = torch.as_tensor(gap_converged, dtype=gub.dtype, device=device)
-            _info = torch.stack([current_lb, gub, _gap_t])
+            _width_t = width_converged.to(dtype=gub.dtype)
+            _info = torch.stack([current_lb, gub, _gap_t, _width_t])
             _info_cpu = _info.tolist()
-            converged = bool(_info_cpu[2]) or its >= max_iterations
+            converged = bool(_info_cpu[2]) or bool(_info_cpu[3]) or its >= max_iterations
             # Update gub finiteness from the synced values — no extra sync.
             _gub_is_finite = _gub_is_finite or (_info_cpu[1] != float("inf"))
-            print(len(A), _info_cpu[0], _info_cpu[1], f"[it={its}]")
+            if bool(_info_cpu[3]):
+                print(
+                    len(A), _info_cpu[0], _info_cpu[1],
+                    f"[it={its}] CONVERGED (variable widths < {epsilon})"
+                )
+            else:
+                print(len(A), _info_cpu[0], _info_cpu[1], f"[it={its}]")
 
     # Flush all GPU-resident stat accumulators in one batched sync.
     if calphad_runtime is not None:
@@ -378,6 +386,17 @@ def optimize(
             if relaxation_acc is not None:
                 calphad_stats["_gpu_objective_relaxation_improved"] = relaxation_acc
             flush_gpu_stats(calphad_stats)
+
+    # Print final variable ranges and objective range from the frontier.
+    if len(A) > 0:
+        final_lo = A.min(dim=0).values
+        final_hi = B.max(dim=0).values
+        final_widths = final_hi - final_lo
+        _ranges_cpu = torch.stack([final_lo, final_hi, final_widths]).tolist()
+        print(f"  final frontier: {len(A)} boxes")
+        print(f"  objective range: [{float(C.min()):.6g}, {float(gub):.6g}]")
+        for d in range(dim):
+            print(f"  x[{d}]: [{_ranges_cpu[0][d]:.6g}, {_ranges_cpu[1][d]:.6g}]  width={_ranges_cpu[2][d]:.2e}")
 
     value = interval_cost(current_place)
     if catch_feasible:

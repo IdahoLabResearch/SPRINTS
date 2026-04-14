@@ -958,11 +958,19 @@ def _adaptive_params(free_dims: int) -> dict:
     f = max(free_dims, 1)
     s = SPLIT_POINTS
 
-    # Children per selected box = (s+1)^f
-    children_per_box = (s + 1) ** f
+    # Reduce the number of split dimensions so that children_per_box stays
+    # within the target.  With high split_points (e.g. 12) and many free
+    # dims (e.g. 5), splitting all dims produces (13^5 = 371K) children —
+    # far too many.  Instead, split only enough dims to fill the target.
+    # target ≈ top_k_min * (s+1)^split_dims  →  split_dims ≈ log(target/top_k_min) / log(s+1)
+    _min_top_k = 50
+    max_children = TARGET_BOXES_PER_ITER // _min_top_k
+    split_dims = f
+    while split_dims > 1 and (s + 1) ** split_dims > max_children:
+        split_dims -= 1
 
-    # top_k: enough selected boxes so that children_per_box * top_k ≈ target
-    top_k = max(1, TARGET_BOXES_PER_ITER // children_per_box)
+    children_per_box = (s + 1) ** split_dims
+    top_k = max(_min_top_k, TARGET_BOXES_PER_ITER // children_per_box)
 
     # initial_split_points: create ≈ TARGET_INITIAL_BOXES on the root split.
     # (isp+1)^f ≈ target  →  isp ≈ target^(1/f) - 1
@@ -980,6 +988,7 @@ def _adaptive_params(free_dims: int) -> dict:
         "initial_split_points": isp,
         "npoints": npoints,
         "split_points": s,
+        "split_dimensions": split_dims,
     }
 
 
@@ -1025,7 +1034,7 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
         optimizer_rule=args.optimizer_rule,
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
-        split_dimensions=active_split_dims,
+        split_dimensions=params["split_dimensions"],
         split_points=params["split_points"],
         initial_split_points=params["initial_split_points"],
         initial_split_strategy=args.initial_split_strategy,
