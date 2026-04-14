@@ -264,6 +264,7 @@ def optimize(
         # valid signal for dimension sensitivity even before a feasible
         # incumbent exists.
         smear_weights: torch.Tensor | None = None
+        _grad_sign: torch.Tensor | None = None
         if grad_fn is not None:
             try:
                 with torch.no_grad():
@@ -271,6 +272,7 @@ def optimize(
                     if isinstance(g, (list, tuple)):
                         g = torch.stack([t.reshape(()) for t in g])
                     smear_weights = g.abs().detach()
+                    _grad_sign = torch.sign(g).detach()
             except Exception:
                 pass
 
@@ -306,7 +308,9 @@ def optimize(
             # it is always valid.  Before a feasible point is found it is the
             # domain midpoint, which still produces a valid (if loose) cut.
             candidate_bounds = lower_bound_fn(
-                pruned_lower, pruned_upper, incumbent=current_place,
+                pruned_lower, pruned_upper,
+                incumbent=current_place,
+                grad_sign=_grad_sign,
             )
             if calphad_runtime is not None:
                 calphad_stats = calphad_runtime.get("stats")
@@ -340,14 +344,6 @@ def optimize(
             A = torch.cat((kept_lower, candidate_lower), dim=0)
             B = torch.cat((kept_upper, candidate_upper), dim=0)
             C = torch.cat((kept_bounds, candidate_bounds), dim=0)
-
-        # Cap the frontier to prevent unbounded growth.  Only active once
-        # a finite GUB exists — without a GUB the lower-bound ordering is
-        # not meaningful for deciding which boxes to discard.
-        _max_frontier = top_k_boxes * 4
-        if _gub_is_finite and len(C) > _max_frontier:
-            _keep_idx = torch.topk(C, k=_max_frontier, largest=False).indices
-            A, B, C = A[_keep_idx], B[_keep_idx], C[_keep_idx]
 
         its += 1
 

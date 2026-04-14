@@ -3528,16 +3528,27 @@ def compute_compiled_mc_lower_bounds(
             program.unsupported_reason or "Compiled McCormick program is unsupported."
         )
 
-    # Build anchor tensor: midpoint, incumbent, and optionally gradient-based
-    # corners.  More anchors produce tighter cuts at the cost of a proportionally
-    # larger McCormick forward pass.
+    # Build anchor tensor: midpoint, incumbent, and gradient-based corners.
+    # The gradient sign vector (precomputed by the caller) identifies which
+    # box corner minimizes the linear approximation — this is where the
+    # midpoint cut is loosest, so anchoring there tightens the bound most.
+    # Cost: 2× forward pass (4 anchors vs 2), but tighter cuts = more pruning.
     anchor: torch.Tensor | None = None
     mid = (lower + upper) / 2                                              # (B, dim)
+    grad_sign = kwargs.get("grad_sign")                                    # (dim,) or None
     if incumbent is not None:
         inc = incumbent.to(dtype=lower.dtype, device=lower.device)
         inc_clamped = torch.clamp(inc.unsqueeze(0), min=lower, max=upper)  # (B, dim)
 
-        anchor = torch.stack([mid, inc_clamped], dim=1)                      # (B, 2, dim)
+        if grad_sign is not None:
+            gs = grad_sign.to(dtype=lower.dtype, device=lower.device)
+            # Minimizing corner: lower where grad > 0, upper where grad < 0
+            corner_lo = torch.where(gs >= 0, lower, upper)                 # (B, dim)
+            # Maximizing corner: opposite
+            corner_hi = torch.where(gs >= 0, upper, lower)                 # (B, dim)
+            anchor = torch.stack([mid, inc_clamped, corner_lo, corner_hi], dim=1)  # (B, 4, dim)
+        else:
+            anchor = torch.stack([mid, inc_clamped], dim=1)                # (B, 2, dim)
 
     bundle = evaluate_compiled_mccormick_cuts(
         program,
@@ -3566,6 +3577,7 @@ def compute_mc_lower_bounds(
     mc_stats: dict[str, Any] | None = None,
     incumbent: torch.Tensor | None = None,
     grad_fn: Callable | None = None,
+    grad_sign: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute scalar certified McCormick lower bounds with compiled fallback logic."""
     backend = mc_backend.lower()
@@ -3585,7 +3597,7 @@ def compute_mc_lower_bounds(
                 mc_artifacts=mc_artifacts,
                 integer_indices=integer_indices,
                 incumbent=incumbent,
-                grad_fn=grad_fn,
+                grad_sign=grad_sign,
             )
         except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
             elapsed = time.perf_counter() - start
@@ -3619,6 +3631,7 @@ def compute_interval_lower_bounds(
     interval_cost: Callable,
     *,
     incumbent: torch.Tensor | None = None,
+    grad_sign: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute interval lower bounds over a batch of boxes."""
     if len(lower) == 0:
@@ -3663,6 +3676,7 @@ def build_lower_bound_fn(
             lower: torch.Tensor,
             upper: torch.Tensor,
             incumbent: torch.Tensor | None = None,
+            grad_sign: torch.Tensor | None = None,
         ) -> torch.Tensor:
             nonlocal compiled_artifacts
             if (
@@ -3689,6 +3703,7 @@ def build_lower_bound_fn(
                 integer_indices=integer_indices,
                 mc_stats=mc_stats,
                 incumbent=incumbent,
+                grad_sign=grad_sign,
                 grad_fn=grad_fn,
             )
             runtime = getattr(interval_cost, "calphad_runtime", None)
