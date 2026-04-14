@@ -1382,9 +1382,13 @@ def propagate_constraint_boxes(
     # relationship, tightening both variables in each bilinear term.
     bilinear_terms = getattr(constraints, "bilinear_terms", None)
     if bilinear_terms and tightened_lower.shape[0] > 0:
-        tightened_lower, tightened_upper = _propagate_bilinear_pass(
-            tightened_lower, tightened_upper, bilinear_terms, tol=feas_tol,
-        )
+        for _ in range(3):
+            prev_lo = tightened_lower.clone()
+            tightened_lower, tightened_upper = _propagate_bilinear_pass(
+                tightened_lower, tightened_upper, bilinear_terms, tol=feas_tol,
+            )
+            if torch.equal(prev_lo, tightened_lower):
+                break
 
     # McCormick infeasibility filter: catches non-affine constraints (e.g. bilinear
     # mass-balance) that the affine pass above cannot reach.  For each per-constraint
@@ -2986,6 +2990,7 @@ def feasibility_via_points(
     catch_feasible: bool = False,
     integer_mask: torch.Tensor | None = None,
     sampling_batch_target_bytes: int | None = None,
+    grad_fn: Callable | None = None,
 ):
     """Sample candidate points in boxes with the fast batched sampler."""
     if isinstance(lower, IntervalTensor):
@@ -3119,6 +3124,38 @@ def feasibility_via_points(
             feasible_points = points_flat[feasible_mask]
             if feasible_points.shape[0] > 0:
                 feasible_chunks.append(feasible_points.detach())
+
+    # Gradient-descent polish: from the best sampled point, take a few
+    # projected gradient steps to find a nearby local minimum.  Only
+    # active when constraint projection metadata is available (CALPHAD
+    # mass-balance problems) — the projection keeps iterates feasible.
+    _proj_rows = getattr(constraints, "projection_rows", None) if constraints is not None else None
+    if torch.isfinite(best_cost) and grad_fn is not None and _proj_rows:
+        point = best_point_tensor.clone()
+        _lo_ref = lower.min(dim=0).values
+        _hi_ref = upper.max(dim=0).values
+        _widths = (_hi_ref - _lo_ref).clamp(min=1e-12)
+        lr = 0.05 * _widths
+        for _ in range(10):
+            try:
+                with torch.no_grad():
+                    g = grad_fn(*point.unbind(0))
+                    if isinstance(g, (list, tuple)):
+                        g = torch.stack([t.reshape(()) for t in g])
+                    point = point - lr * g
+                    point = torch.clamp(point, min=_lo_ref, max=_hi_ref)
+                    for a_row, target in _proj_rows:
+                        residual = point @ a_row - target
+                        a_norm_sq = a_row @ a_row
+                        if a_norm_sq > 1e-30:
+                            point = point - (residual / a_norm_sq) * a_row
+                    point = torch.clamp(point, min=_lo_ref, max=_hi_ref)
+            except Exception:
+                break
+        polish_cost = interval_cost(point)
+        if torch.isfinite(polish_cost) and polish_cost < best_cost:
+            best_point_tensor = point
+            best_cost = polish_cost
 
     # One sync at the end to determine if any feasible point was found.
     found_feasible = torch.isfinite(best_cost).item()
@@ -3466,28 +3503,7 @@ def compute_compiled_mc_lower_bounds(
         inc = incumbent.to(dtype=lower.dtype, device=lower.device)
         inc_clamped = torch.clamp(inc.unsqueeze(0), min=lower, max=upper)  # (B, dim)
 
-        # Gradient-descent corners: pick the box corner that minimizes (and
-        # maximizes) the linear approximation grad · x.  These anchors are
-        # cheap to compute and produce cuts that are tight at the extreme
-        # corners of each box — exactly where midpoint/incumbent cuts are
-        # loosest.
-        grad_fn = kwargs.get("grad_fn")
-        if grad_fn is not None:
-            try:
-                with torch.no_grad():
-                    g = grad_fn(*mid[0].unbind(0))  # gradient at a representative point
-                    if isinstance(g, (list, tuple)):
-                        g = torch.stack([t.reshape(()) for t in g])
-                    g = g.detach()                                         # (dim,)
-                # Minimizing corner: lower where grad > 0, upper where grad < 0
-                corner_lo = torch.where(g >= 0, lower, upper)             # (B, dim)
-                # Maximizing corner: opposite
-                corner_hi = torch.where(g >= 0, upper, lower)             # (B, dim)
-                anchor = torch.stack([mid, inc_clamped, corner_lo, corner_hi], dim=1)  # (B, 4, dim)
-            except Exception:
-                anchor = torch.stack([mid, inc_clamped], dim=1)            # (B, 2, dim)
-        else:
-            anchor = torch.stack([mid, inc_clamped], dim=1)                # (B, 2, dim)
+        anchor = torch.stack([mid, inc_clamped], dim=1)                      # (B, 2, dim)
 
     bundle = evaluate_compiled_mccormick_cuts(
         program,
@@ -3598,7 +3614,6 @@ def build_lower_bound_fn(
             and mc_backend == "auto"
             and integer_indices is None
             and mc_stats is None
-            and grad_fn is None
         ):
             lower_bound_fn = partial(
                 compute_mc_lower_bounds,
@@ -3711,6 +3726,7 @@ def select_local_min_candidate(
             catch_feasible=catch_feasible,
             integer_mask=integer_mask,
             sampling_batch_target_bytes=sampling_batch_target_bytes,
+            grad_fn=grad_fn,
         )
     if optimizer_rule == "newton":
         return select_newton_min_candidate(

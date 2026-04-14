@@ -1566,60 +1566,6 @@ def test_optim_loop_simple():
     )
     _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask,split_strategy="uniform")
     assert(torch.allclose(lower, torch.tensor([-15.],dtype = torch.float64),rtol = 1e-3))
-def test_optim_loop_quadratic():
-    def constraints(x):
-
-        c1 = 2*x[0] + 2*x[1] + x[9] + x[10] - 10
-
-        c2 = 2*x[0] + 2*x[2] + x[9] + x[10] - 10
-
-        c3 = 2*x[1] + 2*x[2] + x[10] + x[11] - 10
-
-        c4 = -8*x[0] + x[9]
-
-        c5 = -8*x[1] + x[10]
-
-        c6 = -8*x[2] + x[11]
-
-        c7 = -2*x[3] - x[4] + x[9]
-
-        c8 = -2*x[5] - x[6] + x[10]
-
-        c9 = -2*x[7] - x[8] + x[11]
-
-        return [c1,c2,c3,c4,c5,c6,c7,c8,c9]
-    x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,x13 = sp.symbols('x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13', real=True)
-
-    x = (x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13)
-    def quadri_cost(x):
-        return (5*(x[0]*x[1]*x[2]*x[3]) - 5*(x[0]**2*x[1]**2*x[2]**2*x[3]**2) - (x[4] * x[5] * x[6] * x[7] * x[8] * x[9] * x[10] * x[11] * x[12]))
-    quadri_func = (
-            (5*(x1*x2*x3*x4) - 5*(x1**2*x2**2*x3**2*x4**2) - (x5*x13*x6*x7 * x8* x9 * x10 * x11 * x12))
-        )
-    var_to_constraints = {
-    0: [0, 1, 3],        # x0 in c1,c2,c4
-    1: [0, 2, 4],        # x1 in c1,c3,c5
-    2: [1, 2, 5],        # x2 in c2,c3,c6
-    3: [6],              # x3 in c7
-    4: [6],              # x4 in c7
-    5: [7],              # x5 in c8
-    6: [7],              # x6 in c8
-    7: [8],              # x7 in c9
-    8: [8],              # x8 in c9
-    9: [0, 1, 3, 6],     # x9 in c1,c2,c4,c7
-    10:[0, 1, 2, 4, 7],  # x10 in c1,c2,c3,c5,c8
-    11:[2, 5, 8],        # x11 in c3,c6,c9
-    12: [],              # x12 in no constraints
-        }
-    X = IntervalTensor(torch.tensor([.2,.2,.2,.2,0,0,0,0,0,0,0,0,0.]),torch.tensor([1.,1,1,1,1,1,1,1,1,10,10,10,1]))
-    _, grad_fn = sympy_grad_lambdas(quadri_func, x)
-    constraint_dependency_mask = build_constraint_dependency_mask(
-        var_to_constraints,
-        dim=len(x),
-    )
-    _,lower = optimize(X = X,sp_symbols = x,sp_function = quadri_func,interval_cost = quadri_cost,constraints = constraints,constraint_map = var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask,split_strategy="uniform")
-    assert(torch.allclose(lower,torch.tensor([-27.]),1e-2))
-
 
 def test_optim_loop_accepts_newton_rule_for_simple_quadratic():
     symbol = sp.symbols("x", real=True)

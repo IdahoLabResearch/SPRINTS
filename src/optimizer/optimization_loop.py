@@ -340,6 +340,15 @@ def optimize(
             A = torch.cat((kept_lower, candidate_lower), dim=0)
             B = torch.cat((kept_upper, candidate_upper), dim=0)
             C = torch.cat((kept_bounds, candidate_bounds), dim=0)
+
+        # Cap the frontier to prevent unbounded growth.  Only active once
+        # a finite GUB exists — without a GUB the lower-bound ordering is
+        # not meaningful for deciding which boxes to discard.
+        _max_frontier = top_k_boxes * 4
+        if _gub_is_finite and len(C) > _max_frontier:
+            _keep_idx = torch.topk(C, k=_max_frontier, largest=False).indices
+            A, B, C = A[_keep_idx], B[_keep_idx], C[_keep_idx]
+
         its += 1
 
         # --- Single GPU→CPU sync per iteration for convergence + logging ---
