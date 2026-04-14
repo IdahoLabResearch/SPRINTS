@@ -50,7 +50,7 @@ OBJECTIVE_RELAXATION_MODE = "on"
 OPTIMIZER_RULE = "points"
 EPSILON = 1e-2
 MAX_CONSTRAINT_VIOLATION = 5e-11
-SPLIT_POINTS = 1
+SPLIT_POINTS = 2
 BOUND_METHOD = "mccormick"
 MC_BACKEND = "compiled"
 INITIAL_SPLIT_STRATEGY = "uniform"
@@ -58,11 +58,14 @@ SPLIT_STRATEGY = "uniform"
 MAX_ITERATIONS = 5000
 
 # GPU saturation targets — parameters are scaled per sub-problem so that
-# every iteration produces at least TARGET_BOXES_PER_ITER boxes through
-# the McCormick / lower-bound pipeline, regardless of dimensionality.
-TARGET_BOXES_PER_ITER = 10000
-TARGET_INITIAL_BOXES = 2000
-TARGET_SAMPLE_POINTS = 200_000
+# every iteration produces enough boxes to amortize CUDA kernel launch
+# overhead.  Each McCormick factor operates on (B × anchors) elements;
+# the GPU needs ~100K+ float64 elements per kernel to saturate bandwidth.
+# With SPLIT_POINTS=2 (3 children/dim) and 2 anchors:
+#   B ≈ 100K → 200K elements/factor → ~1.6 MB/factor.
+TARGET_BOXES_PER_ITER = 100_000
+TARGET_INITIAL_BOXES = 40_000
+TARGET_SAMPLE_POINTS = 4_000_000
 NPOINTS_PER_BOX = 100
 
 
@@ -76,14 +79,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 def configure_runtime():
     """Apply the solver's runtime configuration in one entrypoint-owned place."""
-    torch.use_deterministic_algorithms(True)
     torch.manual_seed(0)
     torch.set_default_dtype(torch.float64)
     torch.set_printoptions(precision=16)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
     if torch.cuda.is_available():
         torch.set_default_device("cuda:0")
+        # Enable cuDNN auto-tuner for faster kernel selection on GPU.
+        torch.backends.cudnn.benchmark = True
 
 
 def _fresh_calphad_stats() -> dict[str, float | int | str | None]:
