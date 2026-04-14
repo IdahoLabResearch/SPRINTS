@@ -59,10 +59,10 @@ MAX_ITERATIONS = 5000
 
 # GPU saturation targets — computed at runtime from hardware capabilities.
 # Set to None here; _compute_gpu_targets() fills them in configure_runtime().
-TARGET_BOXES_PER_ITER: int = 100_000   # fallback (CPU or unknown GPU)
-TARGET_INITIAL_BOXES: int = 40_000
-TARGET_SAMPLE_POINTS: int = 4_000_000
-NPOINTS_PER_BOX: int = 100
+TARGET_BOXES_PER_ITER = 5_000
+TARGET_INITIAL_BOXES = 40_000
+TARGET_SAMPLE_POINTS = 4_000_000
+NPOINTS_PER_BOX = 100
 
 
 def _compute_gpu_targets() -> dict[str, int]:
@@ -89,7 +89,8 @@ def _compute_gpu_targets() -> dict[str, int]:
     dev = torch.device("cuda:0")
     props = torch.cuda.get_device_properties(dev)
     num_sms = props.multi_processor_count          # e.g. 80 (A100), 80 (4080S), 108 (H100)
-    vram_bytes = props.total_mem                    # e.g. 80 GB (A100), 16 GB (4080S)
+    # Prefer the modern PyTorch attribute, but stay tolerant of alternate names.
+    vram_bytes = getattr(props, "total_memory", getattr(props, "total_mem", 0))
 
     # Scale boxes linearly with SM count.
     # Baseline: 80 SMs → 100K boxes.  An A100-80GB (108 SMs) → ~135K.
