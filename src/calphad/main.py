@@ -527,6 +527,27 @@ def _substitute_absent_phases(
             sub_dict[sym] = sp.Integer(1)
             fixed_values[idx] = 1.0
 
+    # Multi-phase amount elimination: if exactly 2 present phases have free
+    # amount variables, the total-amount constraint (sum n_k = 1, with absent
+    # phases at 0) means n_second = 1 - n_first.  This is a safe linear
+    # substitution (no division by a variable) that removes one dimension.
+    if len(present_phases) >= 2:
+        present_amount_idxs = [
+            (ph, phase_amount_indices[ph])
+            for ph in present_phases
+            if phase_amount_indices.get(ph) is not None
+            and phase_amount_indices[ph] not in fixed_values
+        ]
+        if len(present_amount_idxs) == 2:
+            # Eliminate the second amount as 1 - first.
+            keep_ph, keep_idx = present_amount_idxs[0]
+            elim_ph, elim_idx = present_amount_idxs[1]
+            keep_sym = sp_symbols[keep_idx]
+            elim_sym = sp_symbols[elim_idx]
+            sub_dict[elim_sym] = sp.Integer(1) - keep_sym
+            # Record as a derived value: elim_idx is computed as 1 - value at keep_idx.
+            fixed_values[elim_idx] = ("derived", keep_idx)
+
     # Apply substitution — do NOT call .simplify() (it is slow and unnecessary).
     reduced_expr = sp_function.subs(sub_dict)
 
@@ -570,8 +591,15 @@ def _reconstruct_full_point(
     full = torch.zeros(full_dim, device=device, dtype=dtype)
     for r_idx, f_idx in enumerate(reduced_to_full):
         full[f_idx] = reduced_point[r_idx]
+    # Two passes: first set constants, then compute derived values (which
+    # depend on the already-placed reduced variables).
     for f_idx, val in fixed_values.items():
-        full[f_idx] = val
+        if isinstance(val, (int, float)):
+            full[f_idx] = val
+    for f_idx, val in fixed_values.items():
+        if isinstance(val, tuple) and val[0] == "derived":
+            # val = ("derived", source_full_idx) → value = 1 - full[source]
+            full[f_idx] = 1.0 - full[val[1]]
     return full
 
 
@@ -1160,12 +1188,19 @@ def main():
 
         # 3. Handle the extra affine row for two-phase sub-problems where an
         #    absent phase amount was symbolically eliminated.
+        #    Skip if we already eliminated a present-phase amount via the
+        #    n_second = 1 - n_first substitution (the sum constraint is then
+        #    automatically satisfied).
+        _has_derived_amount = any(
+            isinstance(v, tuple) and v[0] == "derived" for v in fixed_values.values()
+        )
         present_amount_idxs_full = [
             idx for ph in present_phases
             if (idx := phase_amount_indices.get(ph)) is not None
         ]
         needs_extra_row = (
-            present_amount_idxs_full
+            not _has_derived_amount
+            and present_amount_idxs_full
             and any(phase_amount_indices.get(ph) is None for ph in absent_phases)
         )
         if needs_extra_row:
@@ -1284,7 +1319,12 @@ def main():
         if fixed_values:
             print(f"  fixed (eliminated) variables:")
             for f_idx in sorted(fixed_values.keys()):
-                print(f"    [{f_idx}] {symbol_order[f_idx]}: {fixed_values[f_idx]}")
+                val = fixed_values[f_idx]
+                if isinstance(val, tuple) and val[0] == "derived":
+                    src_name = symbol_order[val[1]]
+                    print(f"    [{f_idx}] {symbol_order[f_idx]}: = 1 - {src_name}")
+                else:
+                    print(f"    [{f_idx}] {symbol_order[f_idx]}: {val}")
 
         # --- Diagnostic: non-affine constraint expressions ---
         exprs = getattr(sub_constraints, "constraint_exprs", None)
@@ -1374,7 +1414,11 @@ def main():
             for r_idx, f_idx in enumerate(reduced_to_full):
                 full_feasible[:, f_idx] = sp_feasible[:, r_idx]
             for f_idx, val in fixed_values.items():
-                full_feasible[:, f_idx] = val
+                if isinstance(val, (int, float)):
+                    full_feasible[:, f_idx] = val
+            for f_idx, val in fixed_values.items():
+                if isinstance(val, tuple) and val[0] == "derived":
+                    full_feasible[:, f_idx] = 1.0 - full_feasible[:, val[1]]
             best_feasible_points.append(full_feasible)
 
     optimize_elapsed = time.perf_counter() - optimize_start
