@@ -3075,6 +3075,24 @@ def feasibility_via_points(
         )
         points_flat = points.reshape(-1, dim)
 
+        # Project sampled points onto equality constraint hyperplanes.
+        # For CALPHAD mass-balance: a·x = target defines a hyperplane.
+        # Projection: x_proj = x - ((a·x - target) / (a·a)) * a
+        # Then clamp back to box bounds.  This dramatically increases the
+        # fraction of feasible samples in constrained problems.
+        _proj_rows = getattr(constraints, "projection_rows", None)
+        if _proj_rows is not None:
+            for a_row, target in _proj_rows:
+                residual = points_flat @ a_row - target          # (N,)
+                a_norm_sq = a_row @ a_row                        # scalar
+                if a_norm_sq > 1e-30:
+                    correction = (residual / a_norm_sq).unsqueeze(1) * a_row.unsqueeze(0)
+                    points_flat = points_flat - correction
+            # Clamp back to box bounds after projection.
+            lower_flat = batch_lower.repeat_interleave(samples_per_domain, dim=0)
+            upper_flat = batch_upper.repeat_interleave(samples_per_domain, dim=0)
+            points_flat = torch.clamp(points_flat, min=lower_flat, max=upper_flat)
+
         values = _fast_point_constraint_values(constraints, points_flat.T)
         values = values.to(dtype=lower.dtype, device=lower.device)
         if values.ndim == 1:
@@ -3403,6 +3421,7 @@ def compute_compiled_mc_lower_bounds(
     mc_artifacts: CompiledMcCormickProgram | None = None,
     integer_indices: Sequence[int] | torch.Tensor | None = None,
     incumbent: torch.Tensor | None = None,
+    **kwargs,
 ) -> torch.Tensor:
     """Compute compiled batched McCormick lower bounds for one objective.
 
@@ -3438,15 +3457,37 @@ def compute_compiled_mc_lower_bounds(
             program.unsupported_reason or "Compiled McCormick program is unsupported."
         )
 
-    # Build anchor tensor: midpoint only, or midpoint + incumbent when available.
-    # The incumbent must be clamped to each box — it may lie outside a child box,
-    # but clamping keeps the cut valid (it is no longer tight but still a lower bound).
+    # Build anchor tensor: midpoint, incumbent, and optionally gradient-based
+    # corners.  More anchors produce tighter cuts at the cost of a proportionally
+    # larger McCormick forward pass.
     anchor: torch.Tensor | None = None
+    mid = (lower + upper) / 2                                              # (B, dim)
     if incumbent is not None:
-        mid = (lower + upper) / 2                                          # (B, dim)
         inc = incumbent.to(dtype=lower.dtype, device=lower.device)
         inc_clamped = torch.clamp(inc.unsqueeze(0), min=lower, max=upper)  # (B, dim)
-        anchor = torch.stack([mid, inc_clamped], dim=1)                    # (B, 2, dim)
+
+        # Gradient-descent corners: pick the box corner that minimizes (and
+        # maximizes) the linear approximation grad · x.  These anchors are
+        # cheap to compute and produce cuts that are tight at the extreme
+        # corners of each box — exactly where midpoint/incumbent cuts are
+        # loosest.
+        grad_fn = kwargs.get("grad_fn")
+        if grad_fn is not None:
+            try:
+                with torch.no_grad():
+                    g = grad_fn(*mid[0].unbind(0))  # gradient at a representative point
+                    if isinstance(g, (list, tuple)):
+                        g = torch.stack([t.reshape(()) for t in g])
+                    g = g.detach()                                         # (dim,)
+                # Minimizing corner: lower where grad > 0, upper where grad < 0
+                corner_lo = torch.where(g >= 0, lower, upper)             # (B, dim)
+                # Maximizing corner: opposite
+                corner_hi = torch.where(g >= 0, upper, lower)             # (B, dim)
+                anchor = torch.stack([mid, inc_clamped, corner_lo, corner_hi], dim=1)  # (B, 4, dim)
+            except Exception:
+                anchor = torch.stack([mid, inc_clamped], dim=1)            # (B, 2, dim)
+        else:
+            anchor = torch.stack([mid, inc_clamped], dim=1)                # (B, 2, dim)
 
     bundle = evaluate_compiled_mccormick_cuts(
         program,
@@ -3474,6 +3515,7 @@ def compute_mc_lower_bounds(
     integer_indices: Sequence[int] | torch.Tensor | None = None,
     mc_stats: dict[str, Any] | None = None,
     incumbent: torch.Tensor | None = None,
+    grad_fn: Callable | None = None,
 ) -> torch.Tensor:
     """Compute scalar certified McCormick lower bounds with compiled fallback logic."""
     backend = mc_backend.lower()
@@ -3493,6 +3535,7 @@ def compute_mc_lower_bounds(
                 mc_artifacts=mc_artifacts,
                 integer_indices=integer_indices,
                 incumbent=incumbent,
+                grad_fn=grad_fn,
             )
         except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
             elapsed = time.perf_counter() - start
@@ -3544,6 +3587,7 @@ def build_lower_bound_fn(
     mc_backend: str = "auto",
     integer_indices: Sequence[int] | torch.Tensor | None = None,
     mc_stats: dict[str, Any] | None = None,
+    grad_fn: Callable | None = None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Create one reusable lower-bound callable for the optimization loop."""
     if bound_method == "interval":
@@ -3554,6 +3598,7 @@ def build_lower_bound_fn(
             and mc_backend == "auto"
             and integer_indices is None
             and mc_stats is None
+            and grad_fn is None
         ):
             lower_bound_fn = partial(
                 compute_mc_lower_bounds,
@@ -3595,6 +3640,7 @@ def build_lower_bound_fn(
                 integer_indices=integer_indices,
                 mc_stats=mc_stats,
                 incumbent=incumbent,
+                grad_fn=grad_fn,
             )
             runtime = getattr(interval_cost, "calphad_runtime", None)
             if runtime is not None and mc_stats is not None:

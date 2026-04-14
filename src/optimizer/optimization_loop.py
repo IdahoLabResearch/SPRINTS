@@ -113,6 +113,7 @@ def optimize(
         bound_method=bound_method,
         mc_backend=mc_backend,
         mc_stats=mc_stats,
+        grad_fn=grad_fn,
     )
     def _resolve_splitter(strategy: str):
         if strategy == "uniform":
@@ -259,10 +260,11 @@ def optimize(
         kept_bounds = C[keep_mask]
 
         # Smear-factor branching: weight dimensions by |∂f/∂x_i| × width_i.
-        # Only active once gub becomes finite (tracked as a Python bool from
-        # the previous iteration's convergence sync — no extra GPU sync).
+        # Active from iteration 1 — the gradient at the domain midpoint is a
+        # valid signal for dimension sensitivity even before a feasible
+        # incumbent exists.
         smear_weights: torch.Tensor | None = None
-        if grad_fn is not None and _gub_is_finite:
+        if grad_fn is not None:
             try:
                 with torch.no_grad():
                     g = grad_fn(*current_place.unbind(0))

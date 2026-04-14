@@ -57,16 +57,58 @@ INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
 MAX_ITERATIONS = 5000
 
-# GPU saturation targets — parameters are scaled per sub-problem so that
-# every iteration produces enough boxes to amortize CUDA kernel launch
-# overhead.  Each McCormick factor operates on (B × anchors) elements;
-# the GPU needs ~100K+ float64 elements per kernel to saturate bandwidth.
-# With SPLIT_POINTS=2 (3 children/dim) and 2 anchors:
-#   B ≈ 100K → 200K elements/factor → ~1.6 MB/factor.
-TARGET_BOXES_PER_ITER = 100_000
-TARGET_INITIAL_BOXES = 40_000
-TARGET_SAMPLE_POINTS = 4_000_000
-NPOINTS_PER_BOX = 100
+# GPU saturation targets — computed at runtime from hardware capabilities.
+# Set to None here; _compute_gpu_targets() fills them in configure_runtime().
+TARGET_BOXES_PER_ITER: int = 100_000   # fallback (CPU or unknown GPU)
+TARGET_INITIAL_BOXES: int = 40_000
+TARGET_SAMPLE_POINTS: int = 4_000_000
+NPOINTS_PER_BOX: int = 100
+
+
+def _compute_gpu_targets() -> dict[str, int]:
+    """Auto-tune batch sizes from GPU hardware properties.
+
+    The key insight: each McCormick factor operates on (B × num_anchors)
+    float64 elements.  To saturate GPU memory bandwidth the per-kernel
+    payload should be at least ~1 MB.  Bigger GPUs (more SMs, more VRAM)
+    can profitably process larger batches.
+
+    The heuristic scales linearly with the number of streaming
+    multiprocessors (SMs) and caps the batch so temporary McCormick
+    buffers stay below ~25 % of VRAM.
+    """
+    if not torch.cuda.is_available():
+        # CPU fallback — small batches, no launch overhead to amortize.
+        return {
+            "TARGET_BOXES_PER_ITER": 10_000,
+            "TARGET_INITIAL_BOXES": 2_000,
+            "TARGET_SAMPLE_POINTS": 200_000,
+            "NPOINTS_PER_BOX": 100,
+        }
+
+    dev = torch.device("cuda:0")
+    props = torch.cuda.get_device_properties(dev)
+    num_sms = props.multi_processor_count          # e.g. 80 (A100), 80 (4080S), 108 (H100)
+    vram_bytes = props.total_mem                    # e.g. 80 GB (A100), 16 GB (4080S)
+
+    # Scale boxes linearly with SM count.
+    # Baseline: 80 SMs → 100K boxes.  An A100-80GB (108 SMs) → ~135K.
+    boxes = max(10_000, int(num_sms * 1250))
+
+    # Cap so McCormick temporaries stay within ~25% of VRAM.
+    # Per box: ~200 factors × 2 anchors × 5 value tensors × 8 bytes ≈ 16 KB.
+    max_boxes_vram = int(vram_bytes * 0.25 / 16_000)
+    boxes = min(boxes, max_boxes_vram)
+
+    initial = max(2_000, boxes // 3)
+    samples = max(200_000, boxes * 40)
+
+    return {
+        "TARGET_BOXES_PER_ITER": boxes,
+        "TARGET_INITIAL_BOXES": initial,
+        "TARGET_SAMPLE_POINTS": samples,
+        "NPOINTS_PER_BOX": 100,
+    }
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -79,13 +121,27 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 def configure_runtime():
     """Apply the solver's runtime configuration in one entrypoint-owned place."""
+    global TARGET_BOXES_PER_ITER, TARGET_INITIAL_BOXES, TARGET_SAMPLE_POINTS, NPOINTS_PER_BOX
+
     torch.manual_seed(0)
     torch.set_default_dtype(torch.float64)
     torch.set_printoptions(precision=16)
     if torch.cuda.is_available():
         torch.set_default_device("cuda:0")
-        # Enable cuDNN auto-tuner for faster kernel selection on GPU.
         torch.backends.cudnn.benchmark = True
+
+    # Auto-tune batch sizes from hardware.
+    gpu_targets = _compute_gpu_targets()
+    TARGET_BOXES_PER_ITER = gpu_targets["TARGET_BOXES_PER_ITER"]
+    TARGET_INITIAL_BOXES = gpu_targets["TARGET_INITIAL_BOXES"]
+    TARGET_SAMPLE_POINTS = gpu_targets["TARGET_SAMPLE_POINTS"]
+    NPOINTS_PER_BOX = gpu_targets["NPOINTS_PER_BOX"]
+
+    device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+    print(f"[runtime] device={device_name}  "
+          f"target_boxes/iter={TARGET_BOXES_PER_ITER:,}  "
+          f"target_initial={TARGET_INITIAL_BOXES:,}  "
+          f"target_samples={TARGET_SAMPLE_POINTS:,}")
 
 
 def _fresh_calphad_stats() -> dict[str, float | int | str | None]:
@@ -913,8 +969,10 @@ def _adaptive_params(free_dims: int) -> dict:
 
     # npoints: scale so that top_k * npoints ≈ TARGET_SAMPLE_POINTS
     npoints = max(1, TARGET_SAMPLE_POINTS // max(top_k, 1))
-    # Also respect a per-box floor so sparse problems get enough samples.
+    # Per-box floor (sparse problems need enough samples) and ceiling
+    # (avoid excessive per-box sampling when frontier is large).
     npoints = max(npoints, NPOINTS_PER_BOX)
+    npoints = min(npoints, 5000)
 
     return {
         "top_k_boxes": top_k,
@@ -1158,6 +1216,31 @@ def main():
         sub_constraints.bilinear_terms = bilinear_terms
         if bilinear_terms:
             print(f"  bilinear terms for hyperbolic propagation: {len(bilinear_terms)}")
+
+        # 3c. Build projection metadata for constraint-aware sampling.
+        # Mass-balance equality constraints (a·x = target) are stored as
+        # affine inequality pairs.  Extract the normal vector and target
+        # from the FIRST pair so that random samples can be projected onto
+        # the hyperplane, dramatically increasing the feasible hit rate.
+        _proj_rows = []
+        aff_a = getattr(sub_constraints, "affine_a", None)
+        aff_b = getattr(sub_constraints, "affine_b", None)
+        if aff_a is not None and aff_b is not None and aff_a.shape[0] >= 2:
+            # The first two affine rows are typically the mass-balance pair:
+            #   row 0:  a·x - target <= 0   (i.e., a·x <= target)
+            #   row 1: -a·x + target <= 0   (i.e., a·x >= target)
+            # Detect pairs where row1 ≈ -row0.
+            for r in range(0, aff_a.shape[0] - 1, 2):
+                a0 = aff_a[r]
+                a1 = aff_a[r + 1]
+                b0 = aff_b[r]
+                b1 = aff_b[r + 1]
+                # Check if rows are an equality pair: a0 ≈ -a1 and b0 ≈ -b1
+                if torch.allclose(a0, -a1, atol=1e-6) and torch.allclose(b0, -b1, atol=1e-6):
+                    normal = a0.to(dtype=dtype, device=device)
+                    target_val = -b0.to(dtype=dtype, device=device)  # a·x + b <= 0  →  a·x <= -b
+                    _proj_rows.append((normal, target_val))
+        sub_constraints.projection_rows = _proj_rows if _proj_rows else None
 
         # 4. Compile all per-sub-problem artifacts in reduced dimensions.
         sub_artifacts = _build_sub_artifacts(
