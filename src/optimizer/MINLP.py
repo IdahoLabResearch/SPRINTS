@@ -22,6 +22,7 @@ from utilities.utils import (
     build_lower_bound_fn,
     create_tensor_tuple,
     feasibility_via_points,
+    propagate_constraint_boxes,
     select_newton_min_candidate,
     stack_constraint_values,
 )
@@ -679,6 +680,7 @@ def _sample_feasible_candidates(
     sampling_batch_target_bytes: int | None,
     max_constraint_violation: float,
     catch_feasible: bool,
+    grad_fn: Callable | None = None,
 ):
     """Sample candidate points in selected boxes and return the best feasible one."""
     return feasibility_via_points(
@@ -691,6 +693,7 @@ def _sample_feasible_candidates(
         catch_feasible=catch_feasible,
         integer_mask=integer_mask,
         sampling_batch_target_bytes=sampling_batch_target_bytes,
+        grad_fn=grad_fn,
     )
 
 
@@ -723,6 +726,7 @@ def _select_local_min_candidate(
             sampling_batch_target_bytes=sampling_batch_target_bytes,
             max_constraint_violation=max_constraint_violation,
             catch_feasible=catch_feasible,
+            grad_fn=grad_fn,
         )
     if optimizer_rule == "newton":
         return select_newton_min_candidate(
@@ -831,8 +835,15 @@ def _build_minlp_lower_bound_fn(
     integer_indices: Sequence[int] | torch.Tensor | None = None,
     mc_artifacts: object | None = None,
     mc_backend: str = "auto",
+    grad_fn: Callable | None = None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Create the MINLP lower-bound function used by the branch-and-bound loop."""
+    """Create the MINLP lower-bound function used by the branch-and-bound loop.
+
+    When ``bound_method="mccormick"``, the returned callable accepts optional
+    ``incumbent`` and ``grad_sign`` keyword arguments for multi-anchor
+    McCormick relaxation (tighter bounds from midpoint + incumbent + gradient
+    corner anchors).
+    """
     mc_stats: dict[str, object] | None = None
     interval_lower_bound_fn = build_lower_bound_fn(
         interval_cost,
@@ -849,15 +860,46 @@ def _build_minlp_lower_bound_fn(
             mc_backend=mc_backend,
             integer_indices=integer_indices,
             mc_stats=mc_stats,
+            grad_fn=grad_fn,
         )
 
-        def lower_bound_fn(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
-            return _compute_mccormick_lower_bounds_with_fallback(
-                lower,
-                upper,
-                interval_lower_bound_fn=interval_lower_bound_fn,
-                mc_lower_bound_fn=mc_lower_bound_fn,
+        def lower_bound_fn(
+            lower: torch.Tensor,
+            upper: torch.Tensor,
+            incumbent: torch.Tensor | None = None,
+            grad_sign: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            # Try multi-anchor McCormick first (incumbent + gradient corners).
+            try:
+                mc_bounds = mc_lower_bound_fn(
+                    lower, upper,
+                    incumbent=incumbent,
+                    grad_sign=grad_sign,
+                )
+                mc_bounds = _normalize_lower_bound_values(
+                    mc_bounds,
+                    num_boxes=len(lower),
+                    dtype=lower.dtype,
+                    device=lower.device,
+                )
+            except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError):
+                # Fall back to the interval+MC fallback path.
+                return _compute_mccormick_lower_bounds_with_fallback(
+                    lower,
+                    upper,
+                    interval_lower_bound_fn=interval_lower_bound_fn,
+                    mc_lower_bound_fn=mc_lower_bound_fn,
+                )
+
+            # Take max of McCormick and interval bounds for soundness.
+            interval_bounds = interval_lower_bound_fn(lower, upper)
+            interval_bounds = _normalize_lower_bound_values(
+                interval_bounds,
+                num_boxes=len(lower),
+                dtype=lower.dtype,
+                device=lower.device,
             )
+            return torch.maximum(mc_bounds, interval_bounds)
 
         lower_bound_fn.mc_stats = mc_stats
         lower_bound_fn.mc_backend = mc_backend
@@ -1150,6 +1192,8 @@ def _expand_selected_boxes(
     dim: int,
     dtype: torch.dtype,
     device: torch.device,
+    incumbent: torch.Tensor | None = None,
+    grad_sign: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split the selected boxes and return terminal and child candidate pools."""
     splittable_mask = _boxes_splittable(
@@ -1201,6 +1245,15 @@ def _expand_selected_boxes(
         max_constraint_violation=max_constraint_violation,
     )
 
+    # Post-branch constraint propagation: tighten child boxes using affine,
+    # bilinear, and McCormick infeasibility filtering from constraint metadata.
+    if len(child_lower) > 0 and constraints is not None:
+        prop_lower, prop_upper, prop_feasible = propagate_constraint_boxes(
+            child_lower, child_upper, constraints,
+        )
+        child_lower = prop_lower[prop_feasible]
+        child_upper = prop_upper[prop_feasible]
+
     if len(child_lower) == 0:
         empty_boxes = torch.empty((0, dim), dtype=dtype, device=device)
         empty_bounds = torch.empty((0,), dtype=dtype, device=device)
@@ -1213,7 +1266,15 @@ def _expand_selected_boxes(
             empty_bounds,
         )
 
-    child_bounds = lower_bound_fn(child_lower, child_upper)
+    try:
+        child_bounds = lower_bound_fn(
+            child_lower, child_upper,
+            incumbent=incumbent,
+            grad_sign=grad_sign,
+        )
+    except TypeError:
+        # Fallback for lower_bound_fn that doesn't accept extra kwargs.
+        child_bounds = lower_bound_fn(child_lower, child_upper)
     child_keep = child_bounds <= gub
     return (
         terminal_lower,
@@ -1325,6 +1386,8 @@ def optimize(
     return_lower_bound: bool = False,
     return_info: bool = False,
     max_iterations: int = 200,
+    initial_incumbent: torch.Tensor | None = None,
+    initial_gub: float = float("inf"),
 ):
     """Run interval-based branch-and-bound for a mixed-integer nonlinear program.
 
@@ -1377,14 +1440,22 @@ def optimize(
         When logging is enabled, print the full variable span vector instead of
         only the scalar max span.
 
+    initial_incumbent:
+        Optional warm-start point (e.g. from a prior solve). Clamped to domain
+        and feasibility-checked before acceptance. Enables early fathoming.
+    initial_gub:
+        Starting global upper bound. Use with ``initial_incumbent`` to provide
+        a known objective value, or alone to set a cutoff.
+
     Notes
     -----
-    This MINLP loop is correctness-first. It uses interval or McCormick
-    objective lower bounds, integer-aware branching, and sampled incumbents.
-    It can also apply interval-constraint pruning and derivative-based domain
-    pruning on continuous coordinates when the problem definition provides
-    compatible metadata, but it does not perform the CALPHAD path's affine
-    propagation. The loop can stop on three explicit tolerances: a relative
+    This MINLP loop uses interval or McCormick objective lower bounds,
+    integer-aware branching, sampled incumbents with optional gradient polish,
+    and post-branch constraint propagation (affine, bilinear, and McCormick
+    infeasibility filtering). When ``bound_method="mccormick"`` and
+    ``grad_fn`` is provided, the solver uses multi-anchor McCormick
+    relaxation (midpoint + incumbent + gradient-corner anchors) for tighter
+    lower bounds. The loop can stop on three explicit tolerances: a relative
     objective gap, a maximum box width across the active frontier, or a
     maximum active-frontier variable span.
     """
@@ -1462,6 +1533,7 @@ def optimize(
         integer_indices=integer_indices,
         mc_artifacts=mc_artifacts,
         mc_backend=mc_backend,
+        grad_fn=grad_fn,
     )
 
     root_lower, root_upper = _normalize_box_batch_2d(X.lower, X.upper, dim=dim)
@@ -1495,6 +1567,16 @@ def optimize(
     if len(A) == 0:
         raise RuntimeError("No candidate boxes remain after the initial MINLP split.")
 
+    # Constraint propagation on root boxes.
+    if len(A) > 0 and constraints is not None:
+        prop_lower, prop_upper, prop_feasible = propagate_constraint_boxes(
+            A, B, constraints,
+        )
+        A = prop_lower[prop_feasible]
+        B = prop_upper[prop_feasible]
+    if len(A) == 0:
+        raise RuntimeError("No candidate boxes remain after root constraint propagation.")
+
     C = lower_bound_fn(A, B)
     if len(C) == 0:
         raise RuntimeError("No candidate boxes remain after initial MINLP setup.")
@@ -1514,10 +1596,38 @@ def optimize(
         "fallback_reasons": {},
     }
 
-    gub = torch.tensor(float("inf"), dtype=dtype, device=device)
+    gub = torch.tensor(float(initial_gub), dtype=dtype, device=device)
     current_lb = C.min()
     current_place = -1
     captured_feasible_points: list[torch.Tensor] = []
+
+    # Warm-start: if an incumbent point is provided, clamp to domain,
+    # check feasibility, and use as initial GUB to enable early fathoming.
+    if initial_incumbent is not None:
+        inc = initial_incumbent.to(dtype=dtype, device=device)
+        inc = torch.clamp(inc, min=X.lower, max=X.upper)
+        if constraints is not None:
+            cv = stack_constraint_values(constraints, inc)
+            _tol = torch.as_tensor(max_constraint_violation, dtype=dtype, device=device)
+            inc_feasible = bool(torch.all(cv <= _tol).item())
+        else:
+            inc_feasible = True
+        if inc_feasible:
+            inc_value = interval_cost(inc)
+            if bool((inc_value <= gub).item()):
+                gub = inc_value
+                current_place = inc
+
+    # Fathom initial boxes whose lower bound exceeds the (possibly warm-started) GUB.
+    if len(C) > 0 and torch.isfinite(gub):
+        initial_keep = C <= gub
+        A = A[initial_keep]
+        B = B[initial_keep]
+        C = C[initial_keep]
+
+    # Update current_lb after fathoming — the pre-fathoming value is stale.
+    if len(C) > 0:
+        current_lb = C.min()
 
     termination_reason = "active"
     certified = False
@@ -1625,6 +1735,28 @@ def optimize(
         kept_upper = B[keep_mask]
         kept_bounds = C[keep_mask]
 
+        # Gradient-sign computation for multi-anchor McCormick.
+        # Evaluates the objective gradient at the current incumbent to
+        # determine which box corners minimize/maximize the linear
+        # approximation, producing tighter McCormick cuts.
+        _grad_sign: torch.Tensor | None = None
+        _incumbent_ref: torch.Tensor | None = None
+        if not isinstance(current_place, int):
+            _incumbent_ref = current_place
+            if grad_fn is not None:
+                try:
+                    with torch.no_grad():
+                        g = grad_fn(*current_place.unbind(0))
+                        if isinstance(g, IntervalTensor):
+                            g = (g.lower + g.upper) / 2.0
+                        if isinstance(g, (list, tuple)):
+                            g = torch.stack(
+                                [t.reshape(-1)[0] if t.numel() > 1 else t.reshape(()) for t in g]
+                            )
+                        _grad_sign = torch.sign(g).detach()
+                except (RuntimeError, ValueError, TypeError, AttributeError):
+                    pass
+
         (
             terminal_lower,
             terminal_upper,
@@ -1650,6 +1782,8 @@ def optimize(
             dim=dim,
             dtype=dtype,
             device=device,
+            incumbent=_incumbent_ref,
+            grad_sign=_grad_sign,
         )
         generated_child_boxes_total += int(len(child_lower))
 

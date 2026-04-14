@@ -1440,6 +1440,39 @@ class _TraceBuilder:
     def record_binary(self, op: str, left: Any, right: Any) -> _RecordedFactor:
         left_factor = self._coerce_operand(left)
         right_factor = self._coerce_operand(right)
+
+        # Detect entropy product pattern: x * log(safe(x)).  In CALPHAD, the
+        # entropy is Piecewise((x*log(x), x>eps), (0, True)), which traces as
+        # mul(input_x, log(where(gt(input_x, eps), input_x, const_1))).
+        # We match: mul(A, log(B)) where B is either A directly, or
+        # where(cond, A, const) — i.e., log's input traces back to A through
+        # an optional Piecewise guard.
+        if op == "mul":
+            l_idx = left_factor.factor_index
+            r_idx = right_factor.factor_index
+            l_op = self.ops[l_idx] if l_idx < len(self.ops) else None
+            r_op = self.ops[r_idx] if r_idx < len(self.ops) else None
+
+            def _trace_entropy_source(log_idx, other_idx):
+                """Check if factor log_idx is log(f(other_idx)) where f is identity or where-guard."""
+                if self.ops[log_idx] != "log":
+                    return False
+                log_input = self.left_indices[log_idx]
+                # Direct: log(other_idx)
+                if log_input == other_idx:
+                    return True
+                # Through where: log(where(cond, other_idx, const))
+                if self.ops[log_input] == "where":
+                    true_branch = self.right_indices[log_input]
+                    if true_branch == other_idx:
+                        return True
+                return False
+
+            if _trace_entropy_source(r_idx, l_idx):
+                return self._append("entropy_mul", left=l_idx, right=r_idx)
+            if _trace_entropy_source(l_idx, r_idx):
+                return self._append("entropy_mul", left=r_idx, right=l_idx)
+
         return self._append(
             op,
             left=left_factor.factor_index,
@@ -1919,6 +1952,70 @@ def _evaluate_compiled_forward(
                 gcv_store[factor_index] = -left_gcc
             if need_gcc:
                 gcc_store[factor_index] = -left_gcv
+            continue
+
+        if op == "entropy_mul":
+            # Tight McCormick envelope for the convex entropy product x*log(x).
+            # left_index points to the input variable x; the log(x) factor is
+            # not used directly — we compute everything from x's bounds.
+            src_lower = lower_values[:, :, left_index]
+            src_upper = upper_values[:, :, left_index]
+            src_x = x_values[:, :, left_index]
+            src_gcv = gcv_store.get(left_index, _gcv_zero)
+            src_gcc = gcc_store.get(left_index, _gcc_zero)
+
+            # Tight interval bounds via _entropy_piecewise_bounds logic.
+            _eps = 1e-15
+            _eps_t = torch.full_like(src_lower, _eps)
+            _one_over_e = torch.full_like(src_lower, 1.0 / math.e)
+            _neg_one_over_e = torch.full_like(src_lower, -1.0 / math.e)
+            _zeros = torch.zeros_like(src_lower)
+
+            has_active = src_upper > _eps_t
+            act_lo = torch.maximum(src_lower, _eps_t)
+            act_hi = torch.where(has_active, src_upper, _eps_t)
+            f_lo = act_lo * torch.log(act_lo)
+            f_hi = act_hi * torch.log(act_hi)
+            act_min = torch.minimum(f_lo, f_hi)
+            act_max = torch.maximum(f_lo, f_hi)
+            hits_min = has_active & (act_lo <= _one_over_e) & (act_hi >= _one_over_e)
+            act_min = torch.where(hits_min, _neg_one_over_e, act_min)
+            inc_zero = src_lower <= _eps_t
+            lo = torch.where(has_active, torch.minimum(act_min, torch.where(inc_zero, _zeros, act_min)), _zeros)
+            hi = torch.where(has_active, torch.maximum(act_max, torch.where(inc_zero, _zeros, act_max)), _zeros)
+
+            lower_values[:, :, factor_index] = lo
+            upper_values[:, :, factor_index] = hi
+
+            # x*log(x) is CONVEX on (0, inf): cv = f(x_anchor), cc = secant.
+            safe = src_lower > _eps_t
+            safe_anchor = torch.clamp(src_x, min=_eps)
+            f0 = safe_anchor * torch.log(safe_anchor)
+            fp0 = torch.log(safe_anchor) + 1.0
+            safe_lo_c = torch.clamp(src_lower, min=_eps)
+            safe_hi_c = torch.clamp(src_upper, min=_eps)
+            f_lo_c = safe_lo_c * torch.log(safe_lo_c)
+            f_hi_c = safe_hi_c * torch.log(safe_hi_c)
+            denom = src_upper - src_lower
+            m = torch.where(denom == 0, fp0, (f_hi_c - f_lo_c) / denom)
+            base_cc = f_lo_c + m * (src_x - src_lower)
+
+            cv_values[:, :, factor_index] = torch.where(safe, f0, lo)
+            cc_values[:, :, factor_index] = torch.where(safe, base_cc, hi)
+            x_values[:, :, factor_index] = torch.where(safe, f0, _zeros)
+
+            if need_gcv:
+                gcv_store[factor_index] = torch.where(
+                    safe.unsqueeze(-1),
+                    fp0.unsqueeze(-1) * src_gcv,
+                    torch.zeros_like(src_gcv),
+                )
+            if need_gcc:
+                gcc_store[factor_index] = torch.where(
+                    safe.unsqueeze(-1),
+                    m.unsqueeze(-1) * src_gcc,
+                    torch.zeros_like(src_gcc),
+                )
             continue
 
         if op == "mul":

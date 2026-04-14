@@ -1485,7 +1485,11 @@ def rule_out_domains(
                 _gpu_acc_add(calphad_stats, "_gpu_composition_hull_pruned", (~hull_keep).sum(), device)
             keep[surviving_indices] = hull_keep
 
-    if grad_fn is not None and mins is not None and maxes is not None:
+    # Skip gradient pruning when constraint pruning already eliminated most
+    # boxes — the marginal benefit is small relative to the McCormick cost
+    # of evaluating gradient bounds on the survivors.
+    _constraint_prune_rate = 1.0 - (keep.sum().float() / max(num_boxes, 1))
+    if grad_fn is not None and mins is not None and maxes is not None and _constraint_prune_rate < 0.5:
         grad_lower = lower[keep]
         grad_upper = upper[keep]
         grads = _evaluate_pruning_bounds(
@@ -3137,7 +3141,9 @@ def feasibility_via_points(
 
         # Collect starting points: the best sampled point + additional random
         # projected points as diverse starts for multi-start optimization.
-        n_starts = min(64, num_domains)
+        # Adaptive multi-start: more starts when frontier is large (early
+        # iterations), fewer when frontier has converged (later iterations).
+        n_starts = min(32, max(8, num_domains // 10))
         starts = torch.rand(n_starts, dim, dtype=lower.dtype, device=lower.device)
         starts = starts * _widths + _lo_ref
         # Project onto constraint hyperplane(s).

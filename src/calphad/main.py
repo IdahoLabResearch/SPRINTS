@@ -600,7 +600,85 @@ def _reconstruct_full_point(
         if isinstance(val, tuple) and val[0] == "derived":
             # val = ("derived", source_full_idx) → value = 1 - full[source]
             full[f_idx] = 1.0 - full[val[1]]
+        elif isinstance(val, tuple) and val[0] == "mb_derived":
+            # val = ("mb_derived", sol_fn, remaining_full_indices)
+            _, sol_fn, remaining_indices = val
+            args = [full[i] for i in remaining_indices]
+            full[f_idx] = sol_fn(*args)
     return full
+
+
+def _get_phase_composition_indices(
+    reduced_symbol_names: list[str],
+    phase: str,
+) -> list[int]:
+    """Return reduced-dimension indices of site-fraction variables for a phase.
+
+    For single-sublattice phases (FCC, BCC), returns one index.
+    For multi-sublattice phases (SIGMA), returns multiple indices.
+    """
+    return [
+        i for i, name in enumerate(reduced_symbol_names)
+        if phase in name and not name.startswith("n(") and not name.startswith("n_")
+    ]
+
+
+def _build_pairwise_split_domains(
+    sub_domain: "IntervalTensor",
+    reduced_symbol_names: list[str],
+    present_phases: list[str],
+    target: float,
+    dtype,
+    device,
+) -> list["IntervalTensor"] | None:
+    """Split a two-phase domain into two cases based on the pairwise constraint.
+
+    The pairwise structure constraint forces the two phases' compositions to
+    be on opposite sides of the target value.  This function creates two
+    restricted domains — one where phase1 is CR-rich and phase2 is CR-poor,
+    and one where it's reversed — each with tighter bounds.
+
+    Returns None if the split isn't applicable (e.g., single-phase, or
+    can't identify composition variables).
+    """
+    if len(present_phases) != 2:
+        return None
+
+    phase1, phase2 = present_phases
+    comp_idx_1 = _get_phase_composition_indices(reduced_symbol_names, phase1)
+    comp_idx_2 = _get_phase_composition_indices(reduced_symbol_names, phase2)
+
+    # Only split when BOTH phases have exactly one composition variable.
+    # Multi-sublattice phases (SIGMA) have 3 site fractions — we can't
+    # bound the weighted composition sum via a single box bound.
+    if len(comp_idx_1) != 1 or len(comp_idx_2) != 1:
+        return None
+
+    domains = []
+    for high_phase_idxs, low_phase_idxs in [(comp_idx_1, comp_idx_2), (comp_idx_2, comp_idx_1)]:
+        lo = sub_domain.lower.clone()
+        hi = sub_domain.upper.clone()
+
+        # For the "high" phase (composition >= target):
+        # If single site fraction, set lower bound to target.
+        # If multiple (SIGMA), we can't directly bound the weighted sum,
+        # but we know the MINIMUM composition is achieved when all site
+        # fractions are at their lower bounds.  So this is informational
+        # only for single-variable compositions.
+        if len(high_phase_idxs) == 1:
+            idx = high_phase_idxs[0]
+            lo[idx] = max(float(lo[idx]), target)
+
+        # For the "low" phase (composition <= target):
+        if len(low_phase_idxs) == 1:
+            idx = low_phase_idxs[0]
+            hi[idx] = min(float(hi[idx]), target)
+
+        # Check the domain is non-empty.
+        if (lo <= hi + 1e-12).all():
+            domains.append(IntervalTensor(lo, hi))
+
+    return domains if domains else None
 
 
 def _extract_bilinear_terms(
@@ -1167,11 +1245,11 @@ def main():
         reduced_symbol_names = [str(s) for s in reduced_symbols]
         eliminated = full_dim - reduced_dim
         params = _adaptive_params(reduced_dim)
-        children_per_box = (params["split_points"] + 1) ** reduced_dim
+        children_per_box = (params["split_points"] + 1) ** params["split_dimensions"]
         print(
             f"[sub-problem {sp_idx+1}/{num_subproblems}] "
             f"phases={label}  reduced_dim={reduced_dim}  eliminated={eliminated}  "
-            f"split_dims={max(1, reduced_dim)}  "
+            f"split_dims={params['split_dimensions']}  "
             f"top_k={params['top_k_boxes']}  "
             f"isp={params['initial_split_points']}  "
             f"npoints={params['npoints']}  "
@@ -1300,6 +1378,25 @@ def main():
             torch.ones(reduced_dim, dtype=dtype, device=device),
         )
 
+        # If a SIGMA site fraction was eliminated via mass-balance substitution,
+        # restrict the phase amount away from 1 (where the denominator vanishes).
+        # The n_phase = 1 boundary is already covered by the single-phase sub-problem.
+        _has_mb_derived = any(
+            isinstance(v, tuple) and v[0] == "mb_derived" for v in fixed_values.values()
+        )
+        if _has_mb_derived:
+            # Find the phase-amount variable in the reduced symbols and cap its upper bound.
+            for i, name in enumerate(reduced_symbol_names):
+                if name.startswith("n(") or name.startswith("n_"):
+                    sub_domain = IntervalTensor(
+                        sub_domain.lower,
+                        torch.minimum(sub_domain.upper,
+                                      torch.where(torch.arange(reduced_dim, device=device) == i,
+                                                  torch.tensor(1.0 - 1e-8, dtype=dtype, device=device),
+                                                  sub_domain.upper)),
+                    )
+                    break
+
         # Tighten via constraint propagation on the reduced domain.
         tightened_lower, tightened_upper, feasible = propagate_constraint_boxes(
             sub_domain.lower, sub_domain.upper, sub_constraints,
@@ -1323,6 +1420,8 @@ def main():
                 if isinstance(val, tuple) and val[0] == "derived":
                     src_name = symbol_order[val[1]]
                     print(f"    [{f_idx}] {symbol_order[f_idx]}: = 1 - {src_name}")
+                elif isinstance(val, tuple) and val[0] == "mb_derived":
+                    print(f"    [{f_idx}] {symbol_order[f_idx]}: = f(mass_balance)")
                 else:
                     print(f"    [{f_idx}] {symbol_order[f_idx]}: {val}")
 
@@ -1377,17 +1476,77 @@ def main():
                     torch.tensor(reduced_to_full, dtype=torch.long, device=device)
                 ]
 
-            result = _run_optimize(
-                setup, args, sub_domain,
-                initial_gub=running_gub,
-                artifacts_override=sub_artifacts,
-                initial_incumbent=projected_incumbent,
+            # Pairwise domain splitting: for two-phase sub-problems, the
+            # pairwise structure constraint forces compositions on opposite
+            # sides of the target.  Split the domain into two half-boxes
+            # and solve each — tighter initial bounds → faster convergence.
+            # Pairwise domain splitting: only for sub-problems where BOTH
+            # phases have single-variable compositions (e.g., FCC+BCC).  For
+            # multi-sublattice phases (SIGMA), the split doesn't help because
+            # the 3 site fractions dominate the McCormick looseness.
+            target_comp = float(X_TARGET.get("CR", 0.4))
+            split_domains = _build_pairwise_split_domains(
+                sub_domain, reduced_symbol_names, present_phases,
+                target_comp, dtype, device,
             )
-            if args.catch_feasible:
-                sp_point_reduced, sp_value, sp_lb, sp_feasible = result
+            if split_domains and len(split_domains) == 2:
+                print(f"  pairwise split: solving 2 sub-subcases")
+                _best_sp_point = None
+                _best_sp_value = float("inf")
+                _best_sp_lb = float("inf")
+                _best_sp_feasible = None
+                for case_idx, case_domain in enumerate(split_domains):
+                    # Tighten via constraint propagation.
+                    t_lo, t_hi, t_feas = propagate_constraint_boxes(
+                        case_domain.lower, case_domain.upper, sub_constraints,
+                    )
+                    if bool(t_feas.all().item()):
+                        case_domain = IntervalTensor(t_lo, t_hi)
+                    case_widths = case_domain.upper - case_domain.lower
+                    if (case_widths <= 1e-12).all():
+                        mid = (case_domain.lower + case_domain.upper) / 2
+                        val = sub_artifacts["interval_cost"](mid)
+                        print(f"    case {case_idx+1}: single point, obj={float(val):.6g}")
+                        if float(val) < _best_sp_value:
+                            _best_sp_value = float(val)
+                            _best_sp_point = mid
+                            _best_sp_lb = float(val)
+                        continue
+                    case_result = _run_optimize(
+                        setup, args, case_domain,
+                        initial_gub=running_gub,
+                        artifacts_override=sub_artifacts,
+                        initial_incumbent=projected_incumbent,
+                    )
+                    if args.catch_feasible:
+                        c_pt, c_val, c_lb, c_feas = case_result
+                    else:
+                        c_pt, c_val, c_lb = case_result
+                        c_feas = None
+                    c_val_f = float(c_val)
+                    print(f"    case {case_idx+1}: obj={c_val_f:.6g}  lb={float(c_lb):.6g}")
+                    if c_val_f < _best_sp_value:
+                        _best_sp_value = c_val_f
+                        _best_sp_point = c_pt
+                        _best_sp_lb = float(c_lb)
+                        _best_sp_feasible = c_feas
+                    running_gub = min(running_gub, c_val_f)
+                sp_point_reduced = _best_sp_point
+                sp_value = torch.tensor(_best_sp_value, dtype=dtype, device=device)
+                sp_lb = torch.tensor(_best_sp_lb, dtype=dtype, device=device)
+                sp_feasible = _best_sp_feasible
             else:
-                sp_point_reduced, sp_value, sp_lb = result
-                sp_feasible = None
+                result = _run_optimize(
+                    setup, args, sub_domain,
+                    initial_gub=running_gub,
+                    artifacts_override=sub_artifacts,
+                    initial_incumbent=projected_incumbent,
+                )
+                if args.catch_feasible:
+                    sp_point_reduced, sp_value, sp_lb, sp_feasible = result
+                else:
+                    sp_point_reduced, sp_value, sp_lb = result
+                    sp_feasible = None
 
         # 7. Map solution back to full dimensions.
         sp_point = _reconstruct_full_point(
@@ -1419,6 +1578,10 @@ def main():
             for f_idx, val in fixed_values.items():
                 if isinstance(val, tuple) and val[0] == "derived":
                     full_feasible[:, f_idx] = 1.0 - full_feasible[:, val[1]]
+                elif isinstance(val, tuple) and val[0] == "mb_derived":
+                    _, sol_fn, remaining_indices = val
+                    args = [full_feasible[:, i] for i in remaining_indices]
+                    full_feasible[:, f_idx] = sol_fn(*args)
             best_feasible_points.append(full_feasible)
 
     optimize_elapsed = time.perf_counter() - optimize_start
