@@ -116,6 +116,55 @@ def _constraint_lower_matrix(values, *, num_boxes: int) -> torch.Tensor:
     return raw.reshape(-1, num_boxes)
 
 
+def _constraint_upper_matrix(values, *, num_boxes: int) -> torch.Tensor:
+    """Normalize interval constraint uppers into shape `(m, num_boxes)`."""
+    if isinstance(values, IntervalTensor):
+        raw = values.upper
+    elif isinstance(values, torch.Tensor):
+        raw = values
+    elif isinstance(values, (tuple, list)):
+        outputs = tuple(values)
+        if len(outputs) == 0:
+            return torch.empty((0, num_boxes))
+        first = outputs[0]
+        if isinstance(first, IntervalTensor):
+            like = first.upper
+            raw = torch.stack(
+                tuple(
+                    value.upper
+                    if isinstance(value, IntervalTensor)
+                    else torch.full_like(like, float(value))
+                    for value in outputs
+                ),
+                dim=0,
+            )
+        else:
+            like = first if isinstance(first, torch.Tensor) else torch.as_tensor(first)
+            raw = torch.stack(
+                tuple(
+                    value
+                    if isinstance(value, torch.Tensor)
+                    else torch.full_like(like, float(value))
+                    for value in outputs
+                ),
+                dim=0,
+            )
+    else:
+        raise TypeError(f"Unsupported constraint output type: {type(values)!r}")
+
+    if raw.ndim == 0:
+        return raw.reshape(1, 1)
+    if raw.ndim == 1:
+        if num_boxes == 1:
+            return raw.reshape(-1, 1)
+        return raw.reshape(1, -1)
+    if raw.shape[-1] == num_boxes:
+        return raw.reshape(-1, num_boxes)
+    if raw.shape[0] == num_boxes:
+        return raw.transpose(0, 1).reshape(-1, num_boxes)
+    return raw.reshape(-1, num_boxes)
+
+
 def _constraint_value_matrix(values: torch.Tensor, *, num_points: int) -> torch.Tensor:
     """Normalize pointwise constraint values into shape `(m, num_points)`."""
     if values.ndim == 0:
@@ -197,6 +246,157 @@ def _filter_by_interval_constraints(
     if return_keep_mask:
         return kept_lower, kept_upper, keep_mask
     return kept_lower, kept_upper
+
+
+def _objective_value_vector(
+    values,
+    *,
+    count: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize objective point evaluations into a flat vector of length `count`."""
+    if isinstance(values, IntervalTensor):
+        raw = values.lower
+    elif isinstance(values, torch.Tensor):
+        raw = values
+    else:
+        raw = torch.as_tensor(values, dtype=dtype, device=device)
+    vector = raw.to(dtype=dtype, device=device).reshape(-1)
+    if vector.numel() != count:
+        raise ValueError(f"Expected {count} objective values, got {vector.numel()}.")
+    return vector
+
+
+def _objective_interval_vectors(
+    values,
+    *,
+    count: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize interval objective evaluations into flat lower/upper vectors."""
+    if isinstance(values, IntervalTensor):
+        lower = values.lower.to(dtype=dtype, device=device).reshape(-1)
+        upper = values.upper.to(dtype=dtype, device=device).reshape(-1)
+    elif isinstance(values, torch.Tensor):
+        lower = values.to(dtype=dtype, device=device).reshape(-1)
+        upper = lower.clone()
+    else:
+        scalar = torch.as_tensor(values, dtype=dtype, device=device).reshape(-1)
+        lower = scalar
+        upper = scalar.clone()
+    if lower.numel() != count or upper.numel() != count:
+        raise ValueError(
+            f"Expected {count} interval objective values, got ({lower.numel()}, {upper.numel()})."
+        )
+    return lower, upper
+
+
+def _recover_frontier_midpoint_incumbent(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    integer_mask: torch.Tensor,
+    interval_cost: Callable,
+    constraints: Callable | None,
+    max_constraint_violation: float,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+    """Try to recover one feasible incumbent from the final frontier midpoints."""
+    if len(lower) == 0:
+        return None, None, 0
+
+    canonical_lower, canonical_upper, hull_feasible = _canonicalize_integer_bounds(
+        lower,
+        upper,
+        integer_mask=integer_mask,
+    )
+    if not bool(hull_feasible.any().item()):
+        return None, None, 0
+
+    candidate_lower = canonical_lower[hull_feasible]
+    candidate_upper = canonical_upper[hull_feasible]
+    midpoint_points = (candidate_lower + candidate_upper) / 2.0
+    if bool(integer_mask.any().item()):
+        int_idx = torch.nonzero(integer_mask, as_tuple=False).flatten()
+        midpoint_points[:, int_idx] = torch.round(midpoint_points[:, int_idx])
+        midpoint_points[:, int_idx] = torch.minimum(
+            torch.maximum(midpoint_points[:, int_idx], candidate_lower[:, int_idx]),
+            candidate_upper[:, int_idx],
+        )
+
+    if constraints is None:
+        feasible_mask = torch.ones(
+            (midpoint_points.shape[0],),
+            dtype=torch.bool,
+            device=midpoint_points.device,
+        )
+    else:
+        values = stack_constraint_values(constraints, midpoint_points.transpose(0, 1))
+        if isinstance(values, IntervalTensor):
+            values = values.lower
+        values = _constraint_value_matrix(values, num_points=midpoint_points.shape[0]).to(
+            dtype=midpoint_points.dtype,
+            device=midpoint_points.device,
+        )
+        tol = torch.as_tensor(
+            max_constraint_violation,
+            dtype=values.dtype,
+            device=values.device,
+        )
+        feasible_mask = torch.all(values <= tol, dim=0)
+
+    feasible_count = int(feasible_mask.sum().item())
+    if feasible_count == 0:
+        return None, None, 0
+
+    all_costs = _objective_value_vector(
+        interval_cost(midpoint_points.transpose(0, 1)),
+        count=midpoint_points.shape[0],
+        dtype=midpoint_points.dtype,
+        device=midpoint_points.device,
+    )
+    inf_value = torch.full((), float("inf"), dtype=all_costs.dtype, device=all_costs.device)
+    all_costs = torch.where(feasible_mask & torch.isfinite(all_costs), all_costs, inf_value)
+    best_idx = all_costs.argmin(dim=0)
+    best_cost = all_costs[best_idx]
+    if not bool(torch.isfinite(best_cost).item()):
+        return None, None, feasible_count
+    return midpoint_points[best_idx], best_cost, feasible_count
+
+
+def _compute_frontier_objective_interval(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    interval_cost: Callable,
+    current_lb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return one objective interval covering the remaining active frontier."""
+    if len(lower) == 0:
+        return None
+
+    try:
+        values = interval_cost(create_tensor_tuple(lower, upper))
+    except (AttributeError, NotImplementedError, RuntimeError, TypeError, ValueError):
+        return None
+
+    lower_vec, upper_vec = _objective_interval_vectors(
+        values,
+        count=lower.shape[0],
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    finite_mask = torch.isfinite(upper_vec)
+    if not bool(finite_mask.any().item()):
+        return None
+
+    upper_bound = upper_vec[finite_mask].min()
+    lower_bound = current_lb
+    if not bool(torch.isfinite(lower_bound).item()):
+        lower_bound = lower_vec[finite_mask].min()
+    upper_bound = torch.maximum(upper_bound, lower_bound)
+    return lower_bound, upper_bound
 
 
 def _expand_small_integer_boxes(
@@ -1811,12 +2011,69 @@ def optimize(
             current_lb,
             its,
         )
+    frontier_midpoint_feasible_count = 0
+    frontier_incumbent_recovered = False
+    reported_interval_lower = current_lb.detach().clone()
+    reported_interval_upper: torch.Tensor | None = None
+    reported_interval_kind = "none"
+    reported_value_kind = "none"
+
     if isinstance(current_place, int):
-        value = torch.tensor(float("inf"), dtype=dtype, device=device)
+        recovered_point, recovered_value, frontier_midpoint_feasible_count = _recover_frontier_midpoint_incumbent(
+            A,
+            B,
+            integer_mask=integer_mask,
+            interval_cost=interval_cost,
+            constraints=constraints,
+            max_constraint_violation=max_constraint_violation,
+        )
+        if recovered_point is not None and recovered_value is not None:
+            current_place = recovered_point
+            gub = recovered_value
+            frontier_incumbent_recovered = True
+            reported_interval_kind = "frontier_recovered_feasible_point"
+            reported_value_kind = "frontier_recovered_feasible_point"
+            termination_metrics = _collect_termination_metrics(
+                A,
+                B,
+                gub=gub,
+                current_lb=current_lb,
+                dim=dim,
+            )
+        else:
+            frontier_interval = _compute_frontier_objective_interval(
+                A,
+                B,
+                interval_cost=interval_cost,
+                current_lb=current_lb,
+            )
+            if frontier_interval is not None:
+                reported_interval_lower, reported_interval_upper = frontier_interval
+                reported_interval_kind = "frontier_conditional"
+                reported_value_kind = "frontier_interval_upper_conditional"
+            elif termination_reason == "frontier_exhausted":
+                reported_value_kind = "infeasible"
+                reported_interval_kind = "infeasible"
+            else:
+                reported_value_kind = "unresolved_without_incumbent"
+                reported_interval_kind = "none"
+
+    if isinstance(current_place, int):
         point = -1
+        if reported_interval_upper is None:
+            value = torch.tensor(float("inf"), dtype=dtype, device=device)
+        else:
+            value = reported_interval_upper
     else:
         value = interval_cost(current_place)
         point = current_place
+        reported_interval_upper = value.detach().clone()
+        if frontier_incumbent_recovered:
+            reported_value_kind = "frontier_recovered_feasible_point"
+            reported_interval_kind = "frontier_recovered_feasible_point"
+        else:
+            reported_value_kind = "incumbent"
+            reported_interval_kind = "certified_incumbent"
 
     feasible_points = None
     if catch_feasible:
@@ -1853,6 +2110,15 @@ def optimize(
             "incumbent_found": not isinstance(point, int),
             "lower_bound": current_lb,
             "upper_bound": gub,
+            "feasibility_status": (
+                "feasible_incumbent"
+                if not isinstance(point, int)
+                else (
+                    "infeasible"
+                    if reported_value_kind == "infeasible"
+                    else "unknown"
+                )
+            ),
             "bound_method": bound_method,
             "optimizer_rule": optimizer_rule,
             "mc_backend": mc_backend,
@@ -1876,6 +2142,12 @@ def optimize(
             "frontier_variable_spans": termination_metrics["frontier_variable_spans"],
             "max_frontier_variable_span": termination_metrics["max_frontier_variable_span"],
             "incumbent_constraint_values": incumbent_constraint_values,
+            "frontier_incumbent_recovered": frontier_incumbent_recovered,
+            "frontier_midpoint_feasible_count": frontier_midpoint_feasible_count,
+            "reported_value_kind": reported_value_kind,
+            "reported_objective_interval_lower": reported_interval_lower,
+            "reported_objective_interval_upper": reported_interval_upper,
+            "reported_objective_interval_kind": reported_interval_kind,
         }
 
     return _build_result(

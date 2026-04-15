@@ -19,11 +19,11 @@ from optimizer.MINLP import optimize
 
 BOUND_METHOD = "interval"
 OPTIMIZER_RULE = "points"
-EPSILON = 1e-2
-MAX_CONSTRAINT_VIOLATION = 0
+EPSILON = 1e-4
+MAX_CONSTRAINT_VIOLATION = 1e-8
 RELATIVE_GAP_TOLERANCE = EPSILON
-BOX_WIDTH_TOLERANCE = EPSILON
-FRONTIER_SPAN_TOLERANCE = EPSILON
+BOX_WIDTH_TOLERANCE = 1e-16
+FRONTIER_SPAN_TOLERANCE = 1e-10
 INITIAL_SPLIT_DIMENSIONS = 17
 SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
@@ -41,11 +41,11 @@ FAMILY_CHOICES = tuple(dict.fromkeys(spec.source_family for spec in BENCHMARK_SP
 
 def configure_runtime(device: str = "auto") -> torch.device:
     """Apply deterministic runtime defaults once for the suite."""
-    torch.use_deterministic_algorithms(True)
+    torch.use_deterministic_algorithms(False)
     torch.manual_seed(0)
     torch.set_default_dtype(torch.float64)
     torch.set_printoptions(precision=16)
-    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.deterministic = False
     torch.backends.cudnn.benchmark = True
     if device == "auto":
         resolved = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -190,9 +190,25 @@ def _run_one_benchmark(
     if not isinstance(point, int):
         point = point.to(device=device)
     returned_residual = None if isinstance(point, int) else _max_constraint_violation(constraints, point)
+    reported_value_kind = info.get("reported_value_kind")
+    reported_interval_lower = info.get("reported_objective_interval_lower")
+    reported_interval_upper = info.get("reported_objective_interval_upper")
 
     print(f"  returned point type: {type(point).__name__}")
-    print(f"  objective value: {float(value.item()):.15f}")
+    if reported_value_kind == "incumbent":
+        print(f"  objective value: {float(value.item()):.15f}")
+    elif reported_value_kind == "frontier_recovered_feasible_point":
+        print(f"  recovered frontier objective value: {float(value.item()):.15f}")
+    elif reported_value_kind == "frontier_interval_upper_conditional":
+        print("  no feasible incumbent was found")
+        print(
+            "  conditional objective interval over the terminal frontier: "
+            f"[{float(reported_interval_lower.item()):.15f}, {float(reported_interval_upper.item()):.15f}]"
+        )
+    elif reported_value_kind == "infeasible":
+        print("  no feasible region remained on the terminal frontier")
+    else:
+        print("  no feasible incumbent or frontier objective interval was found")
     print(f"  lower bound: {float(lower_bound.item()):.15f}")
     if returned_residual is not None:
         print(f"  max constraint value at returned point: {returned_residual:.6e}")
@@ -204,7 +220,14 @@ def _run_one_benchmark(
         "name": benchmark.name,
         "status": "ok",
         "termination_reason": info["termination_reason"],
-        "objective": float(value.item()),
+        "objective": float(value.item()) if reported_value_kind in {"incumbent", "frontier_recovered_feasible_point"} else None,
+        "objective_interval": (
+            float(reported_interval_lower.item()),
+            float(reported_interval_upper.item()),
+        )
+        if reported_interval_upper is not None
+        else None,
+        "objective_kind": reported_value_kind,
         "lower_bound": float(lower_bound.item()),
     }
 
@@ -218,6 +241,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bound-method", default=BOUND_METHOD, choices=("interval", "mccormick"))
     parser.add_argument("--optimizer-rule", default=OPTIMIZER_RULE, choices=("points", "newton"))
     parser.add_argument("--epsilon", type=float, default=EPSILON)
+    parser.add_argument("--box-width-tolerance", type=float, default=BOX_WIDTH_TOLERANCE)
     parser.add_argument("--split-points", type=int, default=SPLIT_POINTS)
     parser.add_argument("--initial-split-points", type=int, default=INITIAL_SPLIT_POINTS)
     parser.add_argument("--split-dimensions", type=int, default=SPLIT_DIMENSIONS)
@@ -241,7 +265,7 @@ def main():
         "optimizer_rule": args.optimizer_rule,
         "epsilon": args.epsilon,
         "relative_gap_tolerance": args.epsilon,
-        "box_width_tolerance": args.epsilon,
+        "box_width_tolerance": args.box_width_tolerance,
         "frontier_span_tolerance": args.epsilon,
         "max_constraint_violation": MAX_CONSTRAINT_VIOLATION,
         "split_dimensions": args.split_dimensions,
@@ -302,11 +326,25 @@ def main():
     print()
     print("summary")
     for item in summary:
-        print(
-            f"  {item['name']}: status={item['status']}, "
-            f"termination={item['termination_reason']}, "
-            f"objective={item['objective']}, lower_bound={item['lower_bound']}"
-        )
+        if item.get("objective_kind") == "frontier_interval_upper_conditional":
+            interval = item["objective_interval"]
+            print(
+                f"  {item['name']}: status={item['status']}, "
+                f"termination={item['termination_reason']}, "
+                f"conditional_objective_interval=[{interval[0]}, {interval[1]}], lower_bound={item['lower_bound']}"
+            )
+        elif item.get("objective_kind") == "infeasible":
+            print(
+                f"  {item['name']}: status={item['status']}, "
+                f"termination={item['termination_reason']}, "
+                f"objective=infeasible, lower_bound={item['lower_bound']}"
+            )
+        else:
+            print(
+                f"  {item['name']}: status={item['status']}, "
+                f"termination={item['termination_reason']}, "
+                f"objective={item['objective']}, lower_bound={item['lower_bound']}"
+            )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# NLP written by GAMS Convert at 02/17/22 17:19:06
+# MINLP written by GAMS Convert at 02/17/22 17:19:48
 #
 # Equation counts
 #     Total        E        G        L        N        X        C        B
@@ -7,7 +7,7 @@
 # Variable counts
 #                  x        b        i      s1s      s2s       sc       si
 #     Total     cont   binary  integer     sos1     sos2    scont     sint
-#         1        1        0        0        0        0        0        0
+#         4        0        0        4        0        0        0        0
 # FX      0
 #
 # Nonzero counts
@@ -20,8 +20,11 @@ from pyomo.environ import *
 
 model = m = ConcreteModel()
 
-m.x1 = Var(within=Reals, bounds=(-2,11), initialize=10)
+m.i1 = Var(within=Integers, bounds=(12,60), initialize=12)
+m.i2 = Var(within=Integers, bounds=(12,60), initialize=12)
+m.i3 = Var(within=Integers, bounds=(12,60), initialize=12)
+m.i4 = Var(within=Integers, bounds=(12,60), initialize=12)
 
-m.obj = Objective(sense=minimize, expr= m.x1**6 - 2.08 * m.x1**5 + 0.4875 *
-    m.x1**4 + 7.1 * m.x1**3 - 3.95 * m.x1**2 - m.x1 + 0.1)
+m.obj = Objective(sense=minimize, expr= (-m.i1 * m.i2 / (m.i3 * m.i4) +
+    0.14427932477276)**2)
 

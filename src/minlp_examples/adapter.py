@@ -690,8 +690,33 @@ def _solve_nonlinear_target(
     return accepted_rhs[0], None
 
 
+def _is_integer_valued_affine_expr(
+    expr: sp.Expr,
+    *,
+    variable_specs_by_name: dict[str, VariableSpec],
+) -> bool:
+    free_symbols = tuple(sorted(expr.free_symbols, key=lambda symbol: symbol.name))
+    if any(variable_specs_by_name[symbol.name].kind not in {"binary", "integer"} for symbol in free_symbols):
+        return False
+
+    try:
+        expanded = sp.expand(expr)
+        if free_symbols:
+            poly = sp.Poly(expanded, *free_symbols, domain="QQ")
+            if poly.total_degree() > 1:
+                return False
+            coefficients = poly.coeffs()
+        else:
+            coefficients = [sp.nsimplify(expanded)]
+    except (sp.PolynomialError, TypeError, ValueError):
+        return False
+
+    return all(bool(sp.nsimplify(coefficient).is_integer) for coefficient in coefficients)
+
+
 def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
     variable_names = parsed.variable_names
+    variable_specs_by_name = {spec.name: spec for spec in parsed.variable_specs}
     bounds_by_name = {
         name: (lower, upper)
         for name, lower, upper in zip(variable_names, parsed.lower_bounds, parsed.upper_bounds)
@@ -716,8 +741,6 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
             continue
 
         for variable_spec in reversed(parsed.variable_specs):
-            if variable_spec.kind != "continuous":
-                continue
             if variable_spec.name in eliminated_names:
                 continue
 
@@ -731,7 +754,7 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
                 variable_order=variable_names,
                 bounds_by_name=bounds_by_name,
             )
-            if rhs is None:
+            if rhs is None and variable_spec.kind == "continuous":
                 rhs, _reason = _solve_nonlinear_target(
                     reduced_eq,
                     target=target,
@@ -748,6 +771,13 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
                     existing_rhs.subs(one_step)
                 )
             candidate_substitutions[target] = sp.simplify(rhs)
+
+            candidate_rhs = candidate_substitutions[target]
+            if variable_spec.kind in {"binary", "integer"} and not _is_integer_valued_affine_expr(
+                candidate_rhs,
+                variable_specs_by_name=variable_specs_by_name,
+            ):
+                continue
 
             if not _substitutions_are_interval_safe(
                 candidate_substitutions,
