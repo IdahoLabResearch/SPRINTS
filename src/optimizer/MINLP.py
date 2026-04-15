@@ -30,6 +30,105 @@ from utilities.utils import (
 SMALL_INTEGER_ENUMERATION_WIDTH = -1
 
 
+def _extract_affine_metadata(
+    constraints: Callable,
+    *,
+    dim: int,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+) -> None:
+    """Probe the constraint callable to detect and attach affine structure.
+
+    For each constraint row ``g_i(x) <= 0``, independently test whether it is
+    affine by evaluating at the domain midpoint, axis-shifted probes, and a
+    random verification point.  Rows that pass the affinity check are attached
+    as ``affine_a`` and ``affine_b`` on the callable; non-affine rows are
+    skipped.  This enables ``propagate_constraint_boxes`` to tighten box
+    bounds using the detected linear structure even when other constraints are
+    nonlinear.
+
+    Modifies ``constraints`` in-place (attaches attributes).  Does nothing if
+    metadata already exists.
+    """
+    if constraints is None:
+        return
+    if getattr(constraints, "affine_a", None) is not None:
+        return
+    if getattr(constraints, "linear_a_ub", None) is not None:
+        return
+
+    dtype = lower.dtype
+    device = lower.device
+    mid = ((lower + upper) / 2).reshape(-1)
+
+    # Evaluate at midpoint.
+    try:
+        g0 = constraints(mid)
+    except Exception:
+        return
+    if not isinstance(g0, torch.Tensor):
+        try:
+            g0 = torch.as_tensor(g0, dtype=dtype, device=device)
+        except Exception:
+            return
+    g0 = g0.reshape(-1).to(dtype=dtype, device=device).detach()
+    m = g0.numel()
+    if m == 0:
+        return
+
+    # Probe each dimension: shift midpoint by a small delta along axis j.
+    delta = (upper - lower).reshape(-1).clamp(min=1e-10) * 0.1
+    a_full = torch.zeros((m, dim), dtype=dtype, device=device)
+
+    for j in range(dim):
+        probe = mid.clone()
+        probe[j] = probe[j] + delta[j]
+        try:
+            gj = constraints(probe)
+        except Exception:
+            return
+        if not isinstance(gj, torch.Tensor):
+            try:
+                gj = torch.as_tensor(gj, dtype=dtype, device=device)
+            except Exception:
+                return
+        gj = gj.reshape(-1).to(dtype=dtype, device=device).detach()
+        if gj.numel() != m:
+            return
+        a_full[:, j] = (gj - g0) / delta[j]
+
+    b_full = g0 - a_full @ mid
+
+    # Per-row affinity verification at a random point.
+    test_point = lower.reshape(-1) + torch.rand(dim, dtype=dtype, device=device) * (upper - lower).reshape(-1)
+    try:
+        g_test = constraints(test_point)
+    except Exception:
+        return
+    if not isinstance(g_test, torch.Tensor):
+        try:
+            g_test = torch.as_tensor(g_test, dtype=dtype, device=device)
+        except Exception:
+            return
+    g_test = g_test.reshape(-1).to(dtype=dtype, device=device).detach()
+    if g_test.numel() != m:
+        return
+
+    predicted = a_full @ test_point + b_full
+    residuals = (g_test - predicted).abs()
+    # Per-row tolerance: relative to constraint magnitude + absolute floor.
+    row_scale = torch.maximum(g0.abs(), (a_full @ mid + b_full).abs()).clamp(min=1.0)
+    affine_mask = residuals < row_scale * 1e-6 + 1e-10
+
+    n_affine = int(affine_mask.sum().item())
+    if n_affine == 0:
+        return
+
+    # Extract only the affine rows.
+    constraints.affine_a = a_full[affine_mask]
+    constraints.affine_b = b_full[affine_mask]
+
+
 def _normalize_integer_mask(
     integer_indices: Sequence[int] | torch.Tensor | None,
     *,
@@ -1051,6 +1150,11 @@ def _build_minlp_lower_bound_fn(
     )
     if bound_method == "interval":
         return interval_lower_bound_fn
+    if bound_method == "affine":
+        return build_lower_bound_fn(
+            interval_cost,
+            bound_method="affine",
+        )
     if bound_method == "mccormick":
         mc_stats = {}
         mc_lower_bound_fn = build_lower_bound_fn(
@@ -1105,7 +1209,7 @@ def _build_minlp_lower_bound_fn(
         lower_bound_fn.mc_backend = mc_backend
         return lower_bound_fn
     raise ValueError(
-        f"Unsupported bound_method {bound_method!r}. Expected 'interval' or 'mccormick'."
+        f"Unsupported bound_method {bound_method!r}. Expected 'interval', 'affine', or 'mccormick'."
     )
 
 
@@ -1665,6 +1769,16 @@ def optimize(
     dim = int(X.lower.numel())
     device = X.lower.device
     dtype = X.lower.dtype
+
+    # Auto-detect affine constraint structure for propagation.
+    if constraints is not None:
+        _extract_affine_metadata(
+            constraints,
+            dim=dim,
+            lower=X.lower,
+            upper=X.upper,
+        )
+
     if optimizer_rule not in {"points", "newton"}:
         raise ValueError(
             f"Unsupported optimizer_rule {optimizer_rule!r}. Expected 'points' or 'newton'."

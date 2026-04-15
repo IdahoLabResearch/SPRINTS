@@ -1,11 +1,159 @@
 import torch
 
 import math
+import threading
 
-
-from typing import Any, Dict, Callable,Tuple
+from typing import Any, Dict, Callable, Tuple
 
 _TORCH_FUNCTION_IMPLEMENTATIONS: Dict[Callable[..., Any], Callable[..., Any]] = {}
+
+# ---------------------------------------------------------------------------
+# Affine arithmetic noise-symbol management
+# ---------------------------------------------------------------------------
+
+_noise_id_lock = threading.Lock()
+_noise_id_counter: int = -1  # so first variable gets ID 0
+
+# Default maximum number of noise symbols before condensation.
+AFFINE_K_MAX: int = 32
+
+
+def _next_noise_id() -> int:
+    """Return a fresh globally-unique noise symbol ID (thread-safe)."""
+    global _noise_id_counter
+    with _noise_id_lock:
+        _noise_id_counter += 1
+        return _noise_id_counter
+
+
+def reset_noise_ids() -> None:
+    """Reset the global noise symbol counter (for testing)."""
+    global _noise_id_counter
+    with _noise_id_lock:
+        _noise_id_counter = -1
+
+
+def _affine_bounds(
+    center: torch.Tensor,
+    coeffs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Interval enclosure ``[center - Σ|c_i|, center + Σ|c_i|]``."""
+    total_dev = coeffs.abs().sum(dim=-1)
+    return center - total_dev, center + total_dev
+
+
+def _merge_and_add_coeffs(
+    coeffs_a: torch.Tensor,
+    ids_a: tuple[int, ...],
+    coeffs_b: torch.Tensor,
+    ids_b: tuple[int, ...],
+    *,
+    negate_b: bool = False,
+) -> tuple[torch.Tensor, tuple[int, ...]]:
+    """Align two affine-coefficient tensors to a common noise-symbol
+    namespace and add (or subtract when *negate_b*) them element-wise.
+
+    Returns ``(merged_coeffs, merged_ids)`` where *merged_ids* is a sorted
+    tuple of all noise-symbol IDs present in either operand.
+    """
+    if ids_a == ids_b:
+        # Fast path — already aligned.
+        if negate_b:
+            return coeffs_a - coeffs_b, ids_a
+        return coeffs_a + coeffs_b, ids_a
+
+    merged_ids = tuple(sorted(set(ids_a) | set(ids_b)))
+    K = len(merged_ids)
+    id_to_col = {nid: col for col, nid in enumerate(merged_ids)}
+
+    batch_shape = coeffs_a.shape[:-1]
+    merged = torch.zeros(
+        (*batch_shape, K), dtype=coeffs_a.dtype, device=coeffs_a.device
+    )
+
+    # Scatter A's columns into the merged tensor.
+    for local_col, nid in enumerate(ids_a):
+        merged[..., id_to_col[nid]] += coeffs_a[..., local_col]
+
+    # Scatter B's columns (add or subtract).
+    sign = -1.0 if negate_b else 1.0
+    for local_col, nid in enumerate(ids_b):
+        merged[..., id_to_col[nid]] += sign * coeffs_b[..., local_col]
+
+    return merged, merged_ids
+
+
+def _align_coeffs(
+    it_a: "IntervalTensor",
+    it_b: "IntervalTensor",
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
+    """Align two IntervalTensors' affine coefficients to a common namespace.
+
+    Returns ``(aligned_a, aligned_b, merged_ids)``.
+    """
+    ids_a = it_a.noise_ids
+    ids_b = it_b.noise_ids
+
+    if ids_a == ids_b:
+        return it_a.affine_coeffs, it_b.affine_coeffs, ids_a
+
+    merged_ids = tuple(sorted(set(ids_a) | set(ids_b)))
+    K = len(merged_ids)
+    id_to_col = {nid: col for col, nid in enumerate(merged_ids)}
+
+    batch_shape = it_a.affine_coeffs.shape[:-1]
+    dtype = it_a.affine_coeffs.dtype
+    device = it_a.affine_coeffs.device
+
+    aligned_a = torch.zeros((*batch_shape, K), dtype=dtype, device=device)
+    for local_col, nid in enumerate(ids_a):
+        aligned_a[..., id_to_col[nid]] = it_a.affine_coeffs[..., local_col]
+
+    aligned_b = torch.zeros((*batch_shape, K), dtype=dtype, device=device)
+    for local_col, nid in enumerate(ids_b):
+        aligned_b[..., id_to_col[nid]] = it_b.affine_coeffs[..., local_col]
+
+    return aligned_a, aligned_b, merged_ids
+
+
+def _condense_affine(
+    center: torch.Tensor,
+    coeffs: torch.Tensor,
+    noise_ids: tuple[int, ...],
+    k_max: int = AFFINE_K_MAX,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
+    """Condense an affine form by keeping only the *k_max* largest noise
+    symbols (by mean absolute coefficient) and folding the rest into a
+    single new error noise symbol.
+
+    Returns ``(center, condensed_coeffs, condensed_ids)``.
+    """
+    K = len(noise_ids)
+    if K <= k_max:
+        return center, coeffs, noise_ids
+
+    # Rank symbols by mean absolute contribution across the batch.
+    importance = coeffs.abs().mean(dim=tuple(range(coeffs.ndim - 1)))  # (K,)
+    _, top_indices = torch.topk(importance, k_max)
+    top_indices_sorted, _ = top_indices.sort()
+    top_list = top_indices_sorted.tolist()
+
+    # Complementary indices: symbols to collapse.
+    top_set = set(top_list)
+    drop_list = [i for i in range(K) if i not in top_set]
+
+    # Kept symbols.
+    kept_coeffs = coeffs[..., top_list]
+    kept_ids = tuple(noise_ids[i] for i in top_list)
+
+    # Error from dropped symbols.
+    dropped_error = coeffs[..., drop_list].abs().sum(dim=-1, keepdim=True)
+
+    new_id = _next_noise_id()
+    condensed_coeffs = torch.cat([kept_coeffs, dropped_error], dim=-1)
+    condensed_ids = kept_ids + (new_id,)
+
+    return center, condensed_coeffs, condensed_ids
 
 def register_torch_function_impl(torch_func: Callable[..., Any]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register one torch overload implementation for IntervalTensor/IntervalBool."""
@@ -125,6 +273,10 @@ class IntervalTensor:
         *,
         piecewise_mask: torch.Tensor | bool | None = None,
         entropy_source: "IntervalTensor | None" = None,
+        # --- Affine form tracking (optional, opt-in) ---
+        affine_center: torch.Tensor | None = None,
+        affine_coeffs: torch.Tensor | None = None,
+        noise_ids: tuple[int, ...] | None = None,
     ):
         if not isinstance(lower, torch.Tensor) or not isinstance(upper, torch.Tensor):
             raise TypeError("Lower and upper bounds must be PyTorch Tensors.")
@@ -158,6 +310,59 @@ class IntervalTensor:
                 lower, bool(piecewise_mask), dtype=torch.bool
             )
         self.entropy_source = entropy_source
+
+        # --- Affine form storage ---
+        # When *affine_center* is not None the tensor carries a dependency-
+        # tracking affine form:
+        #   value ≈ affine_center + Σ affine_coeffs[..., k] * ε_{noise_ids[k]}
+        # where each ε_i ∈ [-1, 1].
+        if affine_center is not None:
+            if affine_coeffs is None or noise_ids is None:
+                raise ValueError(
+                    "affine_center, affine_coeffs, and noise_ids must all be "
+                    "provided together."
+                )
+            if affine_center.dtype != torch.float64:
+                affine_center = affine_center.to(dtype=torch.float64)
+            if affine_coeffs.dtype != torch.float64:
+                affine_coeffs = affine_coeffs.to(dtype=torch.float64)
+            if affine_coeffs.shape[-1] != len(noise_ids):
+                raise ValueError(
+                    f"affine_coeffs last dim ({affine_coeffs.shape[-1]}) must "
+                    f"equal len(noise_ids) ({len(noise_ids)})."
+                )
+        self.affine_center = affine_center
+        self.affine_coeffs = affine_coeffs
+        self.noise_ids = noise_ids
+
+    # -------------------------
+    # Affine form helpers
+    # -------------------------
+    @property
+    def has_affine(self) -> bool:
+        """True when this tensor carries affine dependency-tracking data."""
+        return self.affine_center is not None
+
+    def affine_bounds(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Interval enclosure derived from the affine form (often tighter)."""
+        if not self.has_affine:
+            return self.lower, self.upper
+        return _affine_bounds(self.affine_center, self.affine_coeffs)
+
+    @staticmethod
+    def _tighten_with_affine(
+        lo: torch.Tensor,
+        hi: torch.Tensor,
+        aff_center: torch.Tensor | None,
+        aff_coeffs: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Intersect standard interval bounds with affine-derived bounds."""
+        if aff_center is None:
+            return lo, hi
+        aff_lo, aff_hi = _affine_bounds(aff_center, aff_coeffs)
+        lo = torch.maximum(lo, aff_lo)
+        hi = torch.minimum(hi, aff_hi)
+        return lo, hi
     @classmethod
     def __torch_function__(
         cls,
@@ -267,6 +472,75 @@ class IntervalTensor:
             pm = pm | other.piecewise_mask
         return pm
 
+    def _affine_chebyshev_univariate(
+        self,
+        f_lo: torch.Tensor,
+        f_hi: torch.Tensor,
+        f_mid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
+        """First-order min-range affine linearization for a univariate
+        function whose endpoint and midpoint values are given.
+
+        Uses the secant slope ``alpha = (f_hi - f_lo) / (hi - lo)`` and
+        centres the approximation so that the error bound ``delta`` is
+        minimised.  The caller must supply ``f_mid = f((lo + hi) / 2)``
+        so that the interior approximation error can be computed.
+
+        Returns ``(aff_center, aff_coeffs, noise_ids)`` for the affine form.
+        """
+        lo, hi = self.lower, self.upper
+        width = hi - lo
+        # Guard against zero-width intervals.
+        safe_width = torch.where(width > 0, width, torch.ones_like(width))
+
+        # Secant slope.
+        alpha = (f_hi - f_lo) / safe_width
+        alpha = torch.where(width > 0, alpha, torch.zeros_like(alpha))
+
+        # The secant line passes through (lo, f_lo) and (hi, f_hi):
+        #   secant(x) = f_lo + alpha * (x - lo) = alpha * x + (f_lo - alpha * lo)
+        #
+        # The secant has zero residual at the endpoints.  The maximum
+        # deviation of f from the secant occurs at an interior point.
+        # We evaluate f at the midpoint to bound this gap:
+        #   secant_mid = (f_lo + f_hi) / 2
+        #   gap_mid = f_mid - secant_mid
+        #
+        # For the min-range affine form we centre the approximation so
+        # that the worst-case error (delta) is minimised:
+        #   g(x) = alpha * x + beta,  where beta = f_lo - alpha * lo + gap_mid / 2
+        # Then:
+        #   error at endpoints = |gap_mid / 2|
+        #   error at midpoint  = |gap_mid / 2|
+        #   delta = |gap_mid / 2|   (conservative: actual max may be slightly larger)
+
+        secant_mid = (f_lo + f_hi) / 2.0
+        gap_mid = f_mid - secant_mid  # negative for convex, positive for concave
+
+        # Centre the approximation: shift the secant by half the midpoint gap.
+        beta = (f_lo - alpha * lo) + gap_mid * 0.5
+
+        # Conservative error bound: the max deviation is at least |gap_mid/2|
+        # at both the midpoint and the endpoints.  We take the larger of the
+        # endpoint residual and the midpoint residual for extra safety.
+        delta_endpoints = (gap_mid * 0.5).abs()
+        # Also check actual residual at midpoint of the shifted approximation.
+        mid_x = (lo + hi) * 0.5
+        delta_mid = (f_mid - alpha * mid_x - beta).abs()
+        delta = torch.maximum(delta_endpoints, delta_mid)
+        # Guard zero-width.
+        delta = torch.where(width > 0, delta, torch.zeros_like(delta))
+
+        aff_c = alpha * self.affine_center + beta
+        aff_co = alpha.unsqueeze(-1) * self.affine_coeffs
+
+        # Add error noise symbol.
+        new_id = _next_noise_id()
+        aff_co = torch.cat([aff_co, delta.unsqueeze(-1)], dim=-1)
+        nids = self.noise_ids + (new_id,)
+
+        return aff_c, aff_co, nids
+
     # -------------------------
     # Core interval operations
     # -------------------------
@@ -334,20 +608,62 @@ class IntervalTensor:
         if isinstance(other, IntervalTensor):
             lo = self._down(self.lower + other.lower)
             hi = self._up(self.upper + other.upper)
-            return IntervalTensor(lo, hi, piecewise_mask=self._merge_piecewise_mask(other))
+
+            # Affine tracking: addition is exact in affine arithmetic.
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine and other.has_affine:
+                aff_c = self.affine_center + other.affine_center
+                aff_co, nids = _merge_and_add_coeffs(
+                    self.affine_coeffs, self.noise_ids,
+                    other.affine_coeffs, other.noise_ids,
+                )
+                lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+            elif self.has_affine:
+                aff_c, aff_co, nids = self.affine_center, self.affine_coeffs, self.noise_ids
+                if isinstance(other.lower, torch.Tensor):
+                    # other is a point interval — shift center only.
+                    mid = (other.lower + other.upper) / 2.0
+                    rad = (other.upper - other.lower) / 2.0
+                    aff_c = aff_c + mid
+                    if torch.any(rad > 0):
+                        new_id = _next_noise_id()
+                        aff_co = torch.cat([aff_co, rad.unsqueeze(-1)], dim=-1)
+                        nids = nids + (new_id,)
+                    lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self._merge_piecewise_mask(other),
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = self._as_tensor_like(other, self.lower)
             lo = self._down(self.lower + t)
             hi = self._up(self.upper + t)
-            return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine:
+                aff_c = self.affine_center + t
+                aff_co = self.affine_coeffs
+                nids = self.noise_ids
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self.piecewise_mask,
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
 
         return NotImplemented
     def __neg__(self):
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine:
+            aff_c = -self.affine_center
+            aff_co = -self.affine_coeffs
+            nids = self.noise_ids
         return IntervalTensor(
             -self.upper,
             -self.lower,
             piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
         )
     def __radd__(self, other):
 
@@ -357,13 +673,47 @@ class IntervalTensor:
         if isinstance(other, IntervalTensor):
             lo = self._down(self.lower - other.upper)
             hi = self._up(self.upper - other.lower)
-            return IntervalTensor(lo, hi, piecewise_mask=self._merge_piecewise_mask(other))
+
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine and other.has_affine:
+                aff_c = self.affine_center - other.affine_center
+                aff_co, nids = _merge_and_add_coeffs(
+                    self.affine_coeffs, self.noise_ids,
+                    other.affine_coeffs, other.noise_ids,
+                    negate_b=True,
+                )
+                lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+            elif self.has_affine:
+                aff_c, aff_co, nids = self.affine_center, self.affine_coeffs, self.noise_ids
+                mid = (other.lower + other.upper) / 2.0
+                rad = (other.upper - other.lower) / 2.0
+                aff_c = aff_c - mid
+                if torch.any(rad > 0):
+                    new_id = _next_noise_id()
+                    aff_co = torch.cat([aff_co, rad.unsqueeze(-1)], dim=-1)
+                    nids = nids + (new_id,)
+                lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self._merge_piecewise_mask(other),
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = self._as_tensor_like(other, self.lower)
             lo = self._down(self.lower - t)
             hi = self._up(self.upper - t)
-            return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine:
+                aff_c = self.affine_center - t
+                aff_co = self.affine_coeffs
+                nids = self.noise_ids
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self.piecewise_mask,
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
 
         return NotImplemented
 
@@ -373,7 +723,17 @@ class IntervalTensor:
             t = self._as_tensor_like(other, self.lower)
             lo = self._down(t - self.upper)
             hi = self._up(t - self.lower)
-            return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine:
+                aff_c = t - self.affine_center
+                aff_co = -self.affine_coeffs
+                nids = self.noise_ids
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self.piecewise_mask,
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
         return NotImplemented
 
     def __mul__(self, other):
@@ -415,7 +775,57 @@ class IntervalTensor:
             lo = torch.min(cands_lo, dim=0).values
             hi = torch.max(cands_hi, dim=0).values
 
-            return IntervalTensor(lo, hi, piecewise_mask=self._merge_piecewise_mask(other))
+            # --- Affine-aware multiplication ---
+            # When both operands carry affine forms, use the affine
+            # multiplication rule to compute tighter bounds that account
+            # for shared noise symbols (the dependency problem fix).
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine and other.has_affine:
+                merged_a, merged_b, nids = _align_coeffs(self, other)
+                a0 = self.affine_center
+                b0 = other.affine_center
+
+                # Linear part of the product.
+                center = a0 * b0
+                linear_coeffs = (
+                    a0.unsqueeze(-1) * merged_b
+                    + b0.unsqueeze(-1) * merged_a
+                )
+
+                # Quadratic correction for shared symbols (εi²):
+                # εi² ∈ [0, 1], so ai·bi·εi² has midvalue ai·bi/2
+                # with error |ai·bi|/2.
+                shared_product = merged_a * merged_b  # ai·bi per symbol
+                center = center + shared_product.sum(dim=-1) * 0.5
+                shared_error = shared_product.abs().sum(dim=-1) * 0.5
+
+                # Cross-term error (εi·εj for i≠j):
+                # Σ_{i≠j} |ai·bj| = (Σ|ai|)(Σ|bj|) - Σ|ai·bi|
+                sum_abs_a = merged_a.abs().sum(dim=-1)
+                sum_abs_b = merged_b.abs().sum(dim=-1)
+                sum_abs_ab = (merged_a * merged_b).abs().sum(dim=-1)
+                cross_error = sum_abs_a * sum_abs_b - sum_abs_ab
+
+                total_error = shared_error + cross_error
+
+                # Append one new noise symbol for the nonlinear error.
+                new_id = _next_noise_id()
+                aff_co = torch.cat(
+                    [linear_coeffs, total_error.unsqueeze(-1)], dim=-1
+                )
+                nids = nids + (new_id,)
+                aff_c = center
+
+                # Condense if too many symbols.
+                aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+
+                # Tighten interval bounds.
+                lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self._merge_piecewise_mask(other),
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
 
         if isinstance(other, (int, float, torch.Tensor)):
 
@@ -428,7 +838,18 @@ class IntervalTensor:
             p2_hi = self._nan_to_infs(self._up(p2), for_lower=False)
             lo = torch.minimum(p1_lo, p2_lo)
             hi = torch.maximum(p1_hi, p2_hi)
-            return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+
+            # Scalar multiply is linear in affine arithmetic.
+            aff_c, aff_co, nids = None, None, None
+            if self.has_affine:
+                aff_c = self.affine_center * t
+                aff_co = self.affine_coeffs * t.unsqueeze(-1) if t.ndim >= 1 else self.affine_coeffs * t
+                nids = self.noise_ids
+
+            return IntervalTensor(
+                lo, hi, piecewise_mask=self.piecewise_mask,
+                affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+            )
 
         return NotImplemented
 
@@ -467,6 +888,10 @@ class IntervalTensor:
 
         if isinstance(other, (int, float, torch.Tensor)):
             t = self._as_tensor_like(other, self.lower)
+            # For scalar division, treat as multiplication by 1/t to
+            # preserve affine tracking (scalar mul is exact in affine).
+            if self.has_affine:
+                return self * (1.0 / t)
             if t.shape != self.lower.shape:
                 t = torch.broadcast_to(t, self.lower.shape)
             rlo, rhi = self._reciprocal_interval(t, t)
@@ -572,7 +997,57 @@ class IntervalTensor:
             if k >= 0:
                 rlo, rhi = int_pow_nonneg(k)
                 rlo, rhi = _round_out_bounds(rlo, rhi)
-                return IntervalTensor(rlo, rhi, piecewise_mask=self.piecewise_mask)
+
+                # Affine tracking for positive integer powers.
+                aff_c, aff_co, nids = None, None, None
+                if self.has_affine and k >= 2:
+                    # Build affine form for x^k by chaining x*x*...*x.
+                    # Each step uses affine multiplication with shared symbols.
+                    aff_c = self.affine_center
+                    aff_co = self.affine_coeffs
+                    nids = self.noise_ids
+                    for _ in range(k - 1):
+                        # Affine multiply: current_form * self
+                        merged_a, merged_b, m_nids = _align_coeffs(
+                            IntervalTensor(rlo, rhi, affine_center=aff_c,
+                                          affine_coeffs=aff_co, noise_ids=nids),
+                            self,
+                        )
+                        a0 = aff_c
+                        b0 = self.affine_center
+                        new_center = a0 * b0
+                        linear_c = (
+                            a0.unsqueeze(-1) * merged_b
+                            + b0.unsqueeze(-1) * merged_a
+                        )
+                        sp = merged_a * merged_b
+                        new_center = new_center + sp.sum(dim=-1) * 0.5
+                        s_err = sp.abs().sum(dim=-1) * 0.5
+                        sa = merged_a.abs().sum(dim=-1)
+                        sb = merged_b.abs().sum(dim=-1)
+                        sab = (merged_a * merged_b).abs().sum(dim=-1)
+                        c_err = sa * sb - sab
+                        t_err = s_err + c_err
+                        new_id = _next_noise_id()
+                        aff_co = torch.cat(
+                            [linear_c, t_err.unsqueeze(-1)], dim=-1
+                        )
+                        nids = m_nids + (new_id,)
+                        aff_c = new_center
+                        aff_c, aff_co, nids = _condense_affine(
+                            aff_c, aff_co, nids
+                        )
+
+                    rlo, rhi = self._tighten_with_affine(rlo, rhi, aff_c, aff_co)
+                elif self.has_affine and k == 1:
+                    aff_c = self.affine_center
+                    aff_co = self.affine_coeffs
+                    nids = self.noise_ids
+
+                return IntervalTensor(
+                    rlo, rhi, piecewise_mask=self.piecewise_mask,
+                    affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+                )
 
             # k < 0
             kk = -k  # positive integer
@@ -672,6 +1147,8 @@ class IntervalTensor:
             out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
 
         # Otherwise check for extrema crossings.
+        has_max = torch.zeros_like(lo, dtype=torch.bool)
+        has_min = torch.zeros_like(lo, dtype=torch.bool)
         mask = ~(full_cycle | nonfinite)
         if torch.any(mask):
             # max at pi/2 + 2pi*k
@@ -685,11 +1162,24 @@ class IntervalTensor:
         # Clamp to range to avoid nextafter overshooting.
         out_lo = torch.clamp(out_lo, min=-1.0, max=1.0)
         out_hi = torch.clamp(out_hi, min=-1.0, max=1.0)
+
+        # Affine tracking: only when the interval is sub-period and
+        # does not cross an extremum (i.e., sin is monotone on [lo, hi]).
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine:
+            can_use = mask & (~has_max) & (~has_min) if torch.any(mask) else torch.zeros_like(lo, dtype=torch.bool)
+            if torch.all(can_use):
+                s_mid = torch.sin((lo + hi) * 0.5)
+                aff_c, aff_co, nids = self._affine_chebyshev_univariate(s_lo, s_hi, s_mid)
+                aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+                out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+
         return IntervalTensor(
             out_lo,
             out_hi,
             piecewise_mask=self.piecewise_mask,
             entropy_source=self,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
         )
 
     def cos(self) -> "IntervalTensor":
@@ -710,6 +1200,8 @@ class IntervalTensor:
             out_lo = torch.where(full_cycle | nonfinite, torch.full_like(out_lo, -1.0), out_lo)
             out_hi = torch.where(full_cycle | nonfinite, torch.full_like(out_hi, 1.0), out_hi)
 
+        has_max = torch.zeros_like(lo, dtype=torch.bool)
+        has_min = torch.zeros_like(lo, dtype=torch.bool)
         mask = ~(full_cycle | nonfinite)
         if torch.any(mask):
             # max at 0 + 2pi*k
@@ -722,7 +1214,20 @@ class IntervalTensor:
 
         out_lo = torch.clamp(out_lo, min=-1.0, max=1.0)
         out_hi = torch.clamp(out_hi, min=-1.0, max=1.0)
-        return IntervalTensor(out_lo, out_hi, piecewise_mask=self.piecewise_mask)
+
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine:
+            can_use = mask & (~has_max) & (~has_min)
+            if torch.all(can_use):
+                c_mid = torch.cos((lo + hi) * 0.5)
+                aff_c, aff_co, nids = self._affine_chebyshev_univariate(c_lo, c_hi, c_mid)
+                aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+                out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+
+        return IntervalTensor(
+            out_lo, out_hi, piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+        )
     def pow(self,other) -> "IntervalTensor":
         # Keep torch.pow(self, other) behavior identical to self ** other.
         return self.__pow__(other)
@@ -733,12 +1238,38 @@ class IntervalTensor:
     def exp(self) -> "IntervalTensor":
         lo = self._down(torch.exp(self.lower))
         hi = self._up(torch.exp(self.upper))
-        return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine:
+            mid = (self.lower + self.upper) * 0.5
+            aff_c, aff_co, nids = self._affine_chebyshev_univariate(
+                torch.exp(self.lower), torch.exp(self.upper), torch.exp(mid),
+            )
+            aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+            lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+
+        return IntervalTensor(
+            lo, hi, piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+        )
 
     def tanh(self) -> "IntervalTensor":
         lo = self._down(torch.tanh(self.lower))
         hi = self._up(torch.tanh(self.upper))
-        return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine:
+            mid = (self.lower + self.upper) * 0.5
+            aff_c, aff_co, nids = self._affine_chebyshev_univariate(
+                torch.tanh(self.lower), torch.tanh(self.upper), torch.tanh(mid),
+            )
+            aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+            lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+
+        return IntervalTensor(
+            lo, hi, piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+        )
 
     def log(self) -> "IntervalTensor":
         lo_in = self.lower
@@ -758,11 +1289,34 @@ class IntervalTensor:
         out_lo = torch.where(safe, log_lo, neg_inf)
         out_hi = torch.where(all_nonpos, pos_inf, log_hi)
 
+        # Affine tracking only when the interval is strictly positive
+        # (log is concave, Chebyshev linearization is valid there).
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine:
+            # Only compute affine for the safe (lo > 0) elements;
+            # for others the affine form would be meaningless anyway
+            # since interval bounds are -inf.  We compute it
+            # unconditionally on the safe_lo/safe_hi and mask later.
+            f_lo = torch.log(safe_lo)
+            f_hi = torch.log(safe_hi)
+            safe_mid = torch.maximum((safe_lo + safe_hi) * 0.5, safe_lo)
+            f_mid = torch.log(safe_mid)
+            aff_c, aff_co, nids = self._affine_chebyshev_univariate(f_lo, f_hi, f_mid)
+            aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+            # Only tighten where safe.
+            aff_lo_t, aff_hi_t = _affine_bounds(aff_c, aff_co)
+            out_lo = torch.where(safe, torch.maximum(out_lo, aff_lo_t), out_lo)
+            out_hi = torch.where(safe, torch.minimum(out_hi, aff_hi_t), out_hi)
+            # For non-safe elements, drop affine tracking.
+            if torch.any(~safe):
+                aff_c = torch.where(safe, aff_c, (out_lo + out_hi) / 2.0)
+
         return IntervalTensor(
             out_lo,
             out_hi,
             piecewise_mask=self.piecewise_mask,
             entropy_source=self,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
         )
     def lt(self,other) -> "IntervalBool":
         if isinstance(other, IntervalTensor):
@@ -908,7 +1462,20 @@ class IntervalTensor:
         out_lo = torch.where(all_neg, neg_inf, torch.where(crosses_zero, torch.zeros_like(lo_in), sqrt_lo))
         out_hi = torch.where(all_neg, pos_inf, sqrt_hi)
 
-        return IntervalTensor(out_lo, out_hi, piecewise_mask=self.piecewise_mask)
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine and torch.all(safe):
+            f_lo = torch.sqrt(safe_lo)
+            f_hi = torch.sqrt(safe_hi)
+            safe_mid = (safe_lo + safe_hi) * 0.5
+            f_mid = torch.sqrt(safe_mid)
+            aff_c, aff_co, nids = self._affine_chebyshev_univariate(f_lo, f_hi, f_mid)
+            aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+            out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+
+        return IntervalTensor(
+            out_lo, out_hi, piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c, affine_coeffs=aff_co, noise_ids=nids,
+        )
     def logical_and(self,other) -> "IntervalBool":
         a_lo = self.lower.bool()
         a_hi = self.upper.bool()

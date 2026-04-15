@@ -126,12 +126,37 @@ def sympy_constraint_hessian_lambdas(constraint_exprs, sym_vars):
     return hessian_exprs, hessian_fn
 
 
-def create_tensor_tuple(lower,upper):
-    """Convert packed box bounds into a tuple of per-variable ``IntervalTensor`` objects."""
+def create_tensor_tuple(lower, upper, *, affine=False):
+    """Convert packed box bounds into a tuple of per-variable ``IntervalTensor`` objects.
+
+    When *affine* is ``True``, each variable's ``IntervalTensor`` carries an
+    affine form with one noise symbol per variable, enabling dependency-aware
+    tighter bounds for expressions that reuse the same variable.
+    """
 
     n = lower.shape[1]
 
-    return tuple(IntervalTensor(lower[:,i],upper[:,i]) for i in range(n))
+    if not affine:
+        return tuple(IntervalTensor(lower[:, i], upper[:, i]) for i in range(n))
+
+    from interval_analysis.interval_tensor import reset_noise_ids, _next_noise_id
+    reset_noise_ids()
+
+    result = []
+    for i in range(n):
+        nid = _next_noise_id()  # returns 0, 1, ..., n-1 sequentially
+        lo = lower[:, i]
+        hi = upper[:, i]
+        center = (lo + hi) / 2.0
+        radius = (hi - lo) / 2.0
+        coeffs = radius.unsqueeze(-1)  # shape (batch, 1)
+        result.append(IntervalTensor(
+            lo, hi,
+            affine_center=center,
+            affine_coeffs=coeffs,
+            noise_ids=(nid,),
+        ))
+    return tuple(result)
 
 
 def stack_symbolic_outputs(values, x):
@@ -3638,12 +3663,18 @@ def compute_interval_lower_bounds(
     *,
     incumbent: torch.Tensor | None = None,
     grad_sign: torch.Tensor | None = None,
+    affine: bool = False,
 ) -> torch.Tensor:
-    """Compute interval lower bounds over a batch of boxes."""
+    """Compute interval lower bounds over a batch of boxes.
+
+    When *affine* is ``True``, the per-variable ``IntervalTensor`` objects
+    carry affine dependency tracking data, enabling tighter bounds for
+    expressions that reuse variables (e.g., ``x * (1 - x)``).
+    """
     if len(lower) == 0:
         return torch.empty((0,), dtype=lower.dtype, device=lower.device)
 
-    box_tuple = create_tensor_tuple(lower, upper)
+    box_tuple = create_tensor_tuple(lower, upper, affine=affine)
     interval_values = interval_cost(box_tuple)
     return interval_values.lower
 
@@ -3661,6 +3692,8 @@ def build_lower_bound_fn(
     """Create one reusable lower-bound callable for the optimization loop."""
     if bound_method == "interval":
         return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
+    if bound_method == "affine":
+        return partial(compute_interval_lower_bounds, interval_cost=interval_cost, affine=True)
     if bound_method == "mccormick":
         if (
             mc_artifacts is None
