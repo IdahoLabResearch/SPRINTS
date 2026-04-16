@@ -8,6 +8,7 @@ from typing import Any, Callable, Sequence
 import sympy as sp
 import torch
 from interval_analysis import IntervalTensor
+from interval_analysis.interval_tensor import affine_trace_session
 from mccormick.mccormick import (
     CompiledMcCormickProgram,
     McCormickTensor,
@@ -1514,7 +1515,17 @@ def rule_out_domains(
     # boxes — the marginal benefit is small relative to the McCormick cost
     # of evaluating gradient bounds on the survivors.
     _constraint_prune_rate = 1.0 - (keep.sum().float() / max(num_boxes, 1))
-    if grad_fn is not None and mins is not None and maxes is not None and _constraint_prune_rate < 0.5:
+    # Objective-gradient sign pruning is sound for unconstrained boxes, but in
+    # constrained problems it can remove KKT points that lie on active
+    # boundaries. Keep the constrained path correctness-first and reserve this
+    # pruning rule for the unconstrained case.
+    if (
+        constraints is None
+        and grad_fn is not None
+        and mins is not None
+        and maxes is not None
+        and _constraint_prune_rate < 0.5
+    ):
         grad_lower = lower[keep]
         grad_upper = upper[keep]
         grads = _evaluate_pruning_bounds(
@@ -1535,32 +1546,14 @@ def rule_out_domains(
                 device=device,
                 dtype=torch.bool,
             ).unsqueeze(0)
-
-        if consts is None:
-            slack_by_var = torch.ones(
-                (len(grad_lower), dim), dtype=torch.bool, device=device
-            )
-            # With no active constraints, the current pruning contract is to
-            # drop boxes whose gradient bounds are sign-definite on every
-            # prunable coordinate, even when the box touches the global domain
-            # boundary. The interval tests exercise this behavior directly.
-            prune_region = torch.ones_like(interior, dtype=torch.bool)
-        else:
-            active_consts = _select_interval_columns(consts, keep)
-            dependency_mask = _aligned_constraint_dependency_mask(
-                constraint_dependency_mask,
-                dim,
-                active_consts.upper.reshape(-1, grad_lower.shape[0]).shape[0],
-                device,
-            )
-            const_slack = (
-                active_consts.upper.reshape(-1, grad_lower.shape[0]) < 0
-            ).transpose(0, 1).unsqueeze(1)
-            slack_by_var = torch.all(
-                const_slack | ~dependency_mask.unsqueeze(0),
-                dim=2,
-            )
-            prune_region = interior
+        slack_by_var = torch.ones(
+            (len(grad_lower), dim), dtype=torch.bool, device=device
+        )
+        # With no active constraints, the current pruning contract is to
+        # drop boxes whose gradient bounds are sign-definite on every
+        # prunable coordinate, even when the box touches the global domain
+        # boundary. The interval tests exercise this behavior directly.
+        prune_region = torch.ones_like(interior, dtype=torch.bool)
 
         keep_indices = torch.nonzero(keep, as_tuple=False).flatten()
         keep[keep_indices] = ~torch.any(
@@ -1790,6 +1783,38 @@ def stack_constraint_values(constraints: Callable | None, x: torch.Tensor) -> to
         return torch.stack(normalized, dim=0)
     like = x if x.ndim <= 1 else x[0]
     return torch.full_like(like, float(values)).unsqueeze(0)
+
+
+def _normalize_point_constraint_values(
+    values: torch.Tensor | IntervalTensor,
+    *,
+    num_points: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize pointwise constraint batches into shape ``(m, num_points)``.
+
+    Constraint callables in this codebase conventionally accept point batches in
+    shape ``(dim, num_points)`` and return constraint-major outputs in shape
+    ``(m, num_points)``.  We preserve that convention whenever the trailing axis
+    already matches ``num_points``.  Only clearly point-major outputs are
+    transposed.  This avoids the ambiguous square-matrix case where
+    ``num_constraints == num_points``.
+    """
+    if isinstance(values, IntervalTensor):
+        values = values.lower
+    values = values.to(dtype=dtype, device=device)
+    if values.ndim == 0:
+        return values.reshape(1, 1)
+    if values.ndim == 1:
+        if num_points == 1:
+            return values.reshape(-1, 1)
+        return values.reshape(1, -1)
+    if values.shape[-1] == num_points:
+        return values.reshape(-1, num_points)
+    if values.shape[0] == num_points:
+        return values.transpose(0, 1).reshape(-1, num_points)
+    return values.reshape(-1, num_points)
 
 
 def point_is_feasible(
@@ -2105,15 +2130,39 @@ def _point_feasibility_mask_batch(
     if constraints is None:
         return torch.ones((points.shape[0],), dtype=torch.bool, device=points.device)
     values = stack_constraint_values(constraints, points.transpose(0, 1))
-    if isinstance(values, IntervalTensor):
-        values = values.lower
-    values = values.to(dtype=points.dtype, device=points.device)
-    if values.ndim == 1:
-        values = values.reshape(1, -1)
-    if values.shape[0] == points.shape[0]:
-        values = values.transpose(0, 1)
+    values = _normalize_point_constraint_values(
+        values,
+        num_points=points.shape[0],
+        dtype=points.dtype,
+        device=points.device,
+    )
     tol = torch.as_tensor(max_constraint_violation, dtype=values.dtype, device=values.device)
     return torch.all(values <= tol, dim=0)
+
+
+def _affine_metadata_covers_all_constraints(fn: Callable | None) -> bool:
+    """Return ``True`` only when affine metadata covers every constraint row."""
+    if fn is None:
+        return False
+
+    affine_a = getattr(fn, "affine_a", None)
+    affine_b = getattr(fn, "affine_b", None)
+    if affine_a is None or affine_b is None:
+        return False
+
+    explicit_flag = getattr(fn, "affine_covers_all_constraints", None)
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+
+    explicit_count = getattr(fn, "affine_constraint_count", None)
+    if explicit_count is not None and hasattr(affine_a, "shape"):
+        return int(affine_a.shape[0]) == int(explicit_count)
+
+    constraint_exprs = getattr(fn, "constraint_exprs", None)
+    if constraint_exprs is not None and hasattr(affine_a, "shape"):
+        return int(affine_a.shape[0]) == len(constraint_exprs)
+
+    return False
 
 
 def _fast_point_constraint_values(
@@ -2126,16 +2175,11 @@ def _fast_point_constraint_values(
 
     affine_a = getattr(constraints, "affine_a", None)
     affine_b = getattr(constraints, "affine_b", None)
-    constraint_exprs = getattr(constraints, "constraint_exprs", None)
-    affine_covers_all_constraints = (
-        constraint_exprs is None
-        or (
-            affine_a is not None
-            and hasattr(affine_a, "shape")
-            and int(affine_a.shape[0]) == len(constraint_exprs)
-        )
-    )
-    if affine_a is not None and affine_b is not None and affine_covers_all_constraints:
+    if (
+        affine_a is not None
+        and affine_b is not None
+        and _affine_metadata_covers_all_constraints(constraints)
+    ):
         matrix = torch.as_tensor(affine_a, dtype=points_t.dtype, device=points_t.device)
         bias = torch.as_tensor(affine_b, dtype=points_t.dtype, device=points_t.device).reshape(-1)
         if matrix.ndim == 1:
@@ -2933,20 +2977,11 @@ def _evaluate_pruning_bounds(
     """Evaluate pruning bounds, defaulting to interval arithmetic."""
     affine_a = getattr(fn, "affine_a", None)
     affine_b = getattr(fn, "affine_b", None)
-    constraint_exprs = getattr(fn, "constraint_exprs", None)
-    affine_covers_all_constraints = (
-        constraint_exprs is None
-        or (
-            affine_a is not None
-            and hasattr(affine_a, "shape")
-            and int(affine_a.shape[0]) == len(constraint_exprs)
-        )
-    )
     if (
         not unpack
         and affine_a is not None
         and affine_b is not None
-        and affine_covers_all_constraints
+        and _affine_metadata_covers_all_constraints(fn)
     ):
         return _evaluate_affine_bounds(lower, upper, affine_a=affine_a, affine_b=affine_b)
 
@@ -3065,9 +3100,12 @@ def feasibility_via_points(
         )
 
     midpoint_values = _fast_point_constraint_values(constraints, midpoint_points.T)
-    midpoint_values = midpoint_values.to(dtype=lower.dtype, device=lower.device)
-    if midpoint_values.ndim == 1:
-        midpoint_values = midpoint_values.reshape(1, -1)
+    midpoint_values = _normalize_point_constraint_values(
+        midpoint_values,
+        num_points=midpoint_points.shape[0],
+        dtype=lower.dtype,
+        device=lower.device,
+    )
     midpoint_feasible = torch.all(midpoint_values <= tol, dim=0)
 
     # Evaluate cost for ALL midpoints; mask infeasible ones with +inf.
@@ -3128,9 +3166,12 @@ def feasibility_via_points(
             points_flat = torch.clamp(points_flat, min=lower_flat, max=upper_flat)
 
         values = _fast_point_constraint_values(constraints, points_flat.T)
-        values = values.to(dtype=lower.dtype, device=lower.device)
-        if values.ndim == 1:
-            values = values.reshape(1, -1)
+        values = _normalize_point_constraint_values(
+            values,
+            num_points=points_flat.shape[0],
+            dtype=lower.dtype,
+            device=lower.device,
+        )
         feasible_mask = torch.all(values <= tol, dim=0)
 
         # Evaluate cost for ALL sampled points; mask infeasible ones with +inf.
@@ -3209,9 +3250,12 @@ def feasibility_via_points(
         polish_costs = interval_cost(points.T).reshape(-1)
         # Check feasibility of polished points.
         polish_cv = _fast_point_constraint_values(constraints, points.T)
-        polish_cv = polish_cv.to(dtype=lower.dtype, device=lower.device)
-        if polish_cv.ndim == 1:
-            polish_cv = polish_cv.reshape(1, -1)
+        polish_cv = _normalize_point_constraint_values(
+            polish_cv,
+            num_points=points.shape[0],
+            dtype=lower.dtype,
+            device=lower.device,
+        )
         polish_feasible = torch.all(polish_cv <= tol, dim=0)
         polish_costs = torch.where(
             polish_feasible & torch.isfinite(polish_costs), polish_costs, _inf,
@@ -3679,6 +3723,55 @@ def compute_interval_lower_bounds(
     return interval_values.lower
 
 
+def _empty_affine_trace_stats() -> dict[str, Any]:
+    return {
+        "evaluation_count": 0,
+        "fallback_event_count": 0,
+        "fallback_element_count": 0,
+        "final_result_affine_count": 0,
+        "fallback_free": True,
+        "fallback_ops": {},
+        "fallback_reasons": {},
+    }
+
+
+def _merge_affine_trace_stats(
+    aggregate: dict[str, Any],
+    update: dict[str, Any],
+) -> None:
+    aggregate["evaluation_count"] += int(update.get("evaluation_count", 0))
+    aggregate["fallback_event_count"] += int(update.get("fallback_event_count", 0))
+    aggregate["fallback_element_count"] += int(update.get("fallback_element_count", 0))
+    aggregate["final_result_affine_count"] += int(update.get("final_result_affine_count", 0))
+    for key, value in update.get("fallback_ops", {}).items():
+        aggregate["fallback_ops"][key] = aggregate["fallback_ops"].get(key, 0) + int(value)
+    for key, value in update.get("fallback_reasons", {}).items():
+        aggregate["fallback_reasons"][key] = aggregate["fallback_reasons"].get(key, 0) + int(value)
+    aggregate["fallback_free"] = bool(aggregate["fallback_event_count"] == 0)
+
+
+def _compute_affine_lower_bounds_with_trace(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    interval_cost: Callable,
+    *,
+    incumbent: torch.Tensor | None = None,
+    grad_sign: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    del incumbent, grad_sign
+    if len(lower) == 0:
+        return torch.empty((0,), dtype=lower.dtype, device=lower.device), _empty_affine_trace_stats()
+
+    with affine_trace_session() as trace:
+        box_tuple = create_tensor_tuple(lower, upper, affine=True)
+        interval_values = interval_cost(box_tuple)
+
+    trace.evaluation_count = 1
+    if isinstance(interval_values, IntervalTensor) and interval_values.has_affine:
+        trace.final_result_affine_count = 1
+    return interval_values.lower, trace.to_dict()
+
+
 def build_lower_bound_fn(
     interval_cost: Callable,
     bound_method: str = "mccormick",
@@ -3693,7 +3786,39 @@ def build_lower_bound_fn(
     if bound_method == "interval":
         return partial(compute_interval_lower_bounds, interval_cost=interval_cost)
     if bound_method == "affine":
-        return partial(compute_interval_lower_bounds, interval_cost=interval_cost, affine=True)
+        aggregate_stats = _empty_affine_trace_stats()
+
+        def affine_lower_bound_fn(
+            lower: torch.Tensor,
+            upper: torch.Tensor,
+            *,
+            incumbent: torch.Tensor | None = None,
+            grad_sign: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            bounds, trace_stats = _compute_affine_lower_bounds_with_trace(
+                lower,
+                upper,
+                interval_cost,
+                incumbent=incumbent,
+                grad_sign=grad_sign,
+            )
+            _merge_affine_trace_stats(aggregate_stats, trace_stats)
+            affine_lower_bound_fn.last_affine_trace_stats = trace_stats
+            affine_lower_bound_fn.affine_trace_stats = aggregate_stats
+            if getattr(affine_lower_bound_fn, "require_fallback_free", False) and not trace_stats["fallback_free"]:
+                reasons = ", ".join(
+                    f"{name}={count}" for name, count in sorted(trace_stats["fallback_reasons"].items())
+                )
+                raise RuntimeError(
+                    "Affine lower-bound evaluation fell back to standard interval "
+                    f"logic: {reasons}"
+                )
+            return bounds
+
+        affine_lower_bound_fn.last_affine_trace_stats = _empty_affine_trace_stats()
+        affine_lower_bound_fn.affine_trace_stats = aggregate_stats
+        affine_lower_bound_fn.require_fallback_free = False
+        return affine_lower_bound_fn
     if bound_method == "mccormick":
         if (
             mc_artifacts is None
@@ -3840,17 +3965,24 @@ def get_convergence_checker(epsilon: float):
     """Return a convergence predicate that returns a GPU scalar bool tensor.
 
     The returned callable evaluates the relative-gap convergence criterion
-    entirely on the GPU to avoid CPU syncs.  The caller batches the result
-    with other scalars for a single transfer at the end of the iteration.
+    and the per-box width convergence criterion entirely on the GPU to avoid
+    CPU syncs. The caller batches the result with other scalars for a single
+    transfer at the end of the iteration.
     """
     epsilon = float(epsilon)
 
     def check_convergence(current_gub, current_lb, current_lower, current_upper):
         scale = torch.maximum(torch.abs(current_gub), torch.ones_like(current_gub))
-        return (
+        gap_converged = (
             torch.isfinite(current_gub) & torch.isfinite(current_lb)
             & (torch.abs(current_gub - current_lb) / scale < epsilon)
         )
+        if current_lower.numel() == 0:
+            width_converged = torch.tensor(True, dtype=torch.bool, device=current_gub.device)
+        else:
+            per_box_max_width = (current_upper - current_lower).max(dim=1).values
+            width_converged = torch.all(per_box_max_width < epsilon)
+        return gap_converged | width_converged
 
     return check_convergence
 

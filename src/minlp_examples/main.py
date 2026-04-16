@@ -14,28 +14,29 @@ if __package__ in (None, ""):
 
 from interval_analysis import IntervalTensor
 from minlp_examples.adapter import build_problem_setup
-from minlp_examples.catalog import BENCHMARK_SPECS, benchmark_by_name, load_curated_benchmarks
+from minlp_examples.catalog import BENCHMARK_SPECS, benchmark_by_name, benchmark_spec_by_name
 from optimizer.MINLP import optimize
 
-BOUND_METHOD = "interval"
+BOUND_METHOD = "affine"
 OPTIMIZER_RULE = "points"
-EPSILON = 1e-4
-MAX_CONSTRAINT_VIOLATION = 1e-8
+EPSILON = 1e-3
+MAX_CONSTRAINT_VIOLATION = 1e-10
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = 1e-16
 FRONTIER_SPAN_TOLERANCE = 1e-10
 INITIAL_SPLIT_DIMENSIONS = 17
-SPLIT_DIMENSIONS = 5
+SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-TOP_K_BOXES = 10000
-NPOINTS = 10
+TOP_K_BOXES = 30000
+NPOINTS = 1000
 MAX_ITERATIONS = 1000000000
 SAMPLING_BATCH_TARGET_BYTES = 1000000000
 LOG_EVERY = 1
 LOG_FULL_VARIABLE_SPANS = False
+REQUIRE_AFFINE_NO_INTERVAL_FALLBACK = True
 FAMILY_CHOICES = tuple(dict.fromkeys(spec.source_family for spec in BENCHMARK_SPECS))
 
 
@@ -78,29 +79,49 @@ def _max_constraint_violation(constraints, point: torch.Tensor | None) -> float 
     return float(torch.max(values).item())
 
 
-def _select_benchmarks(names: list[str] | None, family: str | None):
-    spec_lookup = {spec.name: spec for spec in BENCHMARK_SPECS}
+def _select_benchmark_specs(names: list[str] | None, family: str | None):
     if names:
-        selected = tuple(benchmark_by_name(name) for name in names)
+        selected = tuple(benchmark_spec_by_name(name) for name in names)
     else:
-        selected = load_curated_benchmarks()
+        selected = BENCHMARK_SPECS
     if family is None:
         return selected
-    return tuple(
-        benchmark
-        for benchmark in selected
-        if spec_lookup[benchmark.name].source_family == family
-    )
+    return tuple(spec for spec in selected if spec.source_family == family)
+
+
+def _format_lower_bound_certificate(certificate: dict[str, object] | None) -> str | None:
+    if certificate is None:
+        return None
+    label = certificate.get("certificate_label")
+    if label is None:
+        return None
+    pieces = [str(label)]
+    evaluation_count = certificate.get("evaluation_count")
+    if evaluation_count is not None:
+        pieces.append(f"evaluations={int(evaluation_count)}")
+    final_result_affine_count = certificate.get("final_result_affine_count")
+    if final_result_affine_count is not None and evaluation_count is not None:
+        pieces.append(
+            "final_affine_results="
+            f"{int(final_result_affine_count)}/{int(evaluation_count)}"
+        )
+    fallback_event_count = certificate.get("fallback_event_count")
+    if fallback_event_count is not None:
+        pieces.append(f"fallback_events={int(fallback_event_count)}")
+    return ", ".join(pieces)
 
 
 def _run_one_benchmark(
-    benchmark,
+    spec,
     *,
     device: torch.device,
     shared_solver_settings: dict[str, object],
     skip_optimize: bool,
 ):
+    setup_start = time.perf_counter()
+    benchmark = benchmark_by_name(spec.name)
     problem = build_problem_setup(benchmark)
+    setup_elapsed = time.perf_counter() - setup_start
     domain = IntervalTensor(
         problem["domain"].lower.to(device=device),
         problem["domain"].upper.to(device=device),
@@ -126,6 +147,7 @@ def _run_one_benchmark(
     print(f"  reduced normalized constraints: {len(problem['constraint_names'])}")
     print(f"  exact equalities: {benchmark.equality_constraint_count}")
     print(f"  integer indices: {len(problem['integer_indices'])}")
+    print(f"  setup time (s): {setup_elapsed:.6f}")
     if problem["eliminated_variable_names"]:
         substitutions = ", ".join(
             f"{item.variable_name} <- {item.constraint_name}"
@@ -182,6 +204,7 @@ def _run_one_benchmark(
         return_lower_bound=True,
         return_info=True,
         max_iterations=shared_solver_settings["max_iterations"],
+        require_affine_no_interval_fallback=shared_solver_settings["require_affine_no_interval_fallback"],
     )
     _synchronize_if_needed(device)
     elapsed = time.perf_counter() - start_time
@@ -193,6 +216,8 @@ def _run_one_benchmark(
     reported_value_kind = info.get("reported_value_kind")
     reported_interval_lower = info.get("reported_objective_interval_lower")
     reported_interval_upper = info.get("reported_objective_interval_upper")
+    lower_bound_certificate = info.get("lower_bound_certificate")
+    affine_trace = info.get("affine_lower_bound_trace")
 
     print(f"  returned point type: {type(point).__name__}")
     if reported_value_kind == "incumbent":
@@ -210,6 +235,15 @@ def _run_one_benchmark(
     else:
         print("  no feasible incumbent or frontier objective interval was found")
     print(f"  lower bound: {float(lower_bound.item()):.15f}")
+    certificate_line = _format_lower_bound_certificate(lower_bound_certificate)
+    if certificate_line is not None:
+        print(f"  lower-bound certificate: {certificate_line}")
+    if affine_trace is not None and affine_trace.get("fallback_reasons"):
+        reasons = ", ".join(
+            f"{name}={count}"
+            for name, count in sorted(affine_trace["fallback_reasons"].items())
+        )
+        print(f"  affine fallback reasons: {reasons}")
     if returned_residual is not None:
         print(f"  max constraint value at returned point: {returned_residual:.6e}")
     print(f"  termination reason: {info['termination_reason']}")
@@ -229,6 +263,7 @@ def _run_one_benchmark(
         else None,
         "objective_kind": reported_value_kind,
         "lower_bound": float(lower_bound.item()),
+        "lower_bound_certificate": lower_bound_certificate,
     }
 
 
@@ -238,7 +273,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--benchmark", nargs="*", default=None)
     parser.add_argument("--family", choices=FAMILY_CHOICES, default=None)
     parser.add_argument("--skip-optimize", action="store_true")
-    parser.add_argument("--bound-method", default=BOUND_METHOD, choices=("interval", "mccormick"))
+    parser.add_argument("--bound-method", default=BOUND_METHOD, choices=("interval", "affine", "mccormick"))
     parser.add_argument("--optimizer-rule", default=OPTIMIZER_RULE, choices=("points", "newton"))
     parser.add_argument("--epsilon", type=float, default=EPSILON)
     parser.add_argument("--box-width-tolerance", type=float, default=BOX_WIDTH_TOLERANCE)
@@ -252,16 +287,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sampling-batch-target-bytes", type=int, default=SAMPLING_BATCH_TARGET_BYTES)
     parser.add_argument("--log-every", type=int, default=LOG_EVERY)
     parser.add_argument("--log-full-variable-spans", action="store_true", default=LOG_FULL_VARIABLE_SPANS)
+    parser.add_argument("--allow-affine-lower-bound-fallbacks", action="store_true", default=False)
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     device = configure_runtime(args.device)
-    selected = _select_benchmarks(args.benchmark, args.family)
-    spec_lookup = {spec.name: spec for spec in BENCHMARK_SPECS}
+    selected_specs = _select_benchmark_specs(args.benchmark, args.family)
     shared_solver_settings = {
         "bound_method": args.bound_method,
+        "require_affine_no_interval_fallback": (
+            args.bound_method == "affine"
+            and REQUIRE_AFFINE_NO_INTERVAL_FALLBACK
+            and not args.allow_affine_lower_bound_fallbacks
+        ),
         "optimizer_rule": args.optimizer_rule,
         "epsilon": args.epsilon,
         "relative_gap_tolerance": args.epsilon,
@@ -284,7 +324,7 @@ def main():
 
     print("minlp_examples suite")
     print(f"  device: {device}")
-    print(f"  benchmarks: {len(selected)}")
+    print(f"  benchmarks: {len(selected_specs)}")
     if args.family is not None:
         print(f"  family: {args.family}")
     print(
@@ -293,19 +333,20 @@ def main():
         f"epsilon={args.epsilon}, split_points={args.split_points}, "
         f"initial_split_points={args.initial_split_points}, split_dimensions={args.split_dimensions}, "
         f"initial_split_dimensions={args.initial_split_dimensions}, top_k_boxes={args.top_k_boxes}, "
-        f"npoints={args.npoints}, max_iterations={args.max_iterations}"
+        f"npoints={args.npoints}, max_iterations={args.max_iterations}, "
+        "require_affine_no_interval_fallback="
+        f"{shared_solver_settings['require_affine_no_interval_fallback']}"
     )
 
     summary = []
-    for idx, benchmark in enumerate(selected):
+    for idx, spec in enumerate(selected_specs):
         if idx > 0:
             print()
-        spec = spec_lookup[benchmark.name]
-        print(f"case {idx + 1}/{len(selected)}: {spec.note} [{spec.constraint_profile}]")
+        print(f"case {idx + 1}/{len(selected_specs)}: {spec.note} [{spec.constraint_profile}]")
         try:
             summary.append(
                 _run_one_benchmark(
-                    benchmark,
+                    spec,
                     device=device,
                     shared_solver_settings=shared_solver_settings,
                     skip_optimize=args.skip_optimize,
@@ -315,7 +356,7 @@ def main():
             print(f"  error: {type(exc).__name__}: {exc}")
             summary.append(
                 {
-                    "name": benchmark.name,
+                    "name": spec.name,
                     "status": "error",
                     "termination_reason": f"{type(exc).__name__}: {exc}",
                     "objective": None,
@@ -326,24 +367,35 @@ def main():
     print()
     print("summary")
     for item in summary:
+        certificate = item.get("lower_bound_certificate")
+        certificate_suffix = ""
+        if certificate is not None and certificate.get("certificate_label") is not None:
+            certificate_suffix = (
+                ", lower_bound_certificate="
+                f"{certificate['certificate_label']}"
+            )
         if item.get("objective_kind") == "frontier_interval_upper_conditional":
             interval = item["objective_interval"]
             print(
                 f"  {item['name']}: status={item['status']}, "
                 f"termination={item['termination_reason']}, "
-                f"conditional_objective_interval=[{interval[0]}, {interval[1]}], lower_bound={item['lower_bound']}"
+                "conditional_objective_interval="
+                f"[{interval[0]}, {interval[1]}], lower_bound={item['lower_bound']}"
+                f"{certificate_suffix}"
             )
         elif item.get("objective_kind") == "infeasible":
             print(
                 f"  {item['name']}: status={item['status']}, "
                 f"termination={item['termination_reason']}, "
                 f"objective=infeasible, lower_bound={item['lower_bound']}"
+                f"{certificate_suffix}"
             )
         else:
             print(
                 f"  {item['name']}: status={item['status']}, "
                 f"termination={item['termination_reason']}, "
                 f"objective={item['objective']}, lower_bound={item['lower_bound']}"
+                f"{certificate_suffix}"
             )
 
 

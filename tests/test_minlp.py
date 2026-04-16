@@ -16,24 +16,40 @@ from pyomo.environ import value as pyomo_value
 
 import optimizer.MINLP as minlp_module
 from optimizer.MINLP import optimize
-from examples.chimera_mgw_c8_507_onc8_01 import (
-    BEST_PRIMAL_OBJECTIVE as CHIMERA_01_BEST_PRIMAL_OBJECTIVE,
-    build_problem_setup as build_chimera_01_problem_setup,
-)
-from examples.chimera_mgw_c8_507_onc8_02 import (
-    BEST_PRIMAL_OBJECTIVE as CHIMERA_02_BEST_PRIMAL_OBJECTIVE,
-    build_problem_setup as build_chimera_02_problem_setup,
-)
+try:
+    from examples.chimera_mgw_c8_507_onc8_01 import (
+        BEST_PRIMAL_OBJECTIVE as CHIMERA_01_BEST_PRIMAL_OBJECTIVE,
+        build_problem_setup as build_chimera_01_problem_setup,
+    )
+except ModuleNotFoundError:
+    CHIMERA_01_BEST_PRIMAL_OBJECTIVE = None
+    build_chimera_01_problem_setup = None
+
+try:
+    from examples.chimera_mgw_c8_507_onc8_02 import (
+        BEST_PRIMAL_OBJECTIVE as CHIMERA_02_BEST_PRIMAL_OBJECTIVE,
+        build_problem_setup as build_chimera_02_problem_setup,
+    )
+except ModuleNotFoundError:
+    CHIMERA_02_BEST_PRIMAL_OBJECTIVE = None
+    build_chimera_02_problem_setup = None
 from examples.flay02m import (
     KNOWN_BEST_OBJECTIVE as FLAY02M_KNOWN_BEST_OBJECTIVE,
     build_problem_setup as build_flay02m_problem_setup,
     flay02m_reconstruct_full_point,
 )
-from examples.alpine import build_problem_setup as build_alpine_problem_setup, solve_alpine
+try:
+    from examples.alpine import build_problem_setup as build_alpine_problem_setup, solve_alpine
+except ModuleNotFoundError:
+    build_alpine_problem_setup = None
+    solve_alpine = None
 from interval_analysis import IntervalTensor
-from examples.kriging_peaks_full030 import (
-    build_problem_setup as build_kriging_peaks_full030_problem_setup,
-)
+try:
+    from examples.kriging_peaks_full030 import (
+        build_problem_setup as build_kriging_peaks_full030_problem_setup,
+    )
+except ModuleNotFoundError:
+    build_kriging_peaks_full030_problem_setup = None
 from examples.moon_landing import build_problem_setup as build_moon_landing_problem_setup
 from examples.nvs20 import KNOWN_GLOBAL_OBJECTIVE, build_problem_setup, solve_nvs20
 from utilities.utils import compute_interval_lower_bounds, select_newton_min_candidate
@@ -851,6 +867,10 @@ def test_moon_landing_reference_point_matches_published_interval_and_interval_bo
     assert lower_bounds.item() <= known_value.item()
 
 
+@pytest.mark.skipif(
+    build_kriging_peaks_full030_problem_setup is None,
+    reason="kriging_peaks_full030 example is not present in the current curated examples tree",
+)
 def test_kriging_peaks_full030_reference_point_matches_published_objective():
     problem = build_kriging_peaks_full030_problem_setup()
     known_point = problem["known_solution"]
@@ -873,6 +893,10 @@ def test_kriging_peaks_full030_reference_point_matches_published_objective():
     assert lower_bounds.item() <= known_value.item()
 
 
+@pytest.mark.skipif(
+    build_alpine_problem_setup is None,
+    reason="alpine example is not present in the current curated examples tree",
+)
 def test_alpine_unconstrained_reference_solution_matches_known_objective():
     problem = build_alpine_problem_setup(
         num_variables=6,
@@ -896,6 +920,10 @@ def test_alpine_unconstrained_reference_solution_matches_known_objective():
         ("alpine_geq", 2, (3.0, 9.0)),
         ("combined", 2, (4.0, 8.0)),
     ],
+)
+@pytest.mark.skipif(
+    build_alpine_problem_setup is None,
+    reason="alpine example is not present in the current curated examples tree",
 )
 def test_alpine_constraint_cases_expose_feasible_reference_points(
     constraint_case,
@@ -928,6 +956,10 @@ def test_alpine_constraint_cases_expose_feasible_reference_points(
         ("sphere_leq", 2),
         ("combined", 2),
     ],
+)
+@pytest.mark.skipif(
+    build_alpine_problem_setup is None or solve_alpine is None,
+    reason="alpine example is not present in the current curated examples tree",
 )
 def test_alpine_smoke_uses_minlp_loop_without_crashing(constraint_case, num_variables):
     point, value, lower_bound, info = solve_alpine(
@@ -972,6 +1004,10 @@ def test_alpine_smoke_uses_minlp_loop_without_crashing(constraint_case, num_vari
         assert lower_bound.item() <= value.item() + 1e-8
 
 
+@pytest.mark.skipif(
+    build_chimera_01_problem_setup is None,
+    reason="chimera examples are not present in the current curated examples tree",
+)
 def test_chimera_mgw_c8_507_onc8_01_reference_solution_matches_best_primal_and_pyomo():
     problem = build_chimera_01_problem_setup()
     known_point = problem["known_solution"]
@@ -988,6 +1024,10 @@ def test_chimera_mgw_c8_507_onc8_01_reference_solution_matches_best_primal_and_p
     assert pyomo_value(pyomo_model.obj) == pytest.approx(CHIMERA_01_BEST_PRIMAL_OBJECTIVE, rel=0.0, abs=1e-12)
 
 
+@pytest.mark.skipif(
+    build_chimera_02_problem_setup is None,
+    reason="chimera examples are not present in the current curated examples tree",
+)
 def test_chimera_mgw_c8_507_onc8_02_reference_solution_matches_best_primal_and_pyomo():
     problem = build_chimera_02_problem_setup()
     known_point = problem["known_solution"]

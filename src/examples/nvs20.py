@@ -57,22 +57,22 @@ KNOWN_GLOBAL_SOLUTION = (
 
 EPSILON = 1e-4
 MAX_CONSTRAINT_VIOLATION = 0
-BOUND_METHOD = "interval"
+BOUND_METHOD = "affine"
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = 1e-8
 FRONTIER_SPAN_TOLERANCE = EPSILON
 INITIAL_SPLIT_DIMENSIONS = 17
-SPLIT_DIMENSIONS = 7
+SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
 INITIAL_SPLIT_STRATEGY = "uniform"
 SPLIT_STRATEGY = "uniform"
-TOP_K_BOXES = 2500
-NPOINTS = 10
+TOP_K_BOXES = 20000
+NPOINTS = 100
 MAX_ITERATIONS = 200000
 SAMPLING_BATCH_TARGET_BYTES = 100000000000000
 LOG_EVERY = 1
-LOG_FULL_VARIABLE_SPANS = True
+LOG_FULL_VARIABLE_SPANS = False
 
 OBJECTIVE_LINEAR_COEFFS = (
     6.0,
@@ -623,6 +623,7 @@ def build_problem_setup(
     _objective_coefficients(dtype=lower.dtype, device=lower.device)
     nvs20_constraints.affine_a = affine_a
     nvs20_constraints.affine_b = affine_b
+    nvs20_constraints.affine_covers_all_constraints = True
     domain = IntervalTensor(lower, upper)
     known_solution = torch.tensor(
         KNOWN_GLOBAL_SOLUTION,

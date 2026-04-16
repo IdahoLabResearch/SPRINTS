@@ -552,10 +552,12 @@ def _substitutions_are_interval_safe(
     *,
     variable_order: Sequence[str],
     bounds_by_name: dict[str, tuple[float, float]],
+    variable_specs_by_name: dict[str, VariableSpec],
+    require_bound_safe_continuous_substitutions: bool = False,
 ) -> bool:
     eliminated_names = {symbol.name for symbol in substitutions}
     remaining_order = [name for name in variable_order if name not in eliminated_names]
-    for rhs in substitutions.values():
+    for target, rhs in substitutions.items():
         if not _expression_evaluates_over_bounds(
             rhs,
             variable_order=remaining_order,
@@ -568,6 +570,29 @@ def _substitutions_are_interval_safe(
             bounds_by_name=bounds_by_name,
         ):
             return False
+        if require_bound_safe_continuous_substitutions:
+            variable_spec = variable_specs_by_name[target.name]
+            depends_on_continuous_variables = any(
+                variable_specs_by_name[symbol.name].kind == "continuous"
+                for symbol in rhs.free_symbols
+            )
+            if variable_spec.kind == "continuous" and depends_on_continuous_variables:
+                if variable_spec.lower is not None and math.isfinite(variable_spec.lower):
+                    lower_residual = sp.simplify(sp.Float(variable_spec.lower) - rhs)
+                    if not _expression_is_nonpositive_over_bounds(
+                        lower_residual,
+                        variable_order=remaining_order,
+                        bounds_by_name=bounds_by_name,
+                    ):
+                        return False
+                if variable_spec.upper is not None and math.isfinite(variable_spec.upper):
+                    upper_residual = sp.simplify(rhs - sp.Float(variable_spec.upper))
+                    if not _expression_is_nonpositive_over_bounds(
+                        upper_residual,
+                        variable_order=remaining_order,
+                        bounds_by_name=bounds_by_name,
+                    ):
+                        return False
     return True
 
 
@@ -714,7 +739,32 @@ def _is_integer_valued_affine_expr(
     return all(bool(sp.nsimplify(coefficient).is_integer) for coefficient in coefficients)
 
 
-def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
+def _nonlinear_substitution_is_conservative_safe(
+    expr: sp.Expr,
+    *,
+    variable_specs_by_name: dict[str, VariableSpec],
+) -> bool:
+    """Allow nonlinear elimination only when it depends on discrete variables.
+
+    Solving continuous equalities into nonlinear expressions of other continuous
+    variables can introduce sharp radicals/log branches that make interval
+    bounds much looser than the original constrained form. We keep the
+    nonlinear substitution path for expressions driven entirely by binary or
+    integer variables, which still gives us useful reductions on discrete-only
+    equalities without overaggressively rewriting models like ``ex1252``.
+    """
+
+    for symbol in expr.free_symbols:
+        if variable_specs_by_name[symbol.name].kind not in {"binary", "integer"}:
+            return False
+    return True
+
+
+def _build_reduced_model(
+    parsed: ParsedMinlplibModel,
+    *,
+    require_bound_safe_continuous_substitutions: bool = False,
+) -> ReducedModelArtifacts:
     variable_names = parsed.variable_names
     variable_specs_by_name = {spec.name: spec for spec in parsed.variable_specs}
     bounds_by_name = {
@@ -748,6 +798,7 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
             if target not in reduced_eq.free_symbols:
                 continue
 
+            used_nonlinear_solve = False
             rhs, _reason = _solve_affine_target(
                 reduced_eq,
                 target=target,
@@ -755,6 +806,7 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
                 bounds_by_name=bounds_by_name,
             )
             if rhs is None and variable_spec.kind == "continuous":
+                used_nonlinear_solve = True
                 rhs, _reason = _solve_nonlinear_target(
                     reduced_eq,
                     target=target,
@@ -762,6 +814,11 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
                     bounds_by_name=bounds_by_name,
                 )
             if rhs is None:
+                continue
+            if used_nonlinear_solve and not _nonlinear_substitution_is_conservative_safe(
+                rhs,
+                variable_specs_by_name=variable_specs_by_name,
+            ):
                 continue
 
             candidate_substitutions: OrderedDict[sp.Symbol, sp.Expr] = OrderedDict()
@@ -783,6 +840,8 @@ def _build_reduced_model(parsed: ParsedMinlplibModel) -> ReducedModelArtifacts:
                 candidate_substitutions,
                 variable_order=variable_names,
                 bounds_by_name=bounds_by_name,
+                variable_specs_by_name=variable_specs_by_name,
+                require_bound_safe_continuous_substitutions=require_bound_safe_continuous_substitutions,
             ):
                 continue
 
@@ -1021,11 +1080,17 @@ def load_minlplib_problem(
     name: str,
     problem_type: str,
     objective_operands: tuple[str, ...],
+    substitution_strategy: str = "default",
 ) -> LoadedMinlplibProblem:
     source_path = MODELS_DIR / f"{name}.py"
     solution_path = SOLUTIONS_DIR / f"{name}.p1.sol"
     parsed = parse_minlplib_pyomo_source(source_path)
-    reduced = _build_reduced_model(parsed)
+    reduced = _build_reduced_model(
+        parsed,
+        require_bound_safe_continuous_substitutions=(
+            substitution_strategy == "continuous_bound_safe"
+        ),
+    )
 
     reduced_variable_names = tuple(spec.name for spec in reduced.variable_specs)
     interval_cost = _make_objective(

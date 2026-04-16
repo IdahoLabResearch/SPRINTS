@@ -124,9 +124,13 @@ def _extract_affine_metadata(
     if n_affine == 0:
         return
 
-    # Extract only the affine rows.
+    # Extract only the affine rows, and record whether that subset covers the
+    # full constraint system. Downstream point-feasibility code must never
+    # treat a partial affine subset as the complete constraint map.
     constraints.affine_a = a_full[affine_mask]
     constraints.affine_b = b_full[affine_mask]
+    constraints.affine_constraint_count = m
+    constraints.affine_covers_all_constraints = (n_affine == m)
 
 
 def _normalize_integer_mask(
@@ -651,6 +655,8 @@ def _resolve_constraint_dependency_mask(
 
     affine_a = getattr(constraints, "affine_a", None)
     if affine_a is None:
+        return None
+    if not bool(getattr(constraints, "affine_covers_all_constraints", False)):
         return None
 
     matrix = torch.as_tensor(affine_a, device=device)
@@ -1213,6 +1219,91 @@ def _build_minlp_lower_bound_fn(
     )
 
 
+def _copy_affine_trace_stats(stats: object) -> dict[str, object] | None:
+    """Return a JSON-like copy of affine trace stats for solver reporting."""
+    if not isinstance(stats, dict):
+        return None
+    return {
+        "evaluation_count": int(stats.get("evaluation_count", 0)),
+        "fallback_event_count": int(stats.get("fallback_event_count", 0)),
+        "fallback_element_count": int(stats.get("fallback_element_count", 0)),
+        "final_result_affine_count": int(stats.get("final_result_affine_count", 0)),
+        "fallback_free": bool(stats.get("fallback_free", False)),
+        "fallback_ops": {
+            str(name): int(count)
+            for name, count in dict(stats.get("fallback_ops", {})).items()
+        },
+        "fallback_reasons": {
+            str(name): int(count)
+            for name, count in dict(stats.get("fallback_reasons", {})).items()
+        },
+    }
+
+
+def _build_lower_bound_certificate(
+    *,
+    bound_method: str,
+    lower_bound_fn: Callable,
+) -> dict[str, object] | None:
+    """Summarize the runtime lower-bound path used by the solver."""
+    if bound_method != "affine":
+        return {
+            "scope": "objective_lower_bound_evaluations",
+            "bound_method": bound_method,
+            "certificate_label": (
+                "standard_interval_lower_bound"
+                if bound_method == "interval"
+                else "mccormick_lower_bound"
+            ),
+            "runtime_verification_passed": True,
+            "standard_interval_fallback_detected": False,
+        }
+
+    trace_stats = _copy_affine_trace_stats(
+        getattr(lower_bound_fn, "affine_trace_stats", None),
+    )
+    if trace_stats is None:
+        return {
+            "scope": "objective_lower_bound_evaluations",
+            "bound_method": bound_method,
+            "certificate_label": "affine_trace_unavailable",
+            "runtime_verification_passed": False,
+            "standard_interval_fallback_detected": True,
+        }
+
+    evaluation_count = int(trace_stats["evaluation_count"])
+    final_result_affine_count = int(trace_stats["final_result_affine_count"])
+    fallback_free = bool(trace_stats["fallback_free"])
+    all_results_affine = bool(
+        evaluation_count > 0 and final_result_affine_count == evaluation_count
+    )
+    runtime_verification_passed = bool(fallback_free and all_results_affine)
+
+    if evaluation_count == 0:
+        certificate_label = "affine_requested_but_no_lower_bound_evaluations"
+    elif runtime_verification_passed:
+        certificate_label = "affine_only_no_standard_interval_fallback"
+    elif not fallback_free:
+        certificate_label = "affine_with_standard_interval_fallback"
+    else:
+        certificate_label = "affine_requested_but_final_result_lost_affine_tracking"
+
+    return {
+        "scope": "objective_lower_bound_evaluations",
+        "bound_method": bound_method,
+        "certificate_label": certificate_label,
+        "runtime_verification_passed": runtime_verification_passed,
+        "standard_interval_fallback_detected": not fallback_free,
+        "all_final_results_retained_affine_tracking": all_results_affine,
+        "evaluation_count": evaluation_count,
+        "final_result_affine_count": final_result_affine_count,
+        "fallback_event_count": int(trace_stats["fallback_event_count"]),
+        "fallback_element_count": int(trace_stats["fallback_element_count"]),
+        "fallback_ops": trace_stats["fallback_ops"],
+        "fallback_reasons": trace_stats["fallback_reasons"],
+    }
+
+
 def _resolve_tolerance(
     value: float | None,
     *,
@@ -1692,6 +1783,7 @@ def optimize(
     max_iterations: int = 200,
     initial_incumbent: torch.Tensor | None = None,
     initial_gub: float = float("inf"),
+    require_affine_no_interval_fallback: bool = False,
 ):
     """Run interval-based branch-and-bound for a mixed-integer nonlinear program.
 
@@ -1728,7 +1820,8 @@ def optimize(
         Defaults to ``epsilon`` when omitted.
     bound_method:
         Objective lower-bound method. ``"interval"`` uses interval arithmetic
-        directly, while ``"mccormick"`` uses McCormick relaxations with per-box
+        directly, ``"affine"`` uses interval arithmetic with affine dependency
+        tracking, and ``"mccormick"`` uses McCormick relaxations with per-box
         interval fallback when the McCormick path is unusable.
     mc_backend:
         Internal McCormick engine selection. ``"auto"`` prefers the compiled
@@ -1849,6 +1942,8 @@ def optimize(
         mc_backend=mc_backend,
         grad_fn=grad_fn,
     )
+    if bound_method == "affine" and hasattr(lower_bound_fn, "require_fallback_free"):
+        lower_bound_fn.require_fallback_free = bool(require_affine_no_interval_fallback)
 
     root_lower, root_upper = _normalize_box_batch_2d(X.lower, X.upper, dim=dim)
     A, B = _filter_box_batch(
@@ -2037,10 +2132,28 @@ def optimize(
                 )
 
         if not isinstance(local_min, int):
-            local_value = interval_cost(local_min)
-            if bool(local_value < gub):
-                gub = local_value
-                current_place = local_min
+            candidate_feasible = True
+            if constraints is not None:
+                candidate_constraint_values = stack_constraint_values(constraints, local_min)
+                if isinstance(candidate_constraint_values, IntervalTensor):
+                    candidate_constraint_values = candidate_constraint_values.lower
+                candidate_constraint_values = candidate_constraint_values.to(
+                    dtype=dtype,
+                    device=device,
+                )
+                tol = torch.as_tensor(
+                    max_constraint_violation,
+                    dtype=candidate_constraint_values.dtype,
+                    device=candidate_constraint_values.device,
+                )
+                candidate_feasible = bool(
+                    torch.all(candidate_constraint_values <= tol).item()
+                )
+            if candidate_feasible:
+                local_value = interval_cost(local_min)
+                if bool(local_value < gub):
+                    gub = local_value
+                    current_place = local_min
 
         keep_mask = torch.ones(len(C), dtype=torch.bool, device=C.device)
         keep_mask[selected_indices] = False
@@ -2212,6 +2325,13 @@ def optimize(
 
     info = None
     if return_info:
+        affine_trace_stats = _copy_affine_trace_stats(
+            getattr(lower_bound_fn, "affine_trace_stats", None),
+        )
+        lower_bound_certificate = _build_lower_bound_certificate(
+            bound_method=bound_method,
+            lower_bound_fn=lower_bound_fn,
+        )
         info = {
             "iterations": its,
             "termination_reason": termination_reason,
@@ -2234,9 +2354,12 @@ def optimize(
                 )
             ),
             "bound_method": bound_method,
+            "require_affine_no_interval_fallback": bool(require_affine_no_interval_fallback),
             "optimizer_rule": optimizer_rule,
             "mc_backend": mc_backend,
             "mc_stats": getattr(lower_bound_fn, "mc_stats", None),
+            "affine_lower_bound_trace": affine_trace_stats,
+            "lower_bound_certificate": lower_bound_certificate,
             "newton_stats": newton_stats if optimizer_rule == "newton" else None,
             "sampling_batch_target_bytes": sampling_batch_target_bytes,
             "log_every": int(log_every),

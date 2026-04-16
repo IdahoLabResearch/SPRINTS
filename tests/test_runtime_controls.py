@@ -69,6 +69,33 @@ def test_rule_out_domains_skips_gradient_work_when_constraints_prune_everything(
     assert kept_upper.shape == (0, 2)
 
 
+def test_rule_out_domains_skips_gradient_pruning_for_constrained_problems():
+    lower = torch.tensor([[0.2, 0.3], [0.4, 0.5]], dtype=torch.float64)
+    upper = torch.tensor([[0.6, 0.7], [0.8, 0.9]], dtype=torch.float64)
+    mins = torch.zeros(2, dtype=torch.float64)
+    maxes = torch.ones(2, dtype=torch.float64)
+
+    def constraints(_values):
+        feasible = -torch.ones((1, lower.shape[0]), dtype=torch.float64)
+        return IntervalTensor(feasible, feasible)
+
+    def grad_fn(*_args):
+        raise AssertionError("Constrained gradient pruning should be disabled.")
+
+    kept_lower, kept_upper = rule_out_domains(
+        lower,
+        upper,
+        constraints=constraints,
+        grad_fn=grad_fn,
+        mins=mins,
+        maxes=maxes,
+        constraint_dependency_mask=torch.ones((2, 1), dtype=torch.bool),
+    )
+
+    assert torch.equal(kept_lower, lower)
+    assert torch.equal(kept_upper, upper)
+
+
 def test_width_convergence_uses_per_box_domain_widths():
     checker = get_convergence_checker(epsilon=0.1)
     lower = torch.tensor([[0.0, 0.0], [0.5, 0.5]], dtype=torch.float64)

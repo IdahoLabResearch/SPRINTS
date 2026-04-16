@@ -149,6 +149,7 @@ def test_filter_box_batch_requires_pruner_keep_mask_when_requested():
 def test_resolve_constraint_dependency_mask_uses_affine_rows():
     class Constraints:
         affine_a = torch.tensor([[1.0, 0.0], [0.0, 2.0]])
+        affine_covers_all_constraints = True
 
     mask = minlp_module._resolve_constraint_dependency_mask(
         Constraints(),
@@ -279,3 +280,146 @@ def test_feasibility_via_points_checks_nonlinear_constraints_when_affine_metadat
     )
 
     assert point == -1
+
+
+def test_feasibility_via_points_checks_all_constraints_when_partial_affine_metadata_has_no_exprs():
+    lower = torch.tensor([[0.1]], dtype=torch.float64)
+    upper = torch.tensor([[0.2]], dtype=torch.float64)
+
+    def mixed_constraints(x):
+        values = x[0]
+        return torch.stack((values - 0.5, 0.3 - values), dim=0)
+
+    mixed_constraints.affine_a = torch.tensor([[1.0]], dtype=torch.float64)
+    mixed_constraints.affine_b = torch.tensor([-0.5], dtype=torch.float64)
+    mixed_constraints.affine_covers_all_constraints = False
+
+    point = utils_module.feasibility_via_points(
+        lower,
+        upper,
+        constraints=mixed_constraints,
+        interval_cost=lambda values: values[0],
+        npoints=4,
+    )
+
+    assert point == -1
+
+
+def test_optimize_affine_reports_lower_bound_certificate():
+    X = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+    )
+
+    def objective(x):
+        return x[0] * (1.0 - x[0]) + 1.0
+
+    point, value, lower_bound, info = minlp_module.optimize(
+        X,
+        objective,
+        bound_method="affine",
+        top_k_boxes=1,
+        npoints=4,
+        max_iterations=0,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+        require_affine_no_interval_fallback=True,
+    )
+
+    del point, value, lower_bound
+    certificate = info["lower_bound_certificate"]
+    trace = info["affine_lower_bound_trace"]
+
+    assert certificate is not None
+    assert certificate["bound_method"] == "affine"
+    assert certificate["certificate_label"] == "affine_only_no_standard_interval_fallback"
+    assert certificate["runtime_verification_passed"]
+    assert certificate["standard_interval_fallback_detected"] is False
+    assert trace is not None
+    assert trace["fallback_free"]
+    assert trace["evaluation_count"] >= 1
+    assert trace["final_result_affine_count"] == trace["evaluation_count"]
+
+
+def test_optimize_affine_raises_when_interval_fallback_is_required():
+    X = IntervalTensor(
+        torch.tensor([-1.0], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+    )
+
+    def objective(x):
+        return abs(x[0])
+
+    with pytest.raises(
+        RuntimeError,
+        match="Affine lower-bound evaluation fell back to standard interval logic: abs:domain_crosses_zero=\\d+",
+    ):
+        minlp_module.optimize(
+            X,
+            objective,
+            bound_method="affine",
+            top_k_boxes=1,
+            npoints=4,
+            max_iterations=0,
+            log_every=0,
+            require_affine_no_interval_fallback=True,
+        )
+
+
+def test_point_feasibility_mask_batch_preserves_constraint_major_square_outputs():
+    points = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+
+    def square_constraints(_x):
+        return torch.tensor(
+            [[-1.0, 1.0], [-1.0, -1.0]],
+            dtype=torch.float64,
+        )
+
+    mask = utils_module._point_feasibility_mask_batch(
+        points,
+        square_constraints,
+        max_constraint_violation=0.0,
+    )
+
+    assert torch.equal(mask, torch.tensor([True, False]))
+
+
+def test_optimize_rejects_infeasible_local_candidate_before_updating_incumbent(monkeypatch):
+    X = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+    )
+
+    def objective(x):
+        return x[0]
+
+    def constraints(x):
+        return x[0] - 0.25
+
+    def fake_local_candidate(*args, **kwargs):
+        del args, kwargs
+        return torch.tensor([1.0], dtype=torch.float64)
+
+    monkeypatch.setattr(minlp_module, "_select_local_min_candidate", fake_local_candidate)
+
+    point, value, lower_bound, info = minlp_module.optimize(
+        X,
+        objective,
+        constraints=constraints,
+        bound_method="interval",
+        top_k_boxes=1,
+        npoints=1,
+        initial_split_dimensions=0,
+        split_dimensions=1,
+        split_points=1,
+        max_iterations=1,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+    )
+
+    assert not torch.allclose(point, torch.tensor([1.0], dtype=torch.float64))
+    assert torch.max(utils_module.stack_constraint_values(constraints, point)).item() <= 0.0
+    assert lower_bound.item() <= value.item() + 1e-12
+    assert info["incumbent_found"]

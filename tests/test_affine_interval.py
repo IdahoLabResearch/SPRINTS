@@ -355,6 +355,65 @@ class TestAffineNonlinear:
         assert result.lower.item() <= true_values.min().item() + 1e-10
         assert result.upper.item() >= true_values.max().item() - 1e-10
 
+    def test_reciprocal_soundness(self):
+        x = _make_affine_var(1.0, 3.0)
+        result = x.reciprocal()
+        assert result.has_affine
+
+        samples = 1.0 + 2.0 * torch.rand(10000)
+        true_values = torch.reciprocal(samples)
+
+        assert result.lower.item() <= true_values.min().item() + 1e-10
+        assert result.upper.item() >= true_values.max().item() - 1e-10
+
+    def test_division_dependency_tightens(self):
+        x_aff = _make_affine_var(0.0, 1.0)
+        x_std = IntervalTensor(torch.tensor([0.0]), torch.tensor([1.0]))
+
+        aff_result = x_aff / (1.0 + x_aff)
+        std_result = x_std / (1.0 + x_std)
+
+        assert aff_result.has_affine
+        assert (aff_result.upper - aff_result.lower).item() <= (
+            std_result.upper - std_result.lower
+        ).item() + 1e-10
+
+        samples = torch.rand(10000)
+        true_values = samples / (1.0 + samples)
+        assert aff_result.lower.item() <= true_values.min().item() + 1e-10
+        assert aff_result.upper.item() >= true_values.max().item() - 1e-10
+
+    def test_positive_real_power_affine_soundness(self):
+        x = _make_affine_var(1.0, 4.0)
+        result = x ** 0.6
+        assert result.has_affine
+
+        samples = 1.0 + 3.0 * torch.rand(10000)
+        true_values = torch.pow(samples, 0.6)
+
+        assert result.lower.item() <= true_values.min().item() + 1e-10
+        assert result.upper.item() >= true_values.max().item() - 1e-10
+
+    def test_negative_real_power_affine_soundness(self):
+        x = _make_affine_var(1.0, 4.0)
+        result = x ** -0.5
+        assert result.has_affine
+
+        samples = 1.0 + 3.0 * torch.rand(10000)
+        true_values = torch.pow(samples, -0.5)
+
+        assert result.lower.item() <= true_values.min().item() + 1e-10
+        assert result.upper.item() >= true_values.max().item() - 1e-10
+
+    def test_abs_sign_stable_preserves_affine(self):
+        x = _make_affine_var(-3.0, -1.0)
+        result = abs(x)
+        assert result.has_affine
+
+        aff_lo, aff_hi = result.affine_bounds()
+        assert aff_lo.item() == pytest.approx(1.0, abs=1e-12)
+        assert aff_hi.item() == pytest.approx(3.0, abs=1e-12)
+
 
 # ---------------------------------------------------------------------------
 # Noise symbol management

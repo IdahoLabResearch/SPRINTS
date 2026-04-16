@@ -28,7 +28,7 @@ KNOWN_GLOBAL_SOLUTION = None
 
 EPSILON = 1e-6
 MAX_CONSTRAINT_VIOLATION = 0.0
-BOUND_METHOD = "interval"
+BOUND_METHOD = "affine"
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = 1e-8
 FRONTIER_SPAN_TOLERANCE = EPSILON
@@ -236,6 +236,7 @@ def build_problem_setup(
     affine_a, affine_b = _constraint_data(dtype=lower.dtype, device=lower.device)
     pure_integer_constraints.affine_a = affine_a
     pure_integer_constraints.affine_b = affine_b
+    pure_integer_constraints.affine_covers_all_constraints = True
     _benchmark_tensors(dtype=lower.dtype, device=lower.device)
     domain = IntervalTensor(lower, upper)
     return {

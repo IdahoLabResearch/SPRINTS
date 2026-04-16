@@ -2,6 +2,8 @@ import torch
 
 import math
 import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 from typing import Any, Dict, Callable, Tuple
 
@@ -16,6 +18,32 @@ _noise_id_counter: int = -1  # so first variable gets ID 0
 
 # Default maximum number of noise symbols before condensation.
 AFFINE_K_MAX: int = 32
+_affine_trace_local = threading.local()
+
+
+@dataclass
+class AffineTraceStats:
+    evaluation_count: int = 0
+    fallback_event_count: int = 0
+    fallback_element_count: int = 0
+    final_result_affine_count: int = 0
+    fallback_ops: dict[str, int] = field(default_factory=dict)
+    fallback_reasons: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def fallback_free(self) -> bool:
+        return self.fallback_event_count == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evaluation_count": int(self.evaluation_count),
+            "fallback_event_count": int(self.fallback_event_count),
+            "fallback_element_count": int(self.fallback_element_count),
+            "final_result_affine_count": int(self.final_result_affine_count),
+            "fallback_free": bool(self.fallback_free),
+            "fallback_ops": dict(self.fallback_ops),
+            "fallback_reasons": dict(self.fallback_reasons),
+        }
 
 
 def _next_noise_id() -> int:
@@ -31,6 +59,44 @@ def reset_noise_ids() -> None:
     global _noise_id_counter
     with _noise_id_lock:
         _noise_id_counter = -1
+
+
+def _get_active_affine_trace() -> AffineTraceStats | None:
+    return getattr(_affine_trace_local, "stats", None)
+
+
+def _record_affine_fallback(
+    op_name: str,
+    reason: str,
+    *,
+    count: int = 1,
+) -> None:
+    stats = _get_active_affine_trace()
+    if stats is None:
+        return
+    count = int(max(count, 1))
+    stats.fallback_event_count += 1
+    stats.fallback_element_count += count
+    stats.fallback_ops[op_name] = stats.fallback_ops.get(op_name, 0) + count
+    key = f"{op_name}:{reason}"
+    stats.fallback_reasons[key] = stats.fallback_reasons.get(key, 0) + count
+
+
+def _count_mask(mask: torch.Tensor | bool) -> int:
+    if isinstance(mask, torch.Tensor):
+        return int(mask.to(dtype=torch.int64).sum().item())
+    return int(bool(mask))
+
+
+@contextmanager
+def affine_trace_session():
+    previous = getattr(_affine_trace_local, "stats", None)
+    stats = AffineTraceStats()
+    _affine_trace_local.stats = stats
+    try:
+        yield stats
+    finally:
+        _affine_trace_local.stats = previous
 
 
 def _affine_bounds(
@@ -598,6 +664,38 @@ class IntervalTensor:
 
         return out_lower, out_upper
 
+    def reciprocal(self) -> "IntervalTensor":
+        """Reciprocal with affine tracking on domains strictly away from zero."""
+
+        out_lo, out_hi = self._reciprocal_interval(self.lower, self.upper)
+
+        aff_c, aff_co, nids = None, None, None
+        strictly_away_from_zero = (self.lower > 0) | (self.upper < 0)
+        if self.has_affine and torch.all(strictly_away_from_zero):
+            mid = (self.lower + self.upper) * 0.5
+            aff_c, aff_co, nids = self._affine_chebyshev_univariate(
+                torch.reciprocal(self.lower),
+                torch.reciprocal(self.upper),
+                torch.reciprocal(mid),
+            )
+            aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+            out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+        elif self.has_affine:
+            _record_affine_fallback(
+                "reciprocal",
+                "domain_touches_or_crosses_zero",
+                count=_count_mask(~strictly_away_from_zero),
+            )
+
+        return IntervalTensor(
+            out_lo,
+            out_hi,
+            piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c,
+            affine_coeffs=aff_co,
+            noise_ids=nids,
+        )
+
     def __repr__(self) -> str:
         return f"IntervalTensor(lower={self.lower}, upper={self.upper})"
 
@@ -878,12 +976,21 @@ class IntervalTensor:
         if isinstance(other, IntervalTensor):
             split_mask = (other.lower < 0) & (other.upper > 0)
             if torch.any(split_mask):
+                if self.has_affine or other.has_affine:
+                    _record_affine_fallback(
+                        "truediv",
+                        "denominator_crosses_zero",
+                        count=_count_mask(split_mask),
+                    )
                 return self._divide_by_interval_with_zero_split(other)
-            rlo, rhi = self._reciprocal_interval(other.lower, other.upper)
+            reciprocal_other = other.reciprocal()
             return self * IntervalTensor(
-                rlo,
-                rhi,
+                reciprocal_other.lower,
+                reciprocal_other.upper,
                 piecewise_mask=self._merge_piecewise_mask(other),
+                affine_center=reciprocal_other.affine_center,
+                affine_coeffs=reciprocal_other.affine_coeffs,
+                noise_ids=reciprocal_other.noise_ids,
             )
 
         if isinstance(other, (int, float, torch.Tensor)):
@@ -1097,7 +1204,31 @@ class IntervalTensor:
             rlo = torch.pow(lo, other)
             rhi = torch.pow(hi, other)
             rlo, rhi = _round_out_bounds(rlo, rhi)
-            return IntervalTensor(rlo, rhi, piecewise_mask=self.piecewise_mask)
+            aff_c, aff_co, nids = None, None, None
+            strictly_positive = lo > 0
+            if self.has_affine and torch.all(strictly_positive):
+                mid = (lo + hi) * 0.5
+                aff_c, aff_co, nids = self._affine_chebyshev_univariate(
+                    torch.pow(lo, other),
+                    torch.pow(hi, other),
+                    torch.pow(mid, other),
+                )
+                aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+                rlo, rhi = self._tighten_with_affine(rlo, rhi, aff_c, aff_co)
+            elif self.has_affine:
+                _record_affine_fallback(
+                    "pow_real_nonnegative",
+                    "domain_not_strictly_positive",
+                    count=_count_mask(~strictly_positive),
+                )
+            return IntervalTensor(
+                rlo,
+                rhi,
+                piecewise_mask=self.piecewise_mask,
+                affine_center=aff_c,
+                affine_coeffs=aff_co,
+                noise_ids=nids,
+            )
 
         # p < 0: need to avoid zero
         # [0,hi] => [hi^p, +inf]
@@ -1111,7 +1242,30 @@ class IntervalTensor:
         rlo = torch.where(strictly_pos, tight_lo, rlo)
         rhi = torch.where(strictly_pos, tight_hi, rhi)
         rlo, rhi = _round_out_bounds(rlo, rhi)
-        return IntervalTensor(rlo, rhi, piecewise_mask=self.piecewise_mask)
+        aff_c, aff_co, nids = None, None, None
+        if self.has_affine and torch.all(strictly_pos):
+            mid = (lo + hi) * 0.5
+            aff_c, aff_co, nids = self._affine_chebyshev_univariate(
+                torch.pow(lo, other),
+                torch.pow(hi, other),
+                torch.pow(mid, other),
+            )
+            aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
+            rlo, rhi = self._tighten_with_affine(rlo, rhi, aff_c, aff_co)
+        elif self.has_affine:
+            _record_affine_fallback(
+                "pow_real_negative",
+                "domain_touches_or_crosses_zero",
+                count=_count_mask(~strictly_pos),
+            )
+        return IntervalTensor(
+            rlo,
+            rhi,
+            piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c,
+            affine_coeffs=aff_co,
+            noise_ids=nids,
+        )
 
     @staticmethod
     def _contains_shifted_period_points(lo: torch.Tensor, hi: torch.Tensor, *, shift: float, period: float) -> torch.Tensor:
@@ -1173,6 +1327,12 @@ class IntervalTensor:
                 aff_c, aff_co, nids = self._affine_chebyshev_univariate(s_lo, s_hi, s_mid)
                 aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
                 out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+            else:
+                _record_affine_fallback(
+                    "sin",
+                    "nonmonotone_or_nonfinite_domain",
+                    count=_count_mask(~can_use),
+                )
 
         return IntervalTensor(
             out_lo,
@@ -1223,6 +1383,12 @@ class IntervalTensor:
                 aff_c, aff_co, nids = self._affine_chebyshev_univariate(c_lo, c_hi, c_mid)
                 aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
                 out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+            else:
+                _record_affine_fallback(
+                    "cos",
+                    "nonmonotone_or_nonfinite_domain",
+                    count=_count_mask(~can_use),
+                )
 
         return IntervalTensor(
             out_lo, out_hi, piecewise_mask=self.piecewise_mask,
@@ -1234,6 +1400,12 @@ class IntervalTensor:
     def floor(self) -> "IntervalTensor":
         lo = torch.floor(self.lower)
         hi = torch.floor(self.upper)
+        if self.has_affine:
+            _record_affine_fallback(
+                "floor",
+                "unsupported_nonsmooth_operation",
+                count=_count_mask(torch.ones_like(self.lower, dtype=torch.bool)),
+            )
         return IntervalTensor(lo,hi, piecewise_mask=self.piecewise_mask)
     def exp(self) -> "IntervalTensor":
         lo = self._down(torch.exp(self.lower))
@@ -1309,6 +1481,11 @@ class IntervalTensor:
             out_hi = torch.where(safe, torch.minimum(out_hi, aff_hi_t), out_hi)
             # For non-safe elements, drop affine tracking.
             if torch.any(~safe):
+                _record_affine_fallback(
+                    "log",
+                    "domain_not_strictly_positive",
+                    count=_count_mask(~safe),
+                )
                 aff_c = torch.where(safe, aff_c, (out_lo + out_hi) / 2.0)
 
         return IntervalTensor(
@@ -1471,6 +1648,12 @@ class IntervalTensor:
             aff_c, aff_co, nids = self._affine_chebyshev_univariate(f_lo, f_hi, f_mid)
             aff_c, aff_co, nids = _condense_affine(aff_c, aff_co, nids)
             out_lo, out_hi = self._tighten_with_affine(out_lo, out_hi, aff_c, aff_co)
+        elif self.has_affine:
+            _record_affine_fallback(
+                "sqrt",
+                "domain_touches_or_crosses_zero",
+                count=_count_mask(~safe),
+            )
 
         return IntervalTensor(
             out_lo, out_hi, piecewise_mask=self.piecewise_mask,
@@ -1577,7 +1760,7 @@ class IntervalTensor:
     def _torch_reciprocal(input: Any, **kwargs):
 
         if isinstance(input, IntervalTensor):
-            return 1 / input
+            return input.reciprocal()
 
         return torch.true_divide(input,1)
 
@@ -1719,7 +1902,33 @@ class IntervalTensor:
             crosses_zero, torch.zeros_like(self.lower), self._down(lo_safe)
         )
         hi = self._up(torch.maximum(abs_l, abs_u))
-        return IntervalTensor(lo, hi, piecewise_mask=self.piecewise_mask)
+        aff_c, aff_co, nids = None, None, None
+        sign_stable = ~crosses_zero
+        if self.has_affine and torch.all(sign_stable):
+            positive_branch = self.lower >= 0
+            sign = torch.where(
+                positive_branch,
+                torch.ones_like(self.lower),
+                -torch.ones_like(self.lower),
+            )
+            aff_c = self.affine_center * sign
+            aff_co = self.affine_coeffs * sign.unsqueeze(-1)
+            nids = self.noise_ids
+            lo, hi = self._tighten_with_affine(lo, hi, aff_c, aff_co)
+        elif self.has_affine:
+            _record_affine_fallback(
+                "abs",
+                "domain_crosses_zero",
+                count=_count_mask(~sign_stable),
+            )
+        return IntervalTensor(
+            lo,
+            hi,
+            piecewise_mask=self.piecewise_mask,
+            affine_center=aff_c,
+            affine_coeffs=aff_co,
+            noise_ids=nids,
+        )
 
     # -------------------------
     # Convenience properties
