@@ -650,13 +650,12 @@ def test_minlp_golden_split_points_must_equal_one():
         )
 
 
-def test_minlp_termination_checker_supports_box_width_tolerance():
+def test_minlp_termination_checker_uses_terminal_frontier_for_scalar_boxes():
     checker = minlp_module._build_termination_checker(
         dim=2,
         integer_mask=torch.zeros((2,), dtype=torch.bool),
-        branching_tolerance=1e-3,
-        relative_gap_tolerance=1e-12,
         box_width_tolerance=0.1,
+        relative_gap_tolerance=1e-12,
         frontier_span_tolerance=0.05,
         max_iterations=10,
     )
@@ -679,7 +678,7 @@ def test_minlp_termination_checker_supports_box_width_tolerance():
     )
 
     assert stop
-    assert reason == "box_width_tolerance"
+    assert reason == "terminal_frontier"
     assert not certified
     assert metrics["max_box_width"].item() <= 0.1 + 1e-12
 
@@ -688,9 +687,8 @@ def test_minlp_termination_checker_supports_frontier_variable_span_tolerance():
     checker = minlp_module._build_termination_checker(
         dim=2,
         integer_mask=torch.zeros((2,), dtype=torch.bool),
-        branching_tolerance=1e-3,
-        relative_gap_tolerance=1e-12,
         box_width_tolerance=0.05,
+        relative_gap_tolerance=1e-12,
         frontier_span_tolerance=0.12,
         max_iterations=10,
     )
@@ -813,7 +811,6 @@ def test_nvs20_smoke_supports_both_bound_methods(bound_method):
     assert info["termination_reason"] in {
         "iteration_cap",
         "relative_gap_tolerance",
-        "box_width_tolerance",
         "frontier_variable_span_tolerance",
         "frontier_exhausted",
         "terminal_frontier",
@@ -984,7 +981,6 @@ def test_alpine_smoke_uses_minlp_loop_without_crashing(constraint_case, num_vari
     assert info["termination_reason"] in {
         "iteration_cap",
         "relative_gap_tolerance",
-        "box_width_tolerance",
         "frontier_variable_span_tolerance",
         "frontier_exhausted",
         "terminal_frontier",

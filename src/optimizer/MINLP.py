@@ -502,6 +502,40 @@ def _compute_frontier_objective_interval(
     return lower_bound, upper_bound
 
 
+def _compute_frontier_hull_objective_interval(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    interval_cost: Callable,
+    current_lb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return one objective interval over the global hull of the active frontier."""
+    if len(lower) == 0:
+        return None
+
+    hull_lower = lower.min(dim=0).values.unsqueeze(0)
+    hull_upper = upper.max(dim=0).values.unsqueeze(0)
+    try:
+        values = interval_cost(create_tensor_tuple(hull_lower, hull_upper))
+    except (AttributeError, NotImplementedError, RuntimeError, TypeError, ValueError):
+        return None
+
+    lower_vec, upper_vec = _objective_interval_vectors(
+        values,
+        count=1,
+        dtype=lower.dtype,
+        device=lower.device,
+    )
+    lower_bound = current_lb
+    if not bool(torch.isfinite(lower_bound).item()):
+        lower_bound = lower_vec[0]
+    upper_bound = upper_vec[0]
+    if not bool(torch.isfinite(upper_bound).item()):
+        return None
+    upper_bound = torch.maximum(upper_bound, lower_bound)
+    return lower_bound, upper_bound
+
+
 def _expand_small_integer_boxes(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -672,7 +706,7 @@ def _boxes_splittable(
     upper: torch.Tensor,
     *,
     integer_mask: torch.Tensor,
-    epsilon: float,
+    continuous_tolerance: float,
 ) -> torch.Tensor:
     """Return which boxes still admit valid mixed-variable branching."""
     if len(lower) == 0:
@@ -681,7 +715,7 @@ def _boxes_splittable(
     widths = upper - lower
     integer_columns = integer_mask.unsqueeze(0)
     integer_branchable = integer_columns & (widths >= 1.0)
-    continuous_branchable = (~integer_columns) & (widths > float(epsilon))
+    continuous_branchable = (~integer_columns) & (widths > float(continuous_tolerance))
     return torch.any(integer_branchable | continuous_branchable, dim=1)
 
 
@@ -829,7 +863,7 @@ def _split_once_mixed(
     strategy: str,
     split_points: int,
     grad_fn: Callable | None = None,
-    epsilon: float,
+    continuous_tolerance: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split each eligible box along one branchable dimension in one batched pass."""
     if len(lower) == 0:
@@ -838,7 +872,7 @@ def _split_once_mixed(
     widths = upper - lower
     integer_columns = integer_mask.unsqueeze(0)
     branchable = (integer_columns & (widths >= 1.0)) | (
-        (~integer_columns) & (widths > float(epsilon))
+        (~integer_columns) & (widths > float(continuous_tolerance))
     )
     if not bool(branchable.any().item()):
         return lower, upper
@@ -920,7 +954,7 @@ def _split_boxes_mixed(
     strategy: str,
     split_points: int,
     grad_fn: Callable | None = None,
-    epsilon: float,
+    continuous_tolerance: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply up to `n` rounds of one-dimension mixed splitting."""
     split_rounds = max(int(n), 0)
@@ -934,7 +968,7 @@ def _split_boxes_mixed(
             strategy=strategy,
             split_points=split_points,
             grad_fn=grad_fn,
-            epsilon=epsilon,
+            continuous_tolerance=continuous_tolerance,
         )
         if next_lower.shape == child_lower.shape and next_upper.shape == child_upper.shape:
             break
@@ -1346,17 +1380,6 @@ def _max_box_width(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
     return (upper - lower).max()
 
 
-def _box_width_converged(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    tolerance: float,
-) -> bool:
-    """Check whether every active box side length is within tolerance."""
-    if len(lower) == 0:
-        return True
-    return bool(torch.all((upper - lower) <= float(tolerance)).item())
-
-
 def _frontier_variable_ranges(
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -1469,9 +1492,8 @@ def _build_termination_checker(
     *,
     dim: int,
     integer_mask: torch.Tensor,
-    branching_tolerance: float,
-    relative_gap_tolerance: float,
     box_width_tolerance: float,
+    relative_gap_tolerance: float,
     frontier_span_tolerance: float,
     max_iterations: int,
 ):
@@ -1499,9 +1521,6 @@ def _build_termination_checker(
         if _relative_gap_converged(gub, current_lb, relative_gap_tolerance):
             return True, "relative_gap_tolerance", True, metrics
 
-        if _box_width_converged(lower, upper, box_width_tolerance):
-            return True, "box_width_tolerance", False, metrics
-
         if _frontier_variable_span_converged(
             lower,
             upper,
@@ -1515,7 +1534,7 @@ def _build_termination_checker(
                 lower,
                 upper,
                 integer_mask=integer_mask,
-                epsilon=branching_tolerance,
+                continuous_tolerance=box_width_tolerance,
             ).any().item()
         )
         if frontier_resolved:
@@ -1539,7 +1558,7 @@ def _split_root_boxes(
     initial_split_strategy: str,
     initial_split_points: int,
     grad_fn: Callable | None,
-    epsilon: float,
+    box_width_tolerance: float,
     constraints: Callable | None,
     domain_pruner: Callable | None,
     max_constraint_violation: float,
@@ -1556,7 +1575,7 @@ def _split_root_boxes(
         strategy=initial_split_strategy,
         split_points=initial_split_points,
         grad_fn=grad_fn,
-        epsilon=epsilon,
+        continuous_tolerance=box_width_tolerance,
     )
     return _filter_box_batch(
         child_lower,
@@ -1578,7 +1597,7 @@ def _expand_selected_boxes(
     split_strategy: str,
     split_points: int,
     grad_fn: Callable | None,
-    epsilon: float,
+    box_width_tolerance: float,
     constraints: Callable | None,
     domain_pruner: Callable | None,
     max_constraint_violation: float,
@@ -1595,7 +1614,7 @@ def _expand_selected_boxes(
         selected_lower,
         selected_upper,
         integer_mask=integer_mask,
-        epsilon=epsilon,
+        continuous_tolerance=box_width_tolerance,
     )
 
     terminal_lower = selected_lower[~splittable_mask]
@@ -1629,7 +1648,7 @@ def _expand_selected_boxes(
         strategy=split_strategy,
         split_points=split_points,
         grad_fn=grad_fn,
-        epsilon=epsilon,
+        continuous_tolerance=box_width_tolerance,
     )
     child_lower, child_upper = _filter_box_batch(
         child_lower,
@@ -1806,18 +1825,20 @@ def optimize(
         Local incumbent search rule. ``"points"`` samples feasible points,
         while ``"newton"`` attempts interval-Newton refinement with fallback.
     epsilon:
-        Continuous branching threshold. Boxes with continuous widths at or below
-        this value are no longer split.
+        Relative-gap tolerance fallback. When explicit stopping tolerances are
+        omitted, this value is used as their default for backward compatibility.
     relative_gap_tolerance:
         Stop when ``(gub - lb) / max(|gub|, 1)`` is at most this tolerance.
         Defaults to ``epsilon`` when omitted.
     box_width_tolerance:
-        Stop when every side length of every active box is at most this tolerance.
-        Defaults to ``epsilon`` when omitted.
+        Continuous scalar-box tolerance. Boxes with continuous widths at or
+        below this value are no longer split and are treated as pointlike for
+        terminal-frontier recovery. Defaults to ``epsilon`` when omitted.
     frontier_span_tolerance:
         Stop when, for every variable, the overall active-frontier span
-        ``max(upper_j) - min(lower_j)`` is at most this tolerance.
-        Defaults to ``epsilon`` when omitted.
+        ``max(upper_j) - min(lower_j)`` is at most this tolerance. In that
+        case the solver reports an objective interval over the remaining
+        frontier hull. Defaults to ``epsilon`` when omitted.
     bound_method:
         Objective lower-bound method. ``"interval"`` uses interval arithmetic
         directly, ``"affine"`` uses interval arithmetic with affine dependency
@@ -1852,9 +1873,9 @@ def optimize(
     infeasibility filtering). When ``bound_method="mccormick"`` and
     ``grad_fn`` is provided, the solver uses multi-anchor McCormick
     relaxation (midpoint + incumbent + gradient-corner anchors) for tighter
-    lower bounds. The loop can stop on three explicit tolerances: a relative
-    objective gap, a maximum box width across the active frontier, or a
-    maximum active-frontier variable span.
+    lower bounds. The loop can stop on three explicit criteria: a relative
+    objective gap, a collapsed active-frontier hull, or a terminal frontier
+    with no remaining splittable boxes.
     """
     if X.lower.ndim != 1 or X.upper.ndim != 1:
         raise ValueError("X.lower and X.upper must be rank-1 vectors.")
@@ -1928,9 +1949,8 @@ def optimize(
     check_termination = _build_termination_checker(
         dim=dim,
         integer_mask=integer_mask,
-        branching_tolerance=epsilon,
-        relative_gap_tolerance=relative_gap_tolerance,
         box_width_tolerance=box_width_tolerance,
+        relative_gap_tolerance=relative_gap_tolerance,
         frontier_span_tolerance=frontier_span_tolerance,
         max_iterations=max_iterations,
     )
@@ -1968,7 +1988,7 @@ def optimize(
         initial_split_strategy=initial_split_strategy,
         initial_split_points=root_split_points,
         grad_fn=grad_fn,
-        epsilon=epsilon,
+        box_width_tolerance=box_width_tolerance,
         constraints=constraints,
         domain_pruner=domain_pruner,
         max_constraint_violation=max_constraint_violation,
@@ -2200,7 +2220,7 @@ def optimize(
             split_strategy=split_strategy,
             split_points=split_points,
             grad_fn=grad_fn,
-            epsilon=epsilon,
+            box_width_tolerance=box_width_tolerance,
             constraints=constraints,
             domain_pruner=domain_pruner,
             max_constraint_violation=max_constraint_violation,
@@ -2244,8 +2264,22 @@ def optimize(
     reported_interval_upper: torch.Tensor | None = None
     reported_interval_kind = "none"
     reported_value_kind = "none"
+    frontier_interval_primary = False
 
-    if isinstance(current_place, int):
+    if termination_reason == "frontier_variable_span_tolerance":
+        frontier_interval = _compute_frontier_hull_objective_interval(
+            A,
+            B,
+            interval_cost=interval_cost,
+            current_lb=current_lb,
+        )
+        if frontier_interval is not None:
+            reported_interval_lower, reported_interval_upper = frontier_interval
+            reported_interval_kind = "frontier_hull_interval"
+            reported_value_kind = "frontier_hull_interval"
+            frontier_interval_primary = True
+
+    if termination_reason == "terminal_frontier":
         recovered_point, recovered_value, frontier_midpoint_feasible_count = _recover_frontier_midpoint_incumbent(
             A,
             B,
@@ -2255,19 +2289,44 @@ def optimize(
             max_constraint_violation=max_constraint_violation,
         )
         if recovered_point is not None and recovered_value is not None:
-            current_place = recovered_point
-            gub = recovered_value
-            frontier_incumbent_recovered = True
-            reported_interval_kind = "frontier_recovered_feasible_point"
-            reported_value_kind = "frontier_recovered_feasible_point"
-            termination_metrics = _collect_termination_metrics(
+            if isinstance(current_place, int) or bool((recovered_value < gub).item()):
+                current_place = recovered_point
+                gub = recovered_value
+                frontier_incumbent_recovered = True
+                reported_interval_kind = "frontier_recovered_feasible_point"
+                reported_value_kind = "frontier_recovered_feasible_point"
+                termination_metrics = _collect_termination_metrics(
+                    A,
+                    B,
+                    gub=gub,
+                    current_lb=current_lb,
+                    dim=dim,
+                )
+
+    if not frontier_interval_primary and isinstance(current_place, int):
+        if termination_reason != "terminal_frontier":
+            recovered_point, recovered_value, frontier_midpoint_feasible_count = _recover_frontier_midpoint_incumbent(
                 A,
                 B,
-                gub=gub,
-                current_lb=current_lb,
-                dim=dim,
+                integer_mask=integer_mask,
+                interval_cost=interval_cost,
+                constraints=constraints,
+                max_constraint_violation=max_constraint_violation,
             )
-        else:
+            if recovered_point is not None and recovered_value is not None:
+                current_place = recovered_point
+                gub = recovered_value
+                frontier_incumbent_recovered = True
+                reported_interval_kind = "frontier_recovered_feasible_point"
+                reported_value_kind = "frontier_recovered_feasible_point"
+                termination_metrics = _collect_termination_metrics(
+                    A,
+                    B,
+                    gub=gub,
+                    current_lb=current_lb,
+                    dim=dim,
+                )
+        if isinstance(current_place, int):
             frontier_interval = _compute_frontier_objective_interval(
                 A,
                 B,
@@ -2285,7 +2344,12 @@ def optimize(
                 reported_value_kind = "unresolved_without_incumbent"
                 reported_interval_kind = "none"
 
-    if isinstance(current_place, int):
+    internal_incumbent_exists = not isinstance(current_place, int)
+
+    if frontier_interval_primary:
+        point = -1
+        value = reported_interval_upper
+    elif isinstance(current_place, int):
         point = -1
         if reported_interval_upper is None:
             value = torch.tensor(float("inf"), dtype=dtype, device=device)
@@ -2341,12 +2405,12 @@ def optimize(
             "expanded_boxes_total": expanded_boxes_total,
             "generated_child_boxes_total": generated_child_boxes_total,
             "total_domains_analyzed": initial_active_boxes + generated_child_boxes_total,
-            "incumbent_found": not isinstance(point, int),
+            "incumbent_found": internal_incumbent_exists,
             "lower_bound": current_lb,
             "upper_bound": gub,
             "feasibility_status": (
                 "feasible_incumbent"
-                if not isinstance(point, int)
+                if internal_incumbent_exists
                 else (
                     "infeasible"
                     if reported_value_kind == "infeasible"
@@ -2368,7 +2432,7 @@ def optimize(
             "split_points": split_points,
             "initial_split_strategy": initial_split_strategy,
             "initial_split_points": root_split_points,
-            "branching_tolerance": float(epsilon),
+            "branching_tolerance": box_width_tolerance,
             "relative_gap_tolerance": relative_gap_tolerance,
             "box_width_tolerance": box_width_tolerance,
             "frontier_span_tolerance": frontier_span_tolerance,

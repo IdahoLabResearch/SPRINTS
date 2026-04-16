@@ -23,7 +23,7 @@ EPSILON = 1e-3
 MAX_CONSTRAINT_VIOLATION = 1e-10
 RELATIVE_GAP_TOLERANCE = EPSILON
 BOX_WIDTH_TOLERANCE = 1e-16
-FRONTIER_SPAN_TOLERANCE = 1e-10
+FRONTIER_SPAN_TOLERANCE = 1e-8
 INITIAL_SPLIT_DIMENSIONS = 17
 SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
@@ -224,6 +224,11 @@ def _run_one_benchmark(
         print(f"  objective value: {float(value.item()):.15f}")
     elif reported_value_kind == "frontier_recovered_feasible_point":
         print(f"  recovered frontier objective value: {float(value.item()):.15f}")
+    elif reported_value_kind == "frontier_hull_interval":
+        print(
+            "  objective interval over the collapsed frontier hull: "
+            f"[{float(reported_interval_lower.item()):.15f}, {float(reported_interval_upper.item()):.15f}]"
+        )
     elif reported_value_kind == "frontier_interval_upper_conditional":
         print("  no feasible incumbent was found")
         print(
@@ -277,6 +282,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--optimizer-rule", default=OPTIMIZER_RULE, choices=("points", "newton"))
     parser.add_argument("--epsilon", type=float, default=EPSILON)
     parser.add_argument("--box-width-tolerance", type=float, default=BOX_WIDTH_TOLERANCE)
+    parser.add_argument("--frontier-span-tolerance", type=float, default=FRONTIER_SPAN_TOLERANCE)
     parser.add_argument("--split-points", type=int, default=SPLIT_POINTS)
     parser.add_argument("--initial-split-points", type=int, default=INITIAL_SPLIT_POINTS)
     parser.add_argument("--split-dimensions", type=int, default=SPLIT_DIMENSIONS)
@@ -306,7 +312,7 @@ def main():
         "epsilon": args.epsilon,
         "relative_gap_tolerance": args.epsilon,
         "box_width_tolerance": args.box_width_tolerance,
-        "frontier_span_tolerance": args.epsilon,
+        "frontier_span_tolerance": args.frontier_span_tolerance,
         "max_constraint_violation": MAX_CONSTRAINT_VIOLATION,
         "split_dimensions": args.split_dimensions,
         "split_points": args.split_points,
@@ -330,7 +336,8 @@ def main():
     print(
         "  shared settings: "
         f"bound_method={args.bound_method}, optimizer_rule={args.optimizer_rule}, "
-        f"epsilon={args.epsilon}, split_points={args.split_points}, "
+        f"epsilon={args.epsilon}, box_width_tolerance={args.box_width_tolerance}, "
+        f"frontier_span_tolerance={args.frontier_span_tolerance}, split_points={args.split_points}, "
         f"initial_split_points={args.initial_split_points}, split_dimensions={args.split_dimensions}, "
         f"initial_split_dimensions={args.initial_split_dimensions}, top_k_boxes={args.top_k_boxes}, "
         f"npoints={args.npoints}, max_iterations={args.max_iterations}, "
@@ -374,7 +381,16 @@ def main():
                 ", lower_bound_certificate="
                 f"{certificate['certificate_label']}"
             )
-        if item.get("objective_kind") == "frontier_interval_upper_conditional":
+        if item.get("objective_kind") == "frontier_hull_interval":
+            interval = item["objective_interval"]
+            print(
+                f"  {item['name']}: status={item['status']}, "
+                f"termination={item['termination_reason']}, "
+                "frontier_hull_interval="
+                f"[{interval[0]}, {interval[1]}], lower_bound={item['lower_bound']}"
+                f"{certificate_suffix}"
+            )
+        elif item.get("objective_kind") == "frontier_interval_upper_conditional":
             interval = item["objective_interval"]
             print(
                 f"  {item['name']}: status={item['status']}, "

@@ -423,3 +423,60 @@ def test_optimize_rejects_infeasible_local_candidate_before_updating_incumbent(m
     assert torch.max(utils_module.stack_constraint_values(constraints, point)).item() <= 0.0
     assert lower_bound.item() <= value.item() + 1e-12
     assert info["incumbent_found"]
+
+
+def test_termination_checker_uses_terminal_frontier_for_scalar_boxes():
+    lower = torch.tensor([[0.0], [2.0e-16]], dtype=torch.float64)
+    upper = torch.tensor([[1.0e-16], [3.0e-16]], dtype=torch.float64)
+    checker = minlp_module._build_termination_checker(
+        dim=1,
+        integer_mask=torch.tensor([False]),
+        box_width_tolerance=1.0e-16,
+        relative_gap_tolerance=1.0e-12,
+        frontier_span_tolerance=1.0e-20,
+        max_iterations=5,
+    )
+
+    stop, reason, certified, metrics = checker(
+        lower,
+        upper,
+        torch.tensor(float("inf"), dtype=torch.float64),
+        torch.tensor(0.0, dtype=torch.float64),
+        0,
+    )
+
+    assert stop
+    assert reason == "terminal_frontier"
+    assert not certified
+    assert metrics["max_box_width"].item() <= 1.0e-16
+
+
+def test_optimize_reports_frontier_hull_interval_when_frontier_span_collapses():
+    X = IntervalTensor(
+        torch.tensor([0.0], dtype=torch.float64),
+        torch.tensor([5.0e-9], dtype=torch.float64),
+    )
+
+    def objective(x):
+        return x[0] * (1.0 - x[0]) + 1.0
+
+    point, value, lower_bound, info = minlp_module.optimize(
+        X,
+        objective,
+        bound_method="interval",
+        frontier_span_tolerance=1.0e-8,
+        box_width_tolerance=1.0e-16,
+        top_k_boxes=1,
+        npoints=1,
+        max_iterations=5,
+        log_every=0,
+        return_lower_bound=True,
+        return_info=True,
+    )
+
+    assert point == -1
+    assert info["termination_reason"] == "frontier_variable_span_tolerance"
+    assert info["reported_value_kind"] == "frontier_hull_interval"
+    assert info["reported_objective_interval_upper"] is not None
+    assert value.item() == pytest.approx(info["reported_objective_interval_upper"].item())
+    assert lower_bound.item() == pytest.approx(info["reported_objective_interval_lower"].item())
