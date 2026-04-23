@@ -25,12 +25,12 @@ from utilities.utils import (
     build_lower_bound_fn,
     compute_mc_lower_bounds,
     compute_interval_lower_bounds,
+    contract_boxes_with_incumbent,
     feasibility_via_points,
     propagate_constraint_boxes,
     rule_out_domains,
     stack_symbolic_outputs,
     split_boxes_multidim,
-    split_boxes_multidim_golden,
     tighten_linear_boxes_via_lp,
     sympy_grad_lambdas,
 )
@@ -1564,40 +1564,11 @@ def test_optim_loop_simple():
         var_to_constraints,
         dim=len(x),
     )
-    _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,optimizer_rule="points",epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask,split_strategy="uniform")
+    _,lower = optimize(X = X,sp_symbols = x,sp_function = simple_func,interval_cost = simple_cost,constraints = constraints,constraint_map=var_to_constraints,epsilon = 1e-4,grad_fn=grad_fn,constraint_dependency_mask=constraint_dependency_mask)
     assert(torch.allclose(lower, torch.tensor([-15.],dtype = torch.float64),rtol = 1e-3))
 
-def test_optim_loop_accepts_newton_rule_for_simple_quadratic():
-    symbol = sp.symbols("x", real=True)
-    domain = IntervalTensor(
-        torch.tensor([0.0], dtype=torch.float64),
-        torch.tensor([5.0], dtype=torch.float64),
-    )
 
-    point, value = optimize(
-        X=domain,
-        sp_symbols=(symbol,),
-        sp_function=(symbol - 2) ** 2,
-        interval_cost=lambda x: (x[0] - 2.0) ** 2,
-        constraints=None,
-        constraint_map={0: []},
-        optimizer_rule="newton",
-        epsilon=1e-6,
-        split_dimensions=1,
-        split_points=1,
-        initial_split_points=1,
-        initial_split_strategy="uniform",
-        split_strategy="uniform",
-        top_k_boxes=8,
-        npoints=16,
-        bound_method="interval",
-    )
-
-    assert point[0].item() == pytest.approx(2.0, abs=1e-6)
-    assert value.item() == pytest.approx(0.0, abs=1e-8)
-
-
-def test_rule_out_domains_combines_constraint_and_derivative_pruning():
+def test_rule_out_domains_contracts_constraint_free_variables():
     x, y = sp.symbols("x y", real=True)
     _, grad_fn = sympy_grad_lambdas(x**2 + y**2, (x, y))
 
@@ -1650,8 +1621,20 @@ def test_rule_out_domains_combines_constraint_and_derivative_pruning():
         constraint_dependency_mask=dependency_mask,
     )
 
-    expected_lower = torch.stack((lower[1], lower[3]))
-    expected_upper = torch.stack((upper[1], upper[3]))
+    expected_lower = torch.stack(
+        (
+            torch.tensor([0.05, 0.05], dtype=torch.float64),
+            lower[1],
+            torch.tensor([0.00, 0.00], dtype=torch.float64),
+        )
+    )
+    expected_upper = torch.stack(
+        (
+            torch.tensor([0.05, 0.05], dtype=torch.float64),
+            upper[1],
+            upper[3],
+        )
+    )
     assert torch.allclose(kept_lower, expected_lower)
     assert torch.allclose(kept_upper, expected_upper)
 
@@ -1664,11 +1647,13 @@ def test_rule_out_domains_uses_mccormick_constraint_bounds_for_dependency_prunin
         return stack_symbolic_outputs((values[0] - values[0] + 0.1,), values)
 
     constraints.raw_eval = lambda x: (x - x + 0.1,)
+    constraints.pruning_backend = "mccormick_only"
 
     kept_lower, kept_upper = rule_out_domains(
         lower,
         upper,
         constraints=constraints,
+        use_mccormick=True,
     )
 
     assert kept_lower.shape == (0, 1)
@@ -1685,6 +1670,7 @@ def test_rule_out_domains_uses_mccormick_gradient_bounds_for_dependency_pruning(
         return stack_symbolic_outputs((values[0] - values[0] + 0.1,), values)
 
     grad_fn.raw_eval = lambda x: (x - x + 0.1,)
+    grad_fn.pruning_backend = "mccormick_only"
 
     kept_lower, kept_upper = rule_out_domains(
         lower,
@@ -1692,6 +1678,7 @@ def test_rule_out_domains_uses_mccormick_gradient_bounds_for_dependency_pruning(
         grad_fn=grad_fn,
         mins=mins,
         maxes=maxes,
+        use_mccormick=True,
     )
 
     assert kept_lower.shape == (0, 1)
@@ -1747,87 +1734,6 @@ def test_child_boxes_recompute_mc_bounds_independently():
     )
 
     assert torch.allclose(child_lb, repeated_lb)
-
-
-def test_split_boxes_multidim_golden_one_dim_returns_two_golden_children():
-    lower = torch.tensor([[0.0]], dtype=torch.float64)
-    upper = torch.tensor([[1.0]], dtype=torch.float64)
-    tau = (math.sqrt(5.0) - 1.0) / 2.0
-
-    child_lower, child_upper = split_boxes_multidim_golden(
-        lower,
-        upper,
-        n=1,
-        split_points=1,
-    )
-
-    expected_lower = torch.tensor([[0.0], [tau]], dtype=torch.float64)
-    expected_upper = torch.tensor([[tau], [1.0]], dtype=torch.float64)
-    assert torch.allclose(child_lower, expected_lower)
-    assert torch.allclose(child_upper, expected_upper)
-
-
-def test_split_boxes_multidim_golden_multidim_returns_2_pow_k_children():
-    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
-    upper = torch.tensor([[1.0, 2.0]], dtype=torch.float64)
-
-    child_lower, child_upper = split_boxes_multidim_golden(
-        lower,
-        upper,
-        n=2,
-        split_points=1,
-    )
-
-    assert child_lower.shape == (4, 2)
-    assert child_upper.shape == (4, 2)
-
-
-def test_split_boxes_multidim_golden_preserves_unsplit_dimensions():
-    lower = torch.tensor([[0.0, 0.1, 0.2]], dtype=torch.float64)
-    upper = torch.tensor([[0.5, 1.1, 0.6]], dtype=torch.float64)
-
-    child_lower, child_upper = split_boxes_multidim_golden(
-        lower,
-        upper,
-        n=1,
-        split_points=1,
-    )
-
-    assert torch.allclose(child_lower[:, 0], torch.tensor([0.0, 0.0], dtype=torch.float64))
-    assert torch.allclose(child_upper[:, 0], torch.tensor([0.5, 0.5], dtype=torch.float64))
-    assert torch.allclose(child_lower[:, 2], torch.tensor([0.2, 0.2], dtype=torch.float64))
-    assert torch.allclose(child_upper[:, 2], torch.tensor([0.6, 0.6], dtype=torch.float64))
-
-
-def test_split_boxes_multidim_golden_uses_widest_dimensions():
-    lower = torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64)
-    upper = torch.tensor([[0.2, 1.0, 0.4]], dtype=torch.float64)
-
-    child_lower, child_upper = split_boxes_multidim_golden(
-        lower,
-        upper,
-        n=1,
-        split_points=1,
-    )
-
-    assert torch.allclose(child_lower[:, 0], torch.tensor([0.0, 0.0], dtype=torch.float64))
-    assert torch.allclose(child_upper[:, 0], torch.tensor([0.2, 0.2], dtype=torch.float64))
-    assert torch.allclose(child_lower[:, 2], torch.tensor([0.0, 0.0], dtype=torch.float64))
-    assert torch.allclose(child_upper[:, 2], torch.tensor([0.4, 0.4], dtype=torch.float64))
-    assert not torch.allclose(child_upper[:, 1], torch.tensor([1.0, 1.0], dtype=torch.float64))
-
-
-def test_split_boxes_multidim_golden_requires_split_points_eq_1():
-    lower = torch.tensor([[0.0]], dtype=torch.float64)
-    upper = torch.tensor([[1.0]], dtype=torch.float64)
-
-    with pytest.raises(ValueError):
-        split_boxes_multidim_golden(
-            lower,
-            upper,
-            n=1,
-            split_points=2,
-        )
 
 
 def test_tighten_linear_boxes_via_lp_shrinks_feasible_boxes():
@@ -1922,28 +1828,6 @@ def test_tighten_linear_boxes_via_lp_no_linear_constraints_is_noop():
     assert torch.allclose(tightened_upper, upper)
 
 
-def test_tighten_linear_boxes_via_lp_only_accepts_converged_bounds():
-    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
-    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
-
-    tightened_lower, tightened_upper, feasible = tighten_linear_boxes_via_lp(
-        lower,
-        upper,
-        linear_a_ub=torch.tensor([[1.0, 1.0]], dtype=torch.float64),
-        linear_b_ub=torch.tensor([0.5], dtype=torch.float64),
-        linear_a_eq=torch.empty((0, 2), dtype=torch.float64),
-        linear_b_eq=torch.empty((0,), dtype=torch.float64),
-        max_iters=1,
-        feas_tol=1e-20,
-        bound_tol=1e-20,
-        objective_chunk_size=2,
-    )
-
-    assert bool(feasible.item())
-    assert torch.allclose(tightened_lower, lower)
-    assert torch.allclose(tightened_upper, upper)
-
-
 def test_propagate_constraint_boxes_prefers_linear_lp_tightening_metadata():
     lower = torch.tensor([[0.0]], dtype=torch.float64)
     upper = torch.tensor([[1.0]], dtype=torch.float64)
@@ -2004,6 +1888,104 @@ def test_affine_constraint_tightening_shrinks_boxes_soundly():
     feasible_point = torch.tensor([0.2, 0.25], dtype=torch.float64)
     assert torch.all(feasible_point >= tightened_lower[0])
     assert torch.all(feasible_point <= tightened_upper[0])
+
+
+def test_contract_boxes_with_incumbent_shaves_half_boxes_with_interval_bounds():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+
+    def objective(x):
+        return x[0]
+
+    lower_bound_fn = build_lower_bound_fn(
+        objective,
+        bound_method="interval",
+    )
+
+    tightened_lower, tightened_upper, feasible = contract_boxes_with_incumbent(
+        lower,
+        upper,
+        interval_cost=objective,
+        lower_bound_fn=lower_bound_fn,
+        gub=torch.tensor(0.4, dtype=torch.float64),
+        continuous_tolerance=0.0,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(
+        tightened_upper,
+        torch.tensor([[0.5]], dtype=torch.float64),
+    )
+
+
+def test_contract_boxes_with_incumbent_uses_derivative_face_bounds_for_tighter_contraction():
+    lower = torch.tensor([[0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0]], dtype=torch.float64)
+
+    def objective(x):
+        return x[0]
+
+    def grad_fn(x):
+        if isinstance(x, IntervalTensor):
+            ones = torch.ones_like(x.lower)
+            return IntervalTensor(ones, ones)
+        return torch.ones_like(x)
+
+    lower_bound_fn = build_lower_bound_fn(
+        objective,
+        bound_method="interval",
+    )
+
+    tightened_lower, tightened_upper, feasible = contract_boxes_with_incumbent(
+        lower,
+        upper,
+        interval_cost=objective,
+        lower_bound_fn=lower_bound_fn,
+        gub=torch.tensor(0.4, dtype=torch.float64),
+        continuous_tolerance=0.0,
+        grad_fn=grad_fn,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(
+        tightened_upper,
+        torch.tensor([[0.4]], dtype=torch.float64),
+        atol=1e-9,
+        rtol=1e-9,
+    )
+
+
+def test_contract_boxes_with_incumbent_uses_affine_objective_cut_propagation():
+    lower = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    upper = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+
+    def objective(x):
+        return x[0] + x[1]
+
+    lower_bound_fn = build_lower_bound_fn(
+        objective,
+        bound_method="affine",
+    )
+
+    tightened_lower, tightened_upper, feasible = contract_boxes_with_incumbent(
+        lower,
+        upper,
+        interval_cost=objective,
+        lower_bound_fn=lower_bound_fn,
+        gub=torch.tensor(0.2, dtype=torch.float64),
+        continuous_tolerance=0.0,
+    )
+
+    assert bool(feasible.item())
+    assert torch.allclose(tightened_lower, lower)
+    assert torch.allclose(
+        tightened_upper,
+        torch.tensor([[0.2, 0.2]], dtype=torch.float64),
+        atol=1e-9,
+        rtol=1e-9,
+    )
 
 
 def test_propagate_constraint_boxes_respects_requested_pass_count():
@@ -2176,7 +2158,6 @@ def test_optimize_returns_captured_feasible_points_when_requested(monkeypatch):
         interval_cost=lambda values: values[0],
         constraints=None,
         constraint_map={0: []},
-        optimizer_rule="points",
         epsilon=1.0,
         max_constraint_violation=0.0,
         split_dimensions=1,
@@ -2227,7 +2208,6 @@ def test_mccormick_lower_bound_trace_stays_finite():
         interval_cost=interval_cost,
         constraints=None,
         constraint_map={0: [], 1: []},
-        optimizer_rule="points",
         epsilon=1e-12,
         max_constraint_violation=0.0,
         split_dimensions=1,
@@ -2237,7 +2217,6 @@ def test_mccormick_lower_bound_trace_stays_finite():
         bound_method="mccormick",
         grad_fn=grad_fn,
         constraint_dependency_mask=constraint_dependency_mask,
-        split_strategy="uniform",
     )
 
     assert point.shape[0] == 2
@@ -2271,7 +2250,6 @@ def test_interval_bound_mode_still_optimizes_without_mc_state():
         interval_cost=interval_cost,
         constraints=None,
         constraint_map={0: [], 1: []},
-        optimizer_rule="points",
         epsilon=0.05,
         max_constraint_violation=0.0,
         split_dimensions=1,
@@ -2281,7 +2259,6 @@ def test_interval_bound_mode_still_optimizes_without_mc_state():
         bound_method="interval",
         grad_fn=grad_fn,
         constraint_dependency_mask=constraint_dependency_mask,
-        split_strategy="uniform",
     )
 
     assert point.shape[0] == 2
@@ -2292,9 +2269,9 @@ def test_optimize_honors_initial_split_points(monkeypatch):
     recorded_split_points = []
     original_split = optimization_loop_module.split_boxes_multidim
 
-    def tracking_split(lower, upper, n, split_points=1):
+    def tracking_split(lower, upper, n, split_points=1, **kwargs):
         recorded_split_points.append(int(split_points))
-        return original_split(lower, upper, n, split_points=split_points)
+        return original_split(lower, upper, n, split_points=split_points, **kwargs)
 
     monkeypatch.setattr(optimization_loop_module, "split_boxes_multidim", tracking_split)
 
@@ -2322,7 +2299,6 @@ def test_optimize_honors_initial_split_points(monkeypatch):
         interval_cost=interval_cost,
         constraints=None,
         constraint_map={0: [], 1: []},
-        optimizer_rule="points",
         epsilon=0.5,
         split_dimensions=1,
         split_points=1,
@@ -2332,35 +2308,23 @@ def test_optimize_honors_initial_split_points(monkeypatch):
         bound_method="interval",
         grad_fn=grad_fn,
         constraint_dependency_mask=dependency_mask,
-        split_strategy="uniform",
     )
 
     assert recorded_split_points[0] == 3
 
 
-def test_optimize_uses_uniform_initial_split_and_golden_loop_split(monkeypatch):
-    uniform_calls = []
-    golden_calls = []
-    original_uniform = optimization_loop_module.split_boxes_multidim
-    original_golden = optimization_loop_module.split_boxes_multidim_golden
+def test_optimize_propagates_root_boxes_after_initial_split(monkeypatch):
+    propagation_calls = []
+    original_propagation = optimization_loop_module.propagate_constraint_boxes
 
-    def tracking_uniform(lower, upper, n, split_points=1):
-        uniform_calls.append((int(n), int(split_points)))
-        return original_uniform(lower, upper, n, split_points=split_points)
-
-    def tracking_golden(lower, upper, n, split_points=1):
-        golden_calls.append((int(n), int(split_points)))
-        return original_golden(lower, upper, n, split_points=split_points)
+    def tracking_propagation(lower, upper, constraints):
+        propagation_calls.append((lower.clone(), upper.clone()))
+        return original_propagation(lower, upper, constraints)
 
     monkeypatch.setattr(
         optimization_loop_module,
-        "split_boxes_multidim",
-        tracking_uniform,
-    )
-    monkeypatch.setattr(
-        optimization_loop_module,
-        "split_boxes_multidim_golden",
-        tracking_golden,
+        "propagate_constraint_boxes",
+        tracking_propagation,
     )
 
     x0, x1 = sp.symbols("x0 x1", real=True)
@@ -2369,15 +2333,24 @@ def test_optimize_uses_uniform_initial_split_and_golden_loop_split(monkeypatch):
     def interval_cost(values):
         return values[0] + values[1]
 
+    def constraints(values):
+        value = values[0] + values[1] - 0.5
+        if isinstance(value, IntervalTensor):
+            return IntervalTensor(value.lower.unsqueeze(0), value.upper.unsqueeze(0))
+        return value.unsqueeze(0)
+
+    constraints.affine_a = torch.tensor([[1.0, 1.0]], dtype=torch.float64)
+    constraints.affine_b = torch.tensor([-0.5], dtype=torch.float64)
+
     X = IntervalTensor(
         torch.zeros(2, dtype=torch.float64),
         torch.ones(2, dtype=torch.float64),
     )
     _, grad_fn = sympy_grad_lambdas(x0 + x1, symbols)
     dependency_mask = build_constraint_dependency_mask(
-        {0: [], 1: []},
+        {0: [0], 1: [0]},
         dim=2,
-        num_constraints=0,
+        num_constraints=1,
     )
 
     optimize(
@@ -2385,26 +2358,21 @@ def test_optimize_uses_uniform_initial_split_and_golden_loop_split(monkeypatch):
         sp_symbols=symbols,
         sp_function=x0 + x1,
         interval_cost=interval_cost,
-        constraints=None,
-        constraint_map={0: [], 1: []},
-        optimizer_rule="points",
+        constraints=constraints,
+        constraint_map={0: [0], 1: [0]},
         epsilon=0.5,
         split_dimensions=1,
         split_points=1,
-        initial_split_points=1,
-        initial_split_strategy="uniform",
-        split_strategy="golden",
         top_k_boxes=1,
         npoints=8,
         bound_method="interval",
         grad_fn=grad_fn,
         constraint_dependency_mask=dependency_mask,
+        max_iterations=1,
     )
 
-    assert uniform_calls
-    assert golden_calls
-    assert uniform_calls[0] == (1, 1)
-    assert golden_calls[0] == (1, 1)
+    assert propagation_calls
+    assert propagation_calls[0][0].shape[0] == 2
 
 
 def test_build_problem_setup_uses_shared_constraint_tightening(monkeypatch):

@@ -1,64 +1,82 @@
 # Benchmarks
 
-This repository mixes one CALPHAD Gibbs-energy entrypoint with a set of standalone MINLP benchmarks. The benchmark scripts all follow the same broad pattern:
+This repository exposes two ways to run optimization problems:
 
-1. define a problem-specific domain, objective, and constraints,
-2. package that state in `build_problem_setup(...)`,
-3. call the generic branch-and-bound solver in `src/optimizer/MINLP.py`, and
-4. print a deterministic incumbent together with reference metadata when it exists.
+1. standalone benchmark scripts in [`../src/examples`](../src/examples)
+2. the curated MINLPLib suite in [`../src/minlp_examples`](../src/minlp_examples)
 
-The sections below document what each script represents and how the benchmark families fit together.
+The sections below document the live problem files on this branch and the role each group plays.
 
 ## Repository Map
 
 ### CALPHAD entrypoint
 
-- `src/calphad/main.py`
+- [`../src/calphad/main.py`](../src/calphad/main.py)
   - Builds a reduced fixed-`T,P` CALPHAD Gibbs-energy problem from a TDB file.
-  - Uses `src/calphad/tdb.py` for symbolic reduction and deferred constraints.
-  - Uses `src/utilities/utils.py` and `src/optimizer/optimization_loop.py` for interval/McCormick branch-and-bound.
-  - This is the repository's CALPHAD path, not a generic MINLP benchmark.
+  - Uses [`../src/calphad/tdb.py`](../src/calphad/tdb.py) for symbolic reduction and deferred constraints.
+  - Uses [`../src/utilities/utils.py`](../src/utilities/utils.py) and [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py) for interval and McCormick branch-and-bound.
 
 ### Generic MINLP solver
 
-- `src/optimizer/MINLP.py`
-  - Shared mixed-integer branch-and-bound engine used by the benchmark scripts below.
-  - Consumes `IntervalTensor` domains, objective callables, optional constraints, and integer-variable metadata.
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py)
+  - Shared mixed-integer branch-and-bound engine used by both the standalone examples and the adapter-backed suite.
 
-### Benchmark scripts
+### Standalone example scripts
 
-- `src/examples/nvs20.py`
-- `src/examples/alpine.py`
-- `src/examples/integer.py`
-- `src/examples/integer2.py`
-- `src/examples/windfac.py`
-- `src/examples/flay02m.py`
-- `src/examples/himmel16.py`
-- `src/examples/kriging_peaks_full030.py`
-- `src/examples/moon_landing.py`
-- `src/examples/chimera_mgw_c8_507_onc8_01.py`
-- `src/examples/chimera_mgw_c8_507_onc8_02.py`
-- `src/minlp_examples/main.py`
+- [`../src/examples/nvs20.py`](../src/examples/nvs20.py)
+- [`../src/examples/windfac.py`](../src/examples/windfac.py)
+- [`../src/examples/flay02m.py`](../src/examples/flay02m.py)
+- [`../src/examples/integer.py`](../src/examples/integer.py)
+- [`../src/examples/integer2.py`](../src/examples/integer2.py)
+- [`../src/examples/moon_landing.py`](../src/examples/moon_landing.py)
+- [`../src/examples/README.md`](../src/examples/README.md)
+  - source-level index with one-line descriptions and direct run commands.
+
+### Curated MINLPLib suite
+
+- [`../src/minlp_examples/main.py`](../src/minlp_examples/main.py)
+  - CLI runner for the curated suite.
+- [`../src/minlp_examples/catalog.py`](../src/minlp_examples/catalog.py)
+  - benchmark selection and metadata.
+- [`../src/minlp_examples/adapter.py`](../src/minlp_examples/adapter.py)
+  - loader that converts official MINLPLib Pyomo exports into solver-ready problem definitions.
+- [`../src/minlp_examples/README.md`](../src/minlp_examples/README.md)
+  - source-level usage guide for the curated suite.
+- [`../src/minlp_examples/CURATED_SELECTION.md`](../src/minlp_examples/CURATED_SELECTION.md)
+  - active benchmark list and curation rationale for this branch.
 
 ## Benchmark Families
 
-### CALPHAD
+### Standalone example scripts
 
-Only `src/calphad/main.py` belongs to the CALPHAD workflow. It is the thermodynamic optimization path for a reduced Gibbs-energy model, with symbolic equality elimination and deferred constraints coming from the TDB model.
+These files are hand-maintained problem definitions that follow the `build_problem_setup(...)` plus `main()` pattern:
 
-### MINLP Library and Published Benchmarks
+- `nvs20`
+  - MINLPLib-style quartic mixed-integer benchmark with 5 integer coordinates.
+- `windfac`
+  - reduced MINLPLib benchmark with equality substitutions and reconstructed full-state metadata.
+- `flay02m`
+  - reduced facility-layout benchmark with one eliminated binary variable.
+- `integer`
+  - OR-Library `sppnw41` set-partitioning benchmark.
+- `integer2`
+  - synthetic pure-integer stress test with wide box bounds.
+- `moon_landing`
+  - continuous launch-vehicle design benchmark reconstructed from the cited paper in the module docstring.
 
-These scripts package published or reconstructed benchmark problems for the generic solver:
+See [`../src/examples/README.md`](../src/examples/README.md) for the direct run commands.
 
-- `nvs20`, `windfac`, `flay02m`, `himmel16`, and the Chimera scripts are benchmark-driven encodings based on published or MINLPLib-style sources.
-- `alpine` packages the paper's Alpine02 benchmark family, including the constrained two-dimensional cases and the scalable unconstrained `n`-variable form.
-- `integer` is the OR-Library `sppnw41` set-partitioning benchmark.
-- `integer2` is a synthetic pure-integer stress test in this repository.
-- `windfac`, `flay02m`, and `himmel16` are published benchmark problems with known reference objectives.
-- `kriging_peaks_full030` is the MINLPLib full-space Gaussian-process regression benchmark with 30 datapoints.
-- `moon_landing` is a continuous engineering-design benchmark from the local paper cited in the module.
-- `chimera_mgw_c8_507_onc8_01` and `chimera_mgw_c8_507_onc8_02` are MINLPLib Chimera max-cut instances with a Pyomo reference model bridge.
-- `minlp_examples/main.py` runs a curated batch of 24 additional bounded MINLPLib instances sourced directly from official `py` exports and `p1.sol` files via a generic adapter, with the curation biased toward point-sampling-friendly search spaces and conservative equality substitution when the implied division stays away from zero over the interval box.
+### Curated MINLPLib suite
+
+[`../src/minlp_examples/main.py`](../src/minlp_examples/main.py) runs the currently curated set from [`../src/minlp_examples/catalog.py`](../src/minlp_examples/catalog.py). Those cases are loaded from official MINLPLib `py` exports and `p1.sol` reference files through the generic adapter.
+
+This path is useful when you want:
+
+- a larger set of bounded reference models without hand-writing each script,
+- official source URLs and Pyomo-export links printed with every run,
+- conservative equality substitution on supported models before solving.
+
+See [`../src/minlp_examples/README.md`](../src/minlp_examples/README.md) for the CLI entrypoints and [`../src/minlp_examples/CURATED_SELECTION.md`](../src/minlp_examples/CURATED_SELECTION.md) for the active catalog.
 
 ## Script Index
 
@@ -66,38 +84,30 @@ These scripts package published or reconstructed benchmark problems for the gene
 | --- | --- | --- | --- |
 | `src/calphad/main.py` | CALPHAD | No single benchmark optimum is hard-coded | Fixed-`T,P` CALPHAD Gibbs-energy reduction from a TDB file. |
 | `src/examples/nvs20.py` | MINLP | `KNOWN_GLOBAL_OBJECTIVE = 230.922165208129002` | MINLPLib-style quartic benchmark with 5 integer coordinates. |
-| `src/examples/alpine.py` | MINLP | `known_objective = -(2.80813118000701^n)` for unconstrained and any constraint case where the unconstrained maximizer remains feasible | Alpine02 maximization family from the local GPU interval-arithmetic paper, encoded in the solver's minimization convention. |
+| `src/examples/windfac.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 0.25448730`, `PUBLISHED_DUAL_BOUND = 0.25448730` | Reduced one-variable MINLPLib benchmark with reconstructed full-state metadata. |
+| `src/examples/flay02m.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 37.94733192`, `PUBLISHED_DUAL_BOUND = 37.94733192` | Facility-layout benchmark with one eliminated binary variable. |
 | `src/examples/integer.py` | MINLP | `KNOWN_GLOBAL_OBJECTIVE = 11307.0` | OR-Library `sppnw41` set-partitioning benchmark. |
 | `src/examples/integer2.py` | MINLP | `KNOWN_GLOBAL_OBJECTIVE = 0.0`, `KNOWN_GLOBAL_SOLUTION = TARGET_POINT` | Synthetic pure-integer benchmark with wide box bounds. |
-| `src/examples/windfac.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 0.25448730`, `PUBLISHED_DUAL_BOUND = 0.25448730`, `KNOWN_SOLUTION = (2.0,)` | MINLPLib benchmark with equality substitutions and a reconstructed full solution. |
-| `src/examples/flay02m.py` | MINLP | `KNOWN_BEST_OBJECTIVE = 37.94733192`, `PUBLISHED_DUAL_BOUND = 37.94733192` | MINLPLib benchmark with one binary eliminated. |
-| `src/examples/himmel16.py` | MINLP | `KNOWN_BEST_OBJECTIVE = -0.86602540`, `PUBLISHED_DUAL_BOUND = -0.86602540` | Continuous benchmark with box bounds on 18 variables. |
-| `src/examples/kriging_peaks_full030.py` | MINLP | `KNOWN_BEST_OBJECTIVE = -1.58658791830859`, `PUBLISHED_DUAL_BOUND = -1.58658792` | MINLPLib full-space kriging benchmark with 66 continuous variables and 64 equality constraints encoded as paired inequalities. |
-| `src/examples/moon_landing.py` | MINLP | `PUBLISHED_OBJECTIVE_INTERVAL = (780.620, 780.621)` | Continuous launch-vehicle design benchmark from the cited paper. |
-| `src/examples/chimera_mgw_c8_507_onc8_01.py` | MINLP | `BEST_PRIMAL_OBJECTIVE` from instance data, `KNOWN_OBJECTIVE = -BEST_PRIMAL_OBJECTIVE` | Chimera max-cut instance 01; solver minimizes the negated official max-cut score. |
-| `src/examples/chimera_mgw_c8_507_onc8_02.py` | MINLP | `BEST_PRIMAL_OBJECTIVE` from instance data, `KNOWN_OBJECTIVE = -BEST_PRIMAL_OBJECTIVE` | Chimera max-cut instance 02; same Pyomo bridge and sign convention as instance 01. |
-| `src/minlp_examples/main.py` | MINLP suite | 24 curated official MINLPLib `p1.sol` reference points | Generic adapter-backed suite for bounded official Pyomo exports, spanning continuous, pure-integer, binary, and mixed-binary instances chosen to be more informative for the point-sampling workflow, with interval-safe equality substitutions where applicable. |
+| `src/examples/moon_landing.py` | MINLP | `PUBLISHED_OBJECTIVE_INTERVAL = (780.620, 780.621)` | Continuous launch-vehicle design benchmark from the paper cited in the module. |
+| `src/minlp_examples/main.py` | MINLP suite | official `p1.sol` reference points for the curated catalog entries | Adapter-backed suite for bounded official MINLPLib Pyomo exports. |
 
 ## Metadata Conventions
 
-- `KNOWN_GLOBAL_OBJECTIVE` means the benchmark has a reference optimum in the solver's minimization convention.
-- `KNOWN_BEST_OBJECTIVE` usually comes from the benchmark literature or MINLPLib metadata and is the best known primal value.
+- `KNOWN_GLOBAL_OBJECTIVE` means the file carries a reference optimum in the repository's minimization convention.
+- `KNOWN_BEST_OBJECTIVE` usually comes from benchmark literature or MINLPLib metadata and is the best known primal value.
 - `PUBLISHED_DUAL_BOUND` is the literature dual bound when the file records one.
-- `KNOWN_OBJECTIVE` may be negated for problems whose source convention is maximization. The Chimera scripts do this because the solver minimizes the negated max-cut objective.
 - `KNOWN_SOLUTION` and `KNOWN_FULL_SOLUTION` are reference points used to sanity-check the encoding and reconstructed full variable vector.
+- `PUBLISHED_OBJECTIVE_INTERVAL` is used when the cited source gives a small certified objective interval instead of one exact minimizer.
 
 ## Pyomo Bridge
 
-Only the Chimera benchmarks currently expose a Pyomo reference model:
+Pyomo is used by the adapter-backed MINLPLib suite rather than the standalone example scripts.
 
-- `src/chimera_mgw_c8_507_onc8_common.py`
-  - Builds the Pyomo model, assigns a candidate solution, and evaluates the reference objective.
-- `src/examples/chimera_mgw_c8_507_onc8_01.py`
-  - Exposes `build_reference_pyomo_model()` and returns it from `build_problem_setup(...)` under `pyomo_model_builder`.
-- `src/examples/chimera_mgw_c8_507_onc8_02.py`
-  - Same pattern as instance 01.
+- [`../src/minlp_examples/adapter.py`](../src/minlp_examples/adapter.py) rebuilds official MINLPLib `py` exports as reference models.
+- [`../src/minlp_examples/main.py`](../src/minlp_examples/main.py) prints both the instance page URL and the official Pyomo export URL.
+- `build_problem_setup(...)` for adapter-backed problems includes `pyomo_model_builder` and `pyomo_url` in addition to the tensor-based solver inputs.
 
-Those scripts are useful when you want to compare the tensor-based solver output against the official MINLPLib Pyomo model. The rest of the benchmark scripts do not currently depend on Pyomo.
+See [`PYOMO.md`](PYOMO.md) for the details.
 
 ## Typical Usage
 
@@ -107,33 +117,43 @@ Those scripts are useful when you want to compare the tensor-based solver output
 PYTHONPATH=src python -m calphad.main --tdb-path src/calphad/CrFe_Jacob.tdb --bound-method mccormick --epsilon 1e-4
 ```
 
-### MINLP benchmark run
+### Standalone example run
+
+See [`../src/examples/README.md`](../src/examples/README.md) for the one-line descriptions behind each command.
 
 ```bash
 PYTHONPATH=src python -m examples.nvs20
-PYTHONPATH=src python -m examples.alpine --dimension 6 --constraint-case unconstrained
+PYTHONPATH=src python -m examples.flay02m
 PYTHONPATH=src python -m examples.integer
+PYTHONPATH=src python -m examples.integer2
+PYTHONPATH=src python -m examples.moon_landing
 PYTHONPATH=src python -m examples.windfac
-PYTHONPATH=src python -m examples.chimera_mgw_c8_507_onc8_01
 ```
 
-Each benchmark script configures deterministic torch settings, builds a problem-specific `IntervalTensor` domain, and invokes `optimizer.MINLP.optimize(...)` with the script's own branching, sampling, and convergence defaults.
+### Curated suite run
 
-### Programmatic use
+```bash
+PYTHONPATH=src python -m minlp_examples.main --list
+PYTHONPATH=src python -m minlp_examples.main --benchmark gear
+PYTHONPATH=src python -m minlp_examples.main --benchmark batchdes nvs04 st_test8 --bound-method affine
+```
 
-Most benchmark files expose `build_problem_setup(...)` so they can be imported instead of executed as scripts. The returned dictionary usually contains:
+### Programmatic Use
+
+Most standalone example files expose `build_problem_setup(...)`, which returns:
 
 - `domain`
 - `interval_cost`
 - `constraints`
-- `integer_indices` when the problem is mixed-integer
-- `known_objective` or similar reference metadata
-- `pyomo_model_builder` for the Chimera instances
+- `integer_indices`
+- known-solution metadata when available
 
-That makes it easy to plug a benchmark into a custom driver or regression test without rewriting the problem definition.
+The adapter-backed suite follows the same pattern through [`../src/minlp_examples/adapter.py`](../src/minlp_examples/adapter.py), with additional reference fields such as `instance_url`, `pyomo_url`, and `pyomo_model_builder`.
+
+For a step-by-step guide to adding your own problem file, see [`HOW_TO_USE.md`](HOW_TO_USE.md).
 
 ## What To Expect From These Files
 
-- The benchmark scripts are intentionally self-contained and verbose.
-- They are reference problem definitions first, not reusable abstractions.
-- Most of the problem-specific logic lives next to the constants that define the benchmark, so the file itself is usually the best place to check bounds, integer coordinates, and validation metadata.
+- The standalone example scripts are intentionally self-contained and explicit.
+- The curated MINLPLib suite favors one generic loader plus a maintained catalog over hand-written per-instance wrappers.
+- The problem files are reference encodings first, not a polished public API layer.

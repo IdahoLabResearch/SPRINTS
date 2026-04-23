@@ -9,7 +9,6 @@ coordinates when the problem definition supports it.
 
 from __future__ import annotations
 
-import math
 from typing import Callable, Sequence
 
 import torch
@@ -20,10 +19,10 @@ from utilities.utils import (
     active_variable_diameters,
     build_domain_pruner,
     build_lower_bound_fn,
+    contract_boxes_with_incumbent,
     create_tensor_tuple,
     feasibility_via_points,
     propagate_constraint_boxes,
-    select_newton_min_candidate,
     stack_constraint_values,
 )
 
@@ -719,107 +718,9 @@ def _boxes_splittable(
     return torch.any(integer_branchable | continuous_branchable, dim=1)
 
 
-def _continuous_cut(lower: torch.Tensor, upper: torch.Tensor, *, strategy: str) -> torch.Tensor:
-    """Return the continuous split point for one box column."""
-    if strategy in ("uniform", "smear"):
-        return (lower + upper) / 2.0
-    if strategy == "golden":
-        tau = torch.tensor(
-            (math.sqrt(5.0) - 1.0) / 2.0,
-            dtype=lower.dtype,
-            device=lower.device,
-        )
-        return lower + tau * (upper - lower)
-    raise ValueError(
-        f"Unsupported split strategy {strategy!r}. Expected 'golden', 'uniform', or 'smear'."
-    )
-
-
-def _resolve_split_points(
-    *,
-    strategy: str,
-    split_points: int,
-    argument_name: str,
-) -> int:
-    """Validate split-point settings for the requested strategy."""
-    resolved = max(int(split_points), 1)
-    if strategy in ("uniform", "smear"):
-        return resolved
-    if strategy == "golden":
-        if resolved != 1:
-            raise ValueError(
-                f"{argument_name} must be 1 when split strategy is 'golden'."
-            )
-        return resolved
-    raise ValueError(
-        f"Unsupported split strategy {strategy!r}. Expected 'golden', 'uniform', or 'smear'."
-    )
-
-
-def _gradient_smear_scores(
-    lower: torch.Tensor,
-    upper: torch.Tensor,
-    *,
-    grad_fn: Callable | None,
-) -> torch.Tensor | None:
-    """Compute batched smear scores `width * max(|grad|)` for active boxes.
-
-    This is the standard smear-branching idea adapted to the current GPU-friendly
-    tensor layout: estimate how much the objective can vary over each coordinate
-    by combining interval width with interval gradient magnitude.
-    """
-    if grad_fn is None or len(lower) == 0:
-        return None
-
-    try:
-        grad_values = grad_fn(*create_tensor_tuple(lower, upper))
-    except (AttributeError, NotImplementedError, TypeError, ValueError):
-        try:
-            grad_values = grad_fn(create_tensor_tuple(lower, upper))
-        except (AttributeError, NotImplementedError, TypeError, ValueError):
-            return None
-
-    if isinstance(grad_values, IntervalTensor):
-        grad_lower = grad_values.lower
-        grad_upper = grad_values.upper
-    elif isinstance(grad_values, torch.Tensor):
-        grad_lower = grad_values
-        grad_upper = grad_values
-    elif isinstance(grad_values, (tuple, list)) and len(grad_values) > 0:
-        like = lower[:, 0] if lower.ndim == 2 else lower
-        stacked = torch.stack(
-            tuple(
-                value
-                if isinstance(value, torch.Tensor)
-                else torch.full_like(like, float(value))
-                for value in grad_values
-            ),
-            dim=0,
-        )
-        if isinstance(stacked, IntervalTensor):
-            grad_lower = stacked.lower
-            grad_upper = stacked.upper
-        else:
-            grad_lower = stacked
-            grad_upper = stacked
-    else:
-        return None
-
-    if grad_lower.ndim == 1:
-        grad_lower = grad_lower.reshape(-1, 1)
-        grad_upper = grad_upper.reshape(-1, 1)
-    if grad_lower.shape[0] == lower.shape[0] and grad_lower.shape[-1] != lower.shape[0]:
-        grad_lower = grad_lower.transpose(0, 1)
-        grad_upper = grad_upper.transpose(0, 1)
-    if grad_lower.shape[-1] != lower.shape[0]:
-        grad_lower = grad_lower.reshape(-1, lower.shape[0])
-        grad_upper = grad_upper.reshape(-1, lower.shape[0])
-
-    widths = (upper - lower).transpose(0, 1)
-    grad_magnitude = torch.maximum(torch.abs(grad_lower), torch.abs(grad_upper))
-    if grad_magnitude.shape != widths.shape:
-        return None
-    return (widths * grad_magnitude).transpose(0, 1)
+def _resolve_split_points(*, split_points: int) -> int:
+    """Normalize the requested number of uniform split points."""
+    return max(int(split_points), 1)
 
 
 def _split_integer_uniform_segments(
@@ -860,9 +761,7 @@ def _split_once_mixed(
     upper: torch.Tensor,
     *,
     integer_mask: torch.Tensor,
-    strategy: str,
     split_points: int,
-    grad_fn: Callable | None = None,
     continuous_tolerance: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split each eligible box along one branchable dimension in one batched pass."""
@@ -878,18 +777,7 @@ def _split_once_mixed(
         return lower, upper
 
     neg_inf = torch.full_like(widths, float("-inf"))
-    if strategy == "smear":
-        smear_scores = _gradient_smear_scores(
-            lower,
-            upper,
-            grad_fn=grad_fn,
-        )
-        if smear_scores is not None:
-            split_scores = torch.where(branchable, smear_scores, neg_inf)
-        else:
-            split_scores = torch.where(branchable, widths, neg_inf)
-    else:
-        split_scores = torch.where(branchable, widths, neg_inf)
+    split_scores = torch.where(branchable, widths, neg_inf)
     split_dims = torch.argmax(split_scores, dim=1)
     can_split = branchable.gather(1, split_dims.unsqueeze(1)).squeeze(1)
     if not bool(can_split.any().item()):
@@ -902,7 +790,7 @@ def _split_once_mixed(
     split_upper = upper[can_split]
     split_dim_idx = split_dims[can_split]
 
-    child_count = 2 if strategy == "golden" else max(int(split_points), 1) + 1
+    child_count = max(int(split_points), 1) + 1
     child_lower = split_lower.repeat_interleave(child_count, dim=0)
     child_upper = split_upper.repeat_interleave(child_count, dim=0)
 
@@ -911,32 +799,21 @@ def _split_once_mixed(
     lo = split_lower.gather(1, split_dim_idx.unsqueeze(1)).squeeze(1)
     hi = split_upper.gather(1, split_dim_idx.unsqueeze(1)).squeeze(1)
 
-    if strategy == "golden":
-        cut = _continuous_cut(lo, hi, strategy=strategy)
-        child_codes = torch.arange(2, device=lower.device).repeat(split_lower.shape[0])
-        repeated_cut = cut.repeat_interleave(2)
-        left_mask = child_codes == 0
-        right_mask = ~left_mask
-        child_upper[child_row_idx[left_mask], child_dim_idx[left_mask]] = repeated_cut[left_mask]
-        child_lower[child_row_idx[right_mask], child_dim_idx[right_mask]] = repeated_cut[right_mask]
-    else:
-        # Build all candidate child segments for the selected boxes at once,
-        # then choose the integer or continuous partition row-wise.
-        int_seg_lower, int_seg_upper = _split_integer_uniform_segments(
-            lo,
-            hi,
-            segments=child_count,
-        )
-        cont_seg_lower, cont_seg_upper = _split_continuous_uniform_segments(
-            lo,
-            hi,
-            segments=child_count,
-        )
-        is_integer = integer_mask[split_dim_idx].unsqueeze(1)
-        seg_lower = torch.where(is_integer, int_seg_lower, cont_seg_lower).reshape(-1)
-        seg_upper = torch.where(is_integer, int_seg_upper, cont_seg_upper).reshape(-1)
-        child_lower[child_row_idx, child_dim_idx] = seg_lower
-        child_upper[child_row_idx, child_dim_idx] = seg_upper
+    int_seg_lower, int_seg_upper = _split_integer_uniform_segments(
+        lo,
+        hi,
+        segments=child_count,
+    )
+    cont_seg_lower, cont_seg_upper = _split_continuous_uniform_segments(
+        lo,
+        hi,
+        segments=child_count,
+    )
+    is_integer = integer_mask[split_dim_idx].unsqueeze(1)
+    seg_lower = torch.where(is_integer, int_seg_lower, cont_seg_lower).reshape(-1)
+    seg_upper = torch.where(is_integer, int_seg_upper, cont_seg_upper).reshape(-1)
+    child_lower[child_row_idx, child_dim_idx] = seg_lower
+    child_upper[child_row_idx, child_dim_idx] = seg_upper
 
     if len(keep_lower) == 0:
         return child_lower, child_upper
@@ -951,9 +828,7 @@ def _split_boxes_mixed(
     *,
     integer_mask: torch.Tensor,
     n: int,
-    strategy: str,
     split_points: int,
-    grad_fn: Callable | None = None,
     continuous_tolerance: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply up to `n` rounds of one-dimension mixed splitting."""
@@ -965,9 +840,7 @@ def _split_boxes_mixed(
             child_lower,
             child_upper,
             integer_mask=integer_mask,
-            strategy=strategy,
             split_points=split_points,
-            grad_fn=grad_fn,
             continuous_tolerance=continuous_tolerance,
         )
         if next_lower.shape == child_lower.shape and next_upper.shape == child_upper.shape:
@@ -1040,51 +913,27 @@ def _select_local_min_candidate(
     selected_lower: torch.Tensor,
     selected_upper: torch.Tensor,
     *,
-    optimizer_rule: str,
     integer_mask: torch.Tensor,
     interval_cost: Callable,
     constraints: Callable | None,
     grad_fn: Callable | None,
-    hessian_fn: Callable | None,
-    constraint_jacobian_fn: Callable | None,
-    constraint_hessian_fn: Callable | None,
     npoints: int,
     sampling_batch_target_bytes: int | None,
     max_constraint_violation: float,
     catch_feasible: bool,
 ):
     """Return the best sampled feasible incumbent inside the selected boxes."""
-    if optimizer_rule == "points":
-        return _sample_feasible_candidates(
-            selected_lower,
-            selected_upper,
-            integer_mask=integer_mask,
-            interval_cost=interval_cost,
-            constraints=constraints,
-            npoints=npoints,
-            sampling_batch_target_bytes=sampling_batch_target_bytes,
-            max_constraint_violation=max_constraint_violation,
-            catch_feasible=catch_feasible,
-            grad_fn=grad_fn,
-        )
-    if optimizer_rule == "newton":
-        return select_newton_min_candidate(
-            selected_lower,
-            selected_upper,
-            interval_cost=interval_cost,
-            constraints=constraints,
-            max_constraint_violation=max_constraint_violation,
-            grad_fn=grad_fn,
-            hessian_fn=hessian_fn,
-            constraint_jacobian_fn=constraint_jacobian_fn,
-            constraint_hessian_fn=constraint_hessian_fn,
-            npoints=npoints,
-            integer_mask=integer_mask,
-            catch_feasible=catch_feasible,
-            return_stats=True,
-        )
-    raise ValueError(
-        f"Unsupported optimizer_rule {optimizer_rule!r}. Expected 'points' or 'newton'."
+    return _sample_feasible_candidates(
+        selected_lower,
+        selected_upper,
+        integer_mask=integer_mask,
+        interval_cost=interval_cost,
+        constraints=constraints,
+        npoints=npoints,
+        sampling_batch_target_bytes=sampling_batch_target_bytes,
+        max_constraint_violation=max_constraint_violation,
+        catch_feasible=catch_feasible,
+        grad_fn=grad_fn,
     )
 def _normalize_lower_bound_values(
     values: torch.Tensor,
@@ -1555,9 +1404,7 @@ def _split_root_boxes(
     *,
     integer_mask: torch.Tensor,
     initial_split_dimensions: int,
-    initial_split_strategy: str,
     initial_split_points: int,
-    grad_fn: Callable | None,
     box_width_tolerance: float,
     constraints: Callable | None,
     domain_pruner: Callable | None,
@@ -1572,9 +1419,7 @@ def _split_root_boxes(
         upper,
         integer_mask=integer_mask,
         n=initial_split_dimensions,
-        strategy=initial_split_strategy,
         split_points=initial_split_points,
-        grad_fn=grad_fn,
         continuous_tolerance=box_width_tolerance,
     )
     return _filter_box_batch(
@@ -1592,9 +1437,9 @@ def _expand_selected_boxes(
     selected_upper: torch.Tensor,
     selected_bounds: torch.Tensor,
     *,
+    interval_cost: Callable,
     integer_mask: torch.Tensor,
     split_dimensions: int,
-    split_strategy: str,
     split_points: int,
     grad_fn: Callable | None,
     box_width_tolerance: float,
@@ -1610,6 +1455,62 @@ def _expand_selected_boxes(
     grad_sign: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split the selected boxes and return terminal and child candidate pools."""
+    incumbent_informative = False
+    if len(selected_bounds) > 0 and bool(torch.isfinite(gub).item()):
+        incumbent_gap = _relative_gap(gub, selected_bounds.min())
+        incumbent_informative = bool((incumbent_gap <= 0.02).item())
+
+    if len(selected_lower) > 0 and incumbent_informative:
+        contracted_lower, contracted_upper, contracted_feasible = contract_boxes_with_incumbent(
+            selected_lower,
+            selected_upper,
+            interval_cost=interval_cost,
+            lower_bound_fn=lower_bound_fn,
+            gub=gub,
+            integer_mask=integer_mask,
+            continuous_tolerance=box_width_tolerance,
+            grad_fn=grad_fn,
+            incumbent=incumbent,
+            grad_sign=grad_sign,
+            feas_tol=max_constraint_violation,
+        )
+        selected_lower = contracted_lower[contracted_feasible]
+        selected_upper = contracted_upper[contracted_feasible]
+        selected_bounds = selected_bounds[contracted_feasible]
+        if len(selected_lower) > 0:
+            selected_lower, selected_upper, integer_feasible = _canonicalize_integer_bounds(
+                selected_lower,
+                selected_upper,
+                integer_mask=integer_mask,
+            )
+            selected_bounds = selected_bounds[integer_feasible]
+        if len(selected_lower) > 0:
+            try:
+                selected_bounds = lower_bound_fn(
+                    selected_lower,
+                    selected_upper,
+                    incumbent=incumbent,
+                    grad_sign=grad_sign,
+                )
+            except TypeError:
+                selected_bounds = lower_bound_fn(selected_lower, selected_upper)
+            selected_keep = selected_bounds <= gub
+            selected_lower = selected_lower[selected_keep]
+            selected_upper = selected_upper[selected_keep]
+            selected_bounds = selected_bounds[selected_keep]
+
+    if len(selected_lower) == 0:
+        empty_boxes = torch.empty((0, dim), dtype=dtype, device=device)
+        empty_bounds = torch.empty((0,), dtype=dtype, device=device)
+        return (
+            empty_boxes,
+            empty_boxes,
+            empty_bounds,
+            empty_boxes,
+            empty_boxes,
+            empty_bounds,
+        )
+
     splittable_mask = _boxes_splittable(
         selected_lower,
         selected_upper,
@@ -1645,9 +1546,7 @@ def _expand_selected_boxes(
         split_upper,
         integer_mask=integer_mask,
         n=split_dimensions,
-        strategy=split_strategy,
         split_points=split_points,
-        grad_fn=grad_fn,
         continuous_tolerance=box_width_tolerance,
     )
     child_lower, child_upper = _filter_box_batch(
@@ -1667,6 +1566,14 @@ def _expand_selected_boxes(
         )
         child_lower = prop_lower[prop_feasible]
         child_upper = prop_upper[prop_feasible]
+        if len(child_lower) > 0:
+            child_lower, child_upper, integer_feasible = _canonicalize_integer_bounds(
+                child_lower,
+                child_upper,
+                integer_mask=integer_mask,
+            )
+            child_lower = child_lower[integer_feasible]
+            child_upper = child_upper[integer_feasible]
 
     if len(child_lower) == 0:
         empty_boxes = torch.empty((0, dim), dtype=dtype, device=device)
@@ -1771,11 +1678,7 @@ def optimize(
     constraints=None,
     *,
     integer_indices: Sequence[int] | torch.Tensor | None = None,
-    optimizer_rule: str = "points",
     grad_fn: Callable | None = None,
-    hessian_fn: Callable | None = None,
-    constraint_jacobian_fn: Callable | None = None,
-    constraint_hessian_fn: Callable | None = None,
     constraint_dependency_mask: torch.Tensor | None = None,
     epsilon: float = 1e-4,
     relative_gap_tolerance: float | None = None,
@@ -1786,8 +1689,6 @@ def optimize(
     initial_split_dimensions: int | None = None,
     split_points: int = 1,
     initial_split_points: int | None = None,
-    initial_split_strategy: str = "uniform",
-    split_strategy: str = "golden",
     top_k_boxes: int = 2000,
     npoints: int = 128,
     sampling_batch_target_bytes: int | None = None,
@@ -1821,9 +1722,6 @@ def optimize(
         ``IntervalTensor`` rather than a plain Python tuple.
     integer_indices:
         Integer coordinates, supplied either as indices or as a dense boolean mask.
-    optimizer_rule:
-        Local incumbent search rule. ``"points"`` samples feasible points,
-        while ``"newton"`` attempts interval-Newton refinement with fallback.
     epsilon:
         Relative-gap tolerance fallback. When explicit stopping tolerances are
         omitted, this value is used as their default for backward compatibility.
@@ -1893,10 +1791,6 @@ def optimize(
             upper=X.upper,
         )
 
-    if optimizer_rule not in {"points", "newton"}:
-        raise ValueError(
-            f"Unsupported optimizer_rule {optimizer_rule!r}. Expected 'points' or 'newton'."
-        )
     relative_gap_tolerance = _resolve_tolerance(
         relative_gap_tolerance,
         fallback=epsilon,
@@ -1912,15 +1806,9 @@ def optimize(
         fallback=epsilon,
         name="frontier_span_tolerance",
     )
-    split_points = _resolve_split_points(
-        strategy=split_strategy,
-        split_points=split_points,
-        argument_name="split_points",
-    )
+    split_points = _resolve_split_points(split_points=split_points)
     root_split_points = _resolve_split_points(
-        strategy=initial_split_strategy,
         split_points=(split_points if initial_split_points is None else initial_split_points),
-        argument_name="initial_split_points",
     )
     integer_mask = _normalize_integer_mask(
         integer_indices,
@@ -1985,9 +1873,7 @@ def optimize(
         B,
         integer_mask=integer_mask,
         initial_split_dimensions=root_split_dimensions,
-        initial_split_strategy=initial_split_strategy,
         initial_split_points=root_split_points,
-        grad_fn=grad_fn,
         box_width_tolerance=box_width_tolerance,
         constraints=constraints,
         domain_pruner=domain_pruner,
@@ -2003,6 +1889,14 @@ def optimize(
         )
         A = prop_lower[prop_feasible]
         B = prop_upper[prop_feasible]
+        if len(A) > 0:
+            A, B, integer_feasible = _canonicalize_integer_bounds(
+                A,
+                B,
+                integer_mask=integer_mask,
+            )
+            A = A[integer_feasible]
+            B = B[integer_feasible]
     if len(A) == 0:
         raise RuntimeError("No candidate boxes remain after root constraint propagation.")
 
@@ -2013,17 +1907,6 @@ def optimize(
     initial_active_boxes = int(len(A))
     expanded_boxes_total = 0
     generated_child_boxes_total = 0
-    newton_stats = {
-        "requested": 0,
-        "attempted": 0,
-        "parallel_attempted_boxes": 0,
-        "succeeded": 0,
-        "certified_unique": 0,
-        "certified_local_minimum": 0,
-        "kkt_consistent": 0,
-        "fallback_points": 0,
-        "fallback_reasons": {},
-    }
 
     gub = torch.tensor(float(initial_gub), dtype=dtype, device=device)
     current_lb = C.min()
@@ -2106,50 +1989,21 @@ def optimize(
         local_result = _select_local_min_candidate(
             selected_lower,
             selected_upper,
-            optimizer_rule=optimizer_rule,
             integer_mask=integer_mask,
             interval_cost=interval_cost,
             constraints=constraints,
             grad_fn=grad_fn,
-            hessian_fn=hessian_fn,
-            constraint_jacobian_fn=constraint_jacobian_fn,
-            constraint_hessian_fn=constraint_hessian_fn,
             npoints=npoints,
             sampling_batch_target_bytes=sampling_batch_target_bytes,
             max_constraint_violation=max_constraint_violation,
             catch_feasible=catch_feasible,
         )
         if catch_feasible:
-            if isinstance(local_result, tuple) and len(local_result) == 3:
-                local_min, feasible_points, local_stats = local_result
-            else:
-                local_min, feasible_points = local_result
-                local_stats = None
+            local_min, feasible_points = local_result
             if feasible_points.numel() > 0:
                 captured_feasible_points.append(feasible_points)
         else:
-            if isinstance(local_result, tuple):
-                local_min, local_stats = local_result
-            else:
-                local_min = local_result
-                local_stats = None
-
-        if local_stats is not None:
-            for key in (
-                "requested",
-                "attempted",
-                "parallel_attempted_boxes",
-                "succeeded",
-                "certified_unique",
-                "certified_local_minimum",
-                "kkt_consistent",
-                "fallback_points",
-            ):
-                newton_stats[key] += int(local_stats.get(key, 0))
-            for reason, count in local_stats.get("fallback_reasons", {}).items():
-                newton_stats["fallback_reasons"][reason] = (
-                    newton_stats["fallback_reasons"].get(reason, 0) + int(count)
-                )
+            local_min = local_result
 
         if not isinstance(local_min, int):
             candidate_feasible = True
@@ -2190,10 +2044,13 @@ def optimize(
         _incumbent_ref: torch.Tensor | None = None
         if not isinstance(current_place, int):
             _incumbent_ref = current_place
-            if grad_fn is not None:
+            if grad_fn is not None and bound_method == "mccormick":
                 try:
                     with torch.no_grad():
-                        g = grad_fn(*current_place.unbind(0))
+                        try:
+                            g = grad_fn(current_place)
+                        except (RuntimeError, ValueError, TypeError, AttributeError):
+                            g = grad_fn(*current_place.unbind(0))
                         if isinstance(g, IntervalTensor):
                             g = (g.lower + g.upper) / 2.0
                         if isinstance(g, (list, tuple)):
@@ -2215,9 +2072,9 @@ def optimize(
             selected_lower,
             selected_upper,
             selected_bounds,
+            interval_cost=interval_cost,
             integer_mask=integer_mask,
             split_dimensions=split_dimensions,
-            split_strategy=split_strategy,
             split_points=split_points,
             grad_fn=grad_fn,
             box_width_tolerance=box_width_tolerance,
@@ -2419,18 +2276,14 @@ def optimize(
             ),
             "bound_method": bound_method,
             "require_affine_no_interval_fallback": bool(require_affine_no_interval_fallback),
-            "optimizer_rule": optimizer_rule,
             "mc_backend": mc_backend,
             "mc_stats": getattr(lower_bound_fn, "mc_stats", None),
             "affine_lower_bound_trace": affine_trace_stats,
             "lower_bound_certificate": lower_bound_certificate,
-            "newton_stats": newton_stats if optimizer_rule == "newton" else None,
             "sampling_batch_target_bytes": sampling_batch_target_bytes,
             "log_every": int(log_every),
             "log_full_variable_spans": bool(log_full_variable_spans),
-            "split_strategy": split_strategy,
             "split_points": split_points,
-            "initial_split_strategy": initial_split_strategy,
             "initial_split_points": root_split_points,
             "branching_tolerance": box_width_tolerance,
             "relative_gap_tolerance": relative_gap_tolerance,

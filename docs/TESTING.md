@@ -1,6 +1,9 @@
 # Testing
 
-This repository has a small but focused test layout. The tests are intended to protect conservative behavior, solver contracts, and benchmark/problem encodings.
+This repository has a small but focused test layout. The tests are intended to
+protect conservative behavior, live solver contracts, and benchmark/problem
+encodings without keeping coverage for deleted solver modes or redundant branch
+variants.
 
 ## Test Configuration
 
@@ -9,7 +12,7 @@ This repository has a small but focused test layout. The tests are intended to p
 - `testpaths = tests`
 - `pythonpath = src/`
 
-That means `pytest` can import modules such as `MINLP`, `calphad.tdb`, `examples.nvs20`, and `interval_analysis` directly from `src/`.
+That means `pytest` can import modules such as `optimizer.MINLP`, `calphad.tdb`, `examples.nvs20`, and `interval_analysis` directly from `src/`.
 
 ## Test Inventory
 
@@ -19,6 +22,9 @@ That means `pytest` can import modules such as `MINLP`, `calphad.tdb`, `examples
   - interval construction,
   - interval operations,
   - behavior that depends on conservative enclosures.
+- [`../tests/test_affine_interval.py`](../tests/test_affine_interval.py)
+  - affine interval behavior,
+  - interval lower-bound checks on affine-tracked expressions.
 
 ### CALPHAD symbolic reduction
 
@@ -34,6 +40,11 @@ That means `pytest` can import modules such as `MINLP`, `calphad.tdb`, `examples
   - feasibility sampling,
   - convergence checks,
   - pruning shortcuts.
+- [`../tests/test_optimizer_helpers.py`](../tests/test_optimizer_helpers.py)
+  - MINLP helper contracts,
+  - mixed-box filtering,
+  - split normalization,
+  - McCormick fallback behavior.
 
 ### MINLP behavior
 
@@ -42,7 +53,16 @@ That means `pytest` can import modules such as `MINLP`, `calphad.tdb`, `examples
   - lower-bound mode support,
   - branching semantics,
   - benchmark-specific correctness checks,
-  - Pyomo-backed Chimera cross-checks.
+  - Pyomo-backed reference-model cross-checks,
+  - optional legacy-example coverage that skips when those modules are absent on the current branch.
+- [`../tests/test_minlp_examples_catalog.py`](../tests/test_minlp_examples_catalog.py)
+  - curated catalog self-consistency,
+  - `p1.sol` objective checks,
+  - equality-substitution reconstruction checks.
+- [`../tests/test_alpine_example.py`](../tests/test_alpine_example.py)
+  - optional Alpine example coverage,
+  - equality elimination metadata,
+  - skips cleanly when `examples.alpine` is not present on the current branch.
 
 ## Recommended Validation
 
@@ -75,13 +95,19 @@ Targeted tests:
 
 ```bash
 pytest -q tests/test_interval_tensor.py
+pytest -q tests/test_affine_interval.py
 pytest -q tests/test_constraint_elimination.py
 pytest -q tests/test_runtime_controls.py
+pytest -q tests/test_optimizer_helpers.py
 pytest -q tests/test_minlp.py
+pytest -q tests/test_minlp_examples_catalog.py
+pytest -q tests/test_alpine_example.py
 ```
 
 ## Practical Notes
 
 - Some tests and imports set environment variables such as `KMP_USE_SHM=0` and thread-count limits to avoid OpenMP shared-memory issues in constrained environments.
-- The Chimera/Pyomo tests require `pyomo`, which is listed in [`../requirements.txt`](../requirements.txt).
+- [`../requirements.txt`](../requirements.txt) pins `numpy<2` because the current `torch` build used by this repository warns when imported against NumPy 2.x.
+- The Pyomo-backed adapter tests require `pyomo`, which is listed in [`../requirements.txt`](../requirements.txt).
+- Some legacy example tests are intentionally optional on this branch and will report `SKIPPED` rather than `FAILED` when the underlying example module is not shipped.
 - When numerical logic changes, prefer running the relevant targeted tests first, then `pytest` for a full pass.

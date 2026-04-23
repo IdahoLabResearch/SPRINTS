@@ -36,8 +36,6 @@ INITIAL_SPLIT_DIMENSIONS = 17
 SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
-INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 10000
 NPOINTS = 1000
 MAX_ITERATIONS = 50000
@@ -168,16 +166,6 @@ def pure_integer_objective(x):
         raise ValueError(
             f"`pure_integer_objective` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
         )
-    if len(x) == NUM_VARIABLES and isinstance(x[0], IntervalTensor):
-        lower = torch.stack(tuple(component.lower for component in x), dim=0)
-        upper = torch.stack(tuple(component.upper for component in x), dim=0)
-        costs, _ = _benchmark_tensors(dtype=lower.dtype, device=lower.device)
-        positive = torch.clamp(costs, min=0.0).unsqueeze(1)
-        negative = torch.clamp(costs, max=0.0).unsqueeze(1)
-        return IntervalTensor(
-            positive.mul(lower).sum(dim=0) + negative.mul(upper).sum(dim=0),
-            positive.mul(upper).sum(dim=0) + negative.mul(lower).sum(dim=0),
-        )
 
     costs, _ = _parse_instance_data()
     value = 0.0
@@ -261,8 +249,6 @@ def solve_integer(
     split_dimensions: int = SPLIT_DIMENSIONS,
     split_points: int = SPLIT_POINTS,
     initial_split_points: int = INITIAL_SPLIT_POINTS,
-    initial_split_strategy: str = INITIAL_SPLIT_STRATEGY,
-    split_strategy: str = SPLIT_STRATEGY,
     top_k_boxes: int = TOP_K_BOXES,
     npoints: int = NPOINTS,
     max_iterations: int = MAX_ITERATIONS,
@@ -301,8 +287,6 @@ def solve_integer(
         split_points=split_points,
         initial_split_dimensions=initial_split_dimensions,
         initial_split_points=initial_split_points,
-        initial_split_strategy=initial_split_strategy,
-        split_strategy=split_strategy,
         top_k_boxes=top_k_boxes,
         npoints=npoints,
         sampling_batch_target_bytes=resolved_sampling_batch_target_bytes,
@@ -330,7 +314,7 @@ def solve_integer(
     return point, value, info
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     """Parse runtime configuration for the published pure-integer benchmark entrypoint."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="auto")
@@ -357,7 +341,7 @@ def parse_args():
     )
     parser.add_argument(
         "--bound-method",
-        choices=("interval", "mccormick"),
+        choices=("interval", "affine", "mccormick"),
         default=BOUND_METHOD,
     )
     parser.add_argument(
@@ -371,16 +355,6 @@ def parse_args():
         "--initial-split-points",
         type=int,
         default=INITIAL_SPLIT_POINTS,
-    )
-    parser.add_argument(
-        "--initial-split-strategy",
-        choices=("uniform", "golden"),
-        default=INITIAL_SPLIT_STRATEGY,
-    )
-    parser.add_argument(
-        "--split-strategy",
-        choices=("uniform", "golden"),
-        default=SPLIT_STRATEGY,
     )
     parser.add_argument("--top-k-boxes", type=int, default=TOP_K_BOXES)
     parser.add_argument("--npoints", type=int, default=NPOINTS)
@@ -396,7 +370,7 @@ def parse_args():
         action="store_true",
         default=LOG_FULL_VARIABLE_SPANS,
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _format_named_point(point: torch.Tensor) -> str:
@@ -450,8 +424,6 @@ def main():
         split_dimensions=args.split_dimensions,
         split_points=args.split_points,
         initial_split_points=args.initial_split_points,
-        initial_split_strategy=args.initial_split_strategy,
-        split_strategy=args.split_strategy,
         top_k_boxes=args.top_k_boxes,
         npoints=args.npoints,
         max_iterations=args.max_iterations,
@@ -490,9 +462,7 @@ def main():
     print(f"  generated child boxes total: {info['generated_child_boxes_total']}")
     print(f"  total domains analyzed: {info['total_domains_analyzed']}")
     print(f"  optimization time (s): {info['optimization_time_seconds']:.6f}")
-    print(f"  initial split strategy: {info['initial_split_strategy']}")
     print(f"  initial split points: {info['initial_split_points']}")
-    print(f"  split strategy: {info['split_strategy']}")
     print(f"  split points: {info['split_points']}")
     if info["sampling_batch_target_bytes"] is None:
         print("  sampling batch target bytes: auto")

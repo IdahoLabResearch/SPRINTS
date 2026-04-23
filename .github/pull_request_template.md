@@ -5,9 +5,9 @@
 
 ## Solver Path
 
-- [ ] Continuous CALPHAD path (`src/main.py`, `src/tdb.py`, `src/optimizer/optimization_loop.py`)
-- [ ] Generic MINLP path (`src/MINLP.py` and benchmark/problem scripts)
-- [ ] Shared arithmetic/utilities (`src/interval_analysis`, `src/mccormick`, `src/utils.py`)
+- [ ] Continuous CALPHAD path (`src/calphad/main.py`, `src/calphad/tdb.py`, `src/optimizer/optimization_loop.py`)
+- [ ] Generic MINLP path (`src/optimizer/MINLP.py` and benchmark/problem scripts)
+- [ ] Shared arithmetic/utilities (`src/interval_analysis`, `src/mccormick`, `src/utilities/utils.py`)
 - [ ] Docs or contributor workflow only
 
 ## Documentation
@@ -26,7 +26,9 @@ Tests run:
 - [ ] `pytest`
 - [ ] `pytest -q tests/test_constraint_elimination.py`
 - [ ] `pytest -q tests/test_interval_tensor.py`
+- [ ] `pytest -q tests/test_affine_interval.py`
 - [ ] `pytest -q tests/test_minlp.py`
+- [ ] `pytest -q tests/test_minlp_examples_catalog.py`
 - [ ] `pytest -q tests/test_runtime_controls.py`
 - [ ] Not applicable
 

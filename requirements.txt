@@ -1,7 +1,12 @@
+# Runtime dependencies
+numpy<2
+matplotlib
 pycalphad
 pyomo
+sympy
+torch
+
+# Test and developer dependencies
 pytest
 pytest-cov
 pytest-sugar
-sympy
-torch

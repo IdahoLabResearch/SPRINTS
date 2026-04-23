@@ -18,7 +18,6 @@ from minlp_examples.catalog import BENCHMARK_SPECS, benchmark_by_name, benchmark
 from optimizer.MINLP import optimize
 
 BOUND_METHOD = "affine"
-OPTIMIZER_RULE = "points"
 EPSILON = 1e-3
 MAX_CONSTRAINT_VIOLATION = 1e-10
 RELATIVE_GAP_TOLERANCE = EPSILON
@@ -28,8 +27,6 @@ INITIAL_SPLIT_DIMENSIONS = 17
 SPLIT_DIMENSIONS = 7
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
-INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 30000
 NPOINTS = 1000
 MAX_ITERATIONS = 1000000000
@@ -179,11 +176,7 @@ def _run_one_benchmark(
         benchmark.interval_cost,
         constraints,
         integer_indices=problem["integer_indices"],
-        optimizer_rule=shared_solver_settings["optimizer_rule"],
         grad_fn=None,
-        hessian_fn=None,
-        constraint_jacobian_fn=None,
-        constraint_hessian_fn=None,
         epsilon=shared_solver_settings["epsilon"],
         relative_gap_tolerance=shared_solver_settings["relative_gap_tolerance"],
         box_width_tolerance=shared_solver_settings["box_width_tolerance"],
@@ -194,8 +187,6 @@ def _run_one_benchmark(
         split_points=shared_solver_settings["split_points"],
         initial_split_dimensions=shared_solver_settings["initial_split_dimensions"],
         initial_split_points=shared_solver_settings["initial_split_points"],
-        initial_split_strategy=shared_solver_settings["initial_split_strategy"],
-        split_strategy=shared_solver_settings["split_strategy"],
         top_k_boxes=shared_solver_settings["top_k_boxes"],
         npoints=shared_solver_settings["npoints"],
         sampling_batch_target_bytes=shared_solver_settings["sampling_batch_target_bytes"],
@@ -272,14 +263,25 @@ def _run_one_benchmark(
     }
 
 
-def parse_args() -> argparse.Namespace:
+def _format_benchmark_listing(specs) -> str:
+    lines = [f"available benchmarks: {len(specs)}"]
+    for spec in specs:
+        operators = ", ".join(spec.objective_operands) if spec.objective_operands else "none"
+        lines.append(
+            f"  {spec.name}: type={spec.problem_type}, "
+            f"constraints={spec.constraint_profile}, operators={operators}"
+        )
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="auto")
     parser.add_argument("--benchmark", nargs="*", default=None)
     parser.add_argument("--family", choices=FAMILY_CHOICES, default=None)
+    parser.add_argument("--list", dest="list_benchmarks", action="store_true")
     parser.add_argument("--skip-optimize", action="store_true")
     parser.add_argument("--bound-method", default=BOUND_METHOD, choices=("interval", "affine", "mccormick"))
-    parser.add_argument("--optimizer-rule", default=OPTIMIZER_RULE, choices=("points", "newton"))
     parser.add_argument("--epsilon", type=float, default=EPSILON)
     parser.add_argument("--box-width-tolerance", type=float, default=BOX_WIDTH_TOLERANCE)
     parser.add_argument("--frontier-span-tolerance", type=float, default=FRONTIER_SPAN_TOLERANCE)
@@ -294,13 +296,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--log-every", type=int, default=LOG_EVERY)
     parser.add_argument("--log-full-variable-spans", action="store_true", default=LOG_FULL_VARIABLE_SPANS)
     parser.add_argument("--allow-affine-lower-bound-fallbacks", action="store_true", default=False)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main():
     args = parse_args()
-    device = configure_runtime(args.device)
     selected_specs = _select_benchmark_specs(args.benchmark, args.family)
+    if args.list_benchmarks:
+        print(_format_benchmark_listing(selected_specs))
+        return
+
+    device = configure_runtime(args.device)
     shared_solver_settings = {
         "bound_method": args.bound_method,
         "require_affine_no_interval_fallback": (
@@ -308,7 +314,6 @@ def main():
             and REQUIRE_AFFINE_NO_INTERVAL_FALLBACK
             and not args.allow_affine_lower_bound_fallbacks
         ),
-        "optimizer_rule": args.optimizer_rule,
         "epsilon": args.epsilon,
         "relative_gap_tolerance": args.epsilon,
         "box_width_tolerance": args.box_width_tolerance,
@@ -318,8 +323,6 @@ def main():
         "split_points": args.split_points,
         "initial_split_dimensions": args.initial_split_dimensions,
         "initial_split_points": args.initial_split_points,
-        "initial_split_strategy": INITIAL_SPLIT_STRATEGY,
-        "split_strategy": SPLIT_STRATEGY,
         "top_k_boxes": args.top_k_boxes,
         "npoints": args.npoints,
         "max_iterations": args.max_iterations,
@@ -335,7 +338,7 @@ def main():
         print(f"  family: {args.family}")
     print(
         "  shared settings: "
-        f"bound_method={args.bound_method}, optimizer_rule={args.optimizer_rule}, "
+        f"bound_method={args.bound_method}, "
         f"epsilon={args.epsilon}, box_width_tolerance={args.box_width_tolerance}, "
         f"frontier_span_tolerance={args.frontier_span_tolerance}, split_points={args.split_points}, "
         f"initial_split_points={args.initial_split_points}, split_dimensions={args.split_dimensions}, "

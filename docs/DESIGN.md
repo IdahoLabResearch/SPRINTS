@@ -31,6 +31,7 @@ This path is centered on:
 
 - [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py)
 - the problem scripts in [`../src/examples`](../src/examples)
+- the adapter-backed suite in [`../src/minlp_examples`](../src/minlp_examples)
 
 It packages benchmark problems as explicit objective/constraint files and solves them with a correctness-first mixed-integer branch-and-bound loop.
 
@@ -88,13 +89,13 @@ The benchmark catalog lives in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Pyomo Validation Layer
 
-Pyomo is used only in the Chimera max-cut benchmarks:
+Pyomo is used only as a reference-model bridge for the curated MINLPLib workflow:
 
-- [`../src/chimera_mgw_c8_507_onc8_common.py`](../src/chimera_mgw_c8_507_onc8_common.py)
-- [`../src/examples/chimera_mgw_c8_507_onc8_01.py`](../src/examples/chimera_mgw_c8_507_onc8_01.py)
-- [`../src/examples/chimera_mgw_c8_507_onc8_02.py`](../src/examples/chimera_mgw_c8_507_onc8_02.py)
+- [`../src/minlp_examples/adapter.py`](../src/minlp_examples/adapter.py)
+- [`../src/minlp_examples/catalog.py`](../src/minlp_examples/catalog.py)
+- [`../src/minlp_examples/main.py`](../src/minlp_examples/main.py)
 
-That code is a reference-model bridge, not a generic Pyomo frontend for the repository.
+That code loads official MINLPLib `py` exports, reconstructs reference models, and cross-checks official `p1.sol` solution files. It is validation tooling, not a generic Pyomo frontend for the repository.
 
 ## Runtime Philosophy
 
@@ -121,6 +122,7 @@ src/
   optimizer/optimization_loop.py
                               CALPHAD branch-and-bound loop
   optimizer/MINLP.py          generic mixed-integer branch-and-bound solver
+  minlp_examples/             curated MINLPLib adapter, catalog, and CLI runner
   interval_analysis/interval_tensor.py
                               interval primitives
   mccormick/mccormick.py      McCormick primitives

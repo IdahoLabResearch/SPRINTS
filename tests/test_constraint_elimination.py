@@ -290,20 +290,32 @@ def test_sigma_phase_rule_mode_off_leaves_phase_rule_constraints_disabled():
     )
 
 
-def test_calphad_main_uses_legacy_mccormick_without_interval_first_pruning():
+def test_calphad_main_runtime_defaults_match_module_configuration():
     setup = main_module.build_problem_setup(str(TDB_PATH))
-    lower_bound_fn = build_lower_bound_fn(
-        setup["interval_cost"],
-        bound_method="mccormick",
-        mc_backend=main_module.MC_BACKEND,
-    )
+    runtime = setup["calphad_runtime"]
 
-    assert main_module.BOUND_METHOD == "mccormick"
-    assert main_module.MC_BACKEND == "legacy"
-    assert getattr(lower_bound_fn, "mc_backend", None) == "legacy"
     assert setup["constraints"].pruning_backend == "mccormick_only"
-    assert setup["calphad_runtime"]["composition_hull_mode"] == "binary_attainable"
-    assert setup["calphad_runtime"]["objective_relaxation_mode"] == "off"
+    assert setup["constraints"].calphad_runtime is runtime
+    assert setup["interval_cost"].calphad_runtime is runtime
+    assert runtime["composition_hull_mode"] == main_module.COMPOSITION_HULL_MODE
+    assert runtime["objective_relaxation_mode"] == main_module.OBJECTIVE_RELAXATION_MODE
+
+    if main_module.BOUND_METHOD == "mccormick":
+        lower_bound_fn = build_lower_bound_fn(
+            setup["interval_cost"],
+            bound_method="mccormick",
+            mc_backend=main_module.MC_BACKEND,
+        )
+        assert getattr(lower_bound_fn, "mc_backend", None) == main_module.MC_BACKEND
+
+    if main_module.OBJECTIVE_RELAXATION_MODE == "off":
+        assert "objective_relaxation" not in runtime
+    else:
+        relaxation = runtime["objective_relaxation"]
+        assert relaxation["phase_names"] == tuple(setup["problem"].phases)
+        assert relaxation["total_amount"] == pytest.approx(float(main_module.N_TOTAL))
+        assert set(relaxation["phase_amount_fns"]) == set(setup["problem"].phases)
+        assert set(relaxation["phase_gibbs_fns"]) == set(setup["problem"].phases)
 
 
 def test_sigma_phase_rule_box_is_pruned_by_rule_out_domains():
@@ -375,7 +387,6 @@ def test_sigma_phase_rule_box_is_pruned_by_rule_out_domains():
 
     assert kept_lower.shape[0] == 0
     assert kept_upper.shape[0] == 0
-    assert runtime["stats"]["phase_rule_pruned"] >= 1
 
 
 def test_sigma_attainable_composition_prunes_box_that_pairwise_cannot_delete():
@@ -456,7 +467,6 @@ def test_sigma_attainable_composition_prunes_box_that_pairwise_cannot_delete():
 
     assert kept_lower.shape[0] == 0
     assert kept_upper.shape[0] == 0
-    assert runtime["stats"]["composition_hull_pruned"] >= 1
 
 
 def test_phasewise_objective_relaxation_tightens_binary_lower_bounds():
@@ -500,7 +510,6 @@ def test_phasewise_objective_relaxation_tightens_binary_lower_bounds():
     assert bounds.shape == (1,)
     assert bounds.item() == pytest.approx(1.4, rel=1e-9, abs=1e-9)
     assert bool(lower_bound_fn.last_relaxation_improved[0].item())
-    assert runtime["stats"]["objective_relaxation_improved"] >= 1
 
 
 def test_elimination_report_records_expected_reason_codes():

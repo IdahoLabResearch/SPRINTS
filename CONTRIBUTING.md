@@ -4,11 +4,15 @@ This repository is a research codebase, so good contributions are usually a mix 
 
 ## Setup
 
-Install the declared Python dependencies:
+Use Python 3.10+ for this repository, create a virtual environment from the repository root, and install the declared dependencies with:
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
+
+Run script entrypoints from the repository root with `PYTHONPATH=src`. `pytest` already injects `src/` through [`pytest.ini`](pytest.ini), so the test commands below do not need that prefix.
 
 Run the full test suite before opening a solver-facing PR:
 
@@ -19,13 +23,14 @@ pytest
 ## What To Update When You Change Things
 
 - Update `README.md` when the top-level repo story, quickstart, or user-facing entrypoints change.
+- Update `docs/HOW_TO_USE.md` when the supported setup flow or the recommended new-problem pattern changes.
 - Update the relevant workflow doc in `docs/` when a solver path changes.
 - Update `docs/BENCHMARKS.md` when benchmark files, known objectives, or sign conventions change.
 - Update `docs/REPO_LAYOUT.md` when files move or responsibilities shift.
 
 ## Adding A New Benchmark
 
-Follow the current benchmark pattern in `src/`:
+Follow the current benchmark pattern in `src/` and the runnable template in `docs/HOW_TO_USE.md`:
 
 1. define bounds, objective, constraints, and any known reference metadata close to the problem file
 2. expose `build_problem_setup(...)`
@@ -46,8 +51,9 @@ Keep sign conventions explicit. If the source problem is a maximization problem 
 
 - Docs only: sanity-check commands, file paths, and changed claims against the code.
 - CALPHAD changes: `pytest -q tests/test_constraint_elimination.py`
-- Interval or lower-bound changes: `pytest -q tests/test_interval_tensor.py`
+- Interval or lower-bound changes: `pytest -q tests/test_interval_tensor.py` and `pytest -q tests/test_affine_interval.py`
 - MINLP or benchmark changes: `pytest -q tests/test_minlp.py`
+- Adapter or curated-catalog changes: `pytest -q tests/test_minlp_examples_catalog.py`
 - Runtime/termination changes: `pytest -q tests/test_runtime_controls.py`
 
 If a change crosses multiple areas, run `pytest`.

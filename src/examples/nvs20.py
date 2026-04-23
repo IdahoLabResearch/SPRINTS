@@ -65,8 +65,6 @@ INITIAL_SPLIT_DIMENSIONS = 17
 SPLIT_DIMENSIONS = 5
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
-INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 20000
 NPOINTS = 100
 MAX_ITERATIONS = 200000
@@ -279,79 +277,6 @@ def _quartic_block(y, linear_coeff: float, quadratic_coeff: float, influencers=(
     return value
 
 
-def _stack_interval_components(x) -> IntervalTensor:
-    """Pack a tuple of per-variable intervals into one interval tensor."""
-    return IntervalTensor(
-        torch.stack(tuple(component.lower for component in x), dim=0),
-        torch.stack(tuple(component.upper for component in x), dim=0),
-    )
-
-
-def _sum_interval(interval: IntervalTensor, dim: int) -> IntervalTensor:
-    """Sum interval entries along one dimension with outward rounding."""
-    return IntervalTensor(
-        IntervalTensor._down(interval.lower.sum(dim=dim)),
-        IntervalTensor._up(interval.upper.sum(dim=dim)),
-    )
-
-
-def _nvs20_objective_interval_tensor(x: IntervalTensor) -> IntervalTensor:
-    """Evaluate the `nvs20` objective on one interval box batch."""
-    linear, quadratic, sources, targets = _objective_coefficients(
-        dtype=x.lower.dtype,
-        device=x.lower.device,
-    )
-    linear_coeffs = linear.unsqueeze(1).expand_as(x.lower)
-    quadratic_coeffs = quadratic.unsqueeze(1).expand_as(x.lower)
-    x_sq = x * x
-    cubic_and_quartic = 2.0 * x_sq * x + x_sq * x_sq
-    z = IntervalTensor(x.lower[sources], x.upper[sources])
-    y = IntervalTensor(x.lower[targets], x.upper[targets])
-    z_sq = z * z
-    y_sq = y * y
-    coupling = z * y + z_sq * y + z * y_sq + z_sq * y_sq
-    return (
-        46.0
-        + _sum_interval(IntervalTensor(linear_coeffs, linear_coeffs) * x, dim=0)
-        + _sum_interval(IntervalTensor(quadratic_coeffs, quadratic_coeffs) * x_sq, dim=0)
-        + _sum_interval(cubic_and_quartic, dim=0)
-        + _sum_interval(coupling, dim=0)
-    )
-
-
-def _nvs20_objective_gradient_interval_tensor(x: IntervalTensor) -> IntervalTensor:
-    """Evaluate the `nvs20` objective gradient on one interval box batch."""
-    linear, quadratic, sources, targets = _objective_coefficients(
-        dtype=x.lower.dtype,
-        device=x.lower.device,
-    )
-    linear_coeffs = linear.unsqueeze(1).expand_as(x.lower)
-    quadratic_coeffs = quadratic.unsqueeze(1).expand_as(x.lower)
-    x_sq = x * x
-    grads = (
-        IntervalTensor(linear_coeffs, linear_coeffs)
-        + 2.0 * IntervalTensor(quadratic_coeffs, quadratic_coeffs) * x
-        + 6.0 * x_sq
-        + 4.0 * x_sq * x
-    )
-    z = IntervalTensor(x.lower[sources], x.upper[sources])
-    y = IntervalTensor(x.lower[targets], x.upper[targets])
-    z_sq = z * z
-    y_sq = y * y
-    source_contrib = y + 2.0 * z * y + y_sq + 2.0 * z * y_sq
-    target_contrib = z + z_sq + 2.0 * z * y + 2.0 * z_sq * y
-    grad_lower = grads.lower.clone()
-    grad_upper = grads.upper.clone()
-    grad_lower.index_add_(0, sources, source_contrib.lower)
-    grad_upper.index_add_(0, sources, source_contrib.upper)
-    grad_lower.index_add_(0, targets, target_contrib.lower)
-    grad_upper.index_add_(0, targets, target_contrib.upper)
-    return IntervalTensor(
-        IntervalTensor._down(grad_lower),
-        IntervalTensor._up(grad_upper),
-    )
-
-
 def _nvs20_objective_tensor(x: torch.Tensor) -> torch.Tensor:
     """Evaluate the `nvs20` objective on one point or a point batch."""
     linear, quadratic, sources, targets = _objective_coefficients(
@@ -464,8 +389,6 @@ def nvs20_objective(x):
     """Objective for MINLPLib instance `nvs20`."""
     if isinstance(x, torch.Tensor):
         return _nvs20_objective_tensor(x)
-    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
-        return _nvs20_objective_interval_tensor(_stack_interval_components(x))
 
     (
         i1,
@@ -510,8 +433,6 @@ def nvs20_objective_gradient(*x):
     """Return `nvs20` objective partial derivatives."""
     if len(x) == 1 and isinstance(x[0], torch.Tensor):
         return _nvs20_objective_gradient_tensor(x[0])
-    if len(x) == len(VARIABLE_NAMES) and isinstance(x[0], IntervalTensor):
-        return _nvs20_objective_gradient_interval_tensor(_stack_interval_components(x))
     return stack_symbolic_outputs(_nvs20_objective_gradient_raw(*x), x)
 
 
@@ -653,8 +574,6 @@ def solve_nvs20(
     split_dimensions: int = SPLIT_DIMENSIONS,
     split_points: int = SPLIT_POINTS,
     initial_split_points: int = INITIAL_SPLIT_POINTS,
-    initial_split_strategy: str = INITIAL_SPLIT_STRATEGY,
-    split_strategy: str = SPLIT_STRATEGY,
     top_k_boxes: int = TOP_K_BOXES,
     npoints: int = NPOINTS,
     max_iterations: int = MAX_ITERATIONS,
@@ -694,8 +613,6 @@ def solve_nvs20(
         split_points=split_points,
         initial_split_dimensions=initial_split_dimensions,
         initial_split_points=initial_split_points,
-        initial_split_strategy=initial_split_strategy,
-        split_strategy=split_strategy,
         top_k_boxes=top_k_boxes,
         npoints=npoints,
         sampling_batch_target_bytes=resolved_sampling_batch_target_bytes,
@@ -723,7 +640,7 @@ def solve_nvs20(
     return point, value, info
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     """Parse runtime configuration for the `nvs20` benchmark entrypoint."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="auto")
@@ -750,7 +667,7 @@ def parse_args():
     )
     parser.add_argument(
         "--bound-method",
-        choices=("interval", "mccormick"),
+        choices=("interval", "affine", "mccormick"),
         default=BOUND_METHOD,
     )
     parser.add_argument(
@@ -764,16 +681,6 @@ def parse_args():
         "--initial-split-points",
         type=int,
         default=INITIAL_SPLIT_POINTS,
-    )
-    parser.add_argument(
-        "--initial-split-strategy",
-        choices=("uniform", "golden"),
-        default=INITIAL_SPLIT_STRATEGY,
-    )
-    parser.add_argument(
-        "--split-strategy",
-        choices=("uniform", "golden"),
-        default=SPLIT_STRATEGY,
     )
     parser.add_argument("--top-k-boxes", type=int, default=TOP_K_BOXES)
     parser.add_argument("--npoints", type=int, default=NPOINTS)
@@ -789,7 +696,7 @@ def parse_args():
         action="store_true",
         default=LOG_FULL_VARIABLE_SPANS,
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _format_named_point(point: torch.Tensor) -> str:
@@ -855,8 +762,6 @@ def main():
         split_dimensions=args.split_dimensions,
         split_points=args.split_points,
         initial_split_points=args.initial_split_points,
-        initial_split_strategy=args.initial_split_strategy,
-        split_strategy=args.split_strategy,
         top_k_boxes=args.top_k_boxes,
         npoints=args.npoints,
         max_iterations=args.max_iterations,
@@ -895,9 +800,7 @@ def main():
     print(f"  generated child boxes total: {info['generated_child_boxes_total']}")
     print(f"  total domains analyzed: {info['total_domains_analyzed']}")
     print(f"  optimization time (s): {info['optimization_time_seconds']:.6f}")
-    print(f"  initial split strategy: {info['initial_split_strategy']}")
     print(f"  initial split points: {info['initial_split_points']}")
-    print(f"  split strategy: {info['split_strategy']}")
     print(f"  split points: {info['split_points']}")
     if info["sampling_batch_target_bytes"] is None:
         print("  sampling batch target bytes: auto")

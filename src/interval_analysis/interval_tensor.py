@@ -65,6 +65,11 @@ def _get_active_affine_trace() -> AffineTraceStats | None:
     return getattr(_affine_trace_local, "stats", None)
 
 
+def _get_protected_noise_prefix() -> int:
+    value = getattr(_affine_trace_local, "protected_noise_prefix", 0)
+    return max(int(value), 0)
+
+
 def _record_affine_fallback(
     op_name: str,
     reason: str,
@@ -97,6 +102,22 @@ def affine_trace_session():
         yield stats
     finally:
         _affine_trace_local.stats = previous
+
+
+@contextmanager
+def preserve_input_noise_symbols(count: int):
+    previous = getattr(_affine_trace_local, "protected_noise_prefix", None)
+    _affine_trace_local.protected_noise_prefix = max(int(count), 0)
+    try:
+        yield
+    finally:
+        if previous is None:
+            try:
+                delattr(_affine_trace_local, "protected_noise_prefix")
+            except AttributeError:
+                pass
+        else:
+            _affine_trace_local.protected_noise_prefix = previous
 
 
 def _affine_bounds(
@@ -195,22 +216,43 @@ def _condense_affine(
     Returns ``(center, condensed_coeffs, condensed_ids)``.
     """
     K = len(noise_ids)
-    if K <= k_max:
+    protected_prefix = _get_protected_noise_prefix()
+    protected_indices = [
+        index for index, nid in enumerate(noise_ids)
+        if int(nid) < protected_prefix
+    ]
+
+    if K <= k_max and not protected_indices:
+        return center, coeffs, noise_ids
+
+    if len(protected_indices) == K:
         return center, coeffs, noise_ids
 
     # Rank symbols by mean absolute contribution across the batch.
     importance = coeffs.abs().mean(dim=tuple(range(coeffs.ndim - 1)))  # (K,)
-    _, top_indices = torch.topk(importance, k_max)
-    top_indices_sorted, _ = top_indices.sort()
-    top_list = top_indices_sorted.tolist()
+    protected_set = set(protected_indices)
+    remaining_indices = [i for i in range(K) if i not in protected_set]
+    remaining_capacity = max(int(k_max) - len(protected_indices), 0)
 
-    # Complementary indices: symbols to collapse.
-    top_set = set(top_list)
-    drop_list = [i for i in range(K) if i not in top_set]
+    top_list: list[int] = []
+    if remaining_capacity > 0 and remaining_indices:
+        remaining_importance = importance[remaining_indices]
+        top_count = min(remaining_capacity, len(remaining_indices))
+        _, top_positions = torch.topk(remaining_importance, top_count)
+        top_list = sorted(remaining_indices[pos] for pos in top_positions.tolist())
+
+    keep_set = protected_set | set(top_list)
+    keep_list = [i for i in range(K) if i in keep_set]
+    drop_list = [i for i in range(K) if i not in keep_set]
+
+    if not drop_list:
+        if len(keep_list) == K:
+            return center, coeffs, noise_ids
+        return center, coeffs[..., keep_list], tuple(noise_ids[i] for i in keep_list)
 
     # Kept symbols.
-    kept_coeffs = coeffs[..., top_list]
-    kept_ids = tuple(noise_ids[i] for i in top_list)
+    kept_coeffs = coeffs[..., keep_list]
+    kept_ids = tuple(noise_ids[i] for i in keep_list)
 
     # Error from dropped symbols.
     dropped_error = coeffs[..., drop_list].abs().sum(dim=-1, keepdim=True)

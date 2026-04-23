@@ -3,6 +3,9 @@
 Keep the repository-facing docs aligned with the code that actually exists today:
 
 - [`../README.md`](../README.md)
+- [`STATUS.md`](STATUS.md)
+- [`HOW_TO_USE.md`](HOW_TO_USE.md)
+- [`../CONTRIBUTING.md`](../CONTRIBUTING.md)
 - [`DESIGN.md`](DESIGN.md)
 - [`CALPHAD.md`](CALPHAD.md)
 - [`MINLP.md`](MINLP.md)
@@ -19,7 +22,7 @@ Do not describe workflows, packaging, or abstractions that are not present in `s
 This codebase has two solver-facing paths:
 
 - a reduced CALPHAD workflow built around [`../src/calphad/main.py`](../src/calphad/main.py), [`../src/calphad/tdb.py`](../src/calphad/tdb.py), and [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py),
-- a generic MINLP workflow built around [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py) and the problem scripts in [`../src/examples`](../src/examples).
+- a generic MINLP workflow built around [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py), the problem scripts in [`../src/examples`](../src/examples), and the adapter-backed suite in [`../src/minlp_examples`](../src/minlp_examples).
 
 Both paths reuse:
 
@@ -27,7 +30,7 @@ Both paths reuse:
 - [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
 - [`../src/utilities/utils.py`](../src/utilities/utils.py)
 
-Pyomo is only used in the Chimera benchmark bridge. It is not the repository's primary optimizer interface.
+Pyomo is only used in the MINLPLib adapter bridge. It is not the repository's primary optimizer interface.
 
 ## Global Guardrails
 
@@ -55,6 +58,8 @@ Pyomo is only used in the Chimera benchmark bridge. It is not the repository's p
   - mixed-integer branch-and-bound, branching, termination, and lower-bound selection.
 - benchmark/problem files in [`../src/examples`](../src/examples)
   - explicit benchmark encodings, reference metadata, and script-local solver defaults.
+- adapter-backed catalog in [`../src/minlp_examples`](../src/minlp_examples)
+  - official MINLPLib export loading, reference-model metadata, and suite-level runners.
 
 ### Shared numerical layer
 
@@ -70,10 +75,13 @@ Pyomo is only used in the Chimera benchmark bridge. It is not the repository's p
 When code changes, update the matching docs:
 
 - repository shape or install instructions: [`../README.md`](../README.md)
+- current repo status and known workflow limits: [`STATUS.md`](STATUS.md)
+- onboarding flow and example-authoring pattern: [`HOW_TO_USE.md`](HOW_TO_USE.md)
+- contributor checklist and PR guidance: [`../CONTRIBUTING.md`](../CONTRIBUTING.md)
 - architecture or file responsibilities: [`DESIGN.md`](DESIGN.md)
 - CALPHAD workflow or runtime controls: [`CALPHAD.md`](CALPHAD.md)
 - `optimizer.MINLP.optimize(...)` contract or benchmark-authoring pattern: [`MINLP.md`](MINLP.md)
-- Chimera/Pyomo bridge behavior: [`PYOMO.md`](PYOMO.md)
+- MINLPLib/Pyomo bridge behavior: [`PYOMO.md`](PYOMO.md)
 - added or changed problem scripts: [`BENCHMARKS.md`](BENCHMARKS.md)
 - moved files or changed responsibilities: [`REPO_LAYOUT.md`](REPO_LAYOUT.md)
 - changed validation guidance: [`TESTING.md`](TESTING.md)

@@ -15,6 +15,10 @@ This repository is organized by solver responsibility rather than by Python pack
 
 ## Documentation
 
+- [`HOW_TO_USE.md`](HOW_TO_USE.md)
+  - quickest clone-to-run guide and new-problem template.
+- [`STATUS.md`](STATUS.md)
+  - current strengths, limitations, and next-step ideas.
 - [`DESIGN.md`](DESIGN.md)
   - architecture and solver split.
 - [`CALPHAD.md`](CALPHAD.md)
@@ -22,7 +26,7 @@ This repository is organized by solver responsibility rather than by Python pack
 - [`MINLP.md`](MINLP.md)
   - generic mixed-integer solver interface.
 - [`PYOMO.md`](PYOMO.md)
-  - Chimera/Pyomo reference-model bridge.
+  - MINLPLib Pyomo-export reference-model bridge.
 - [`BENCHMARKS.md`](BENCHMARKS.md)
   - benchmark and problem catalog.
 - [`TESTING.md`](TESTING.md)
@@ -58,17 +62,31 @@ This repository is organized by solver responsibility rather than by Python pack
   - mixed-integer branch-and-bound engine.
 - problem scripts in [`../src/examples`](../src/examples)
   - benchmark encodings and problem-specific drivers.
+- [`../src/examples/README.md`](../src/examples/README.md)
+  - source-level standalone example index.
+- [`../src/minlp_examples`](../src/minlp_examples)
+  - curated MINLPLib adapter, catalog, and CLI runner.
+- [`../src/minlp_examples/README.md`](../src/minlp_examples/README.md)
+  - source-level curated-suite usage guide.
+- [`../src/minlp_examples/CURATED_SELECTION.md`](../src/minlp_examples/CURATED_SELECTION.md)
+  - active curated catalog and rationale.
 
 ## Tests
 
 - [`../tests/test_interval_tensor.py`](../tests/test_interval_tensor.py)
   - interval arithmetic coverage.
+- [`../tests/test_affine_interval.py`](../tests/test_affine_interval.py)
+  - affine interval and lower-bound coverage.
 - [`../tests/test_constraint_elimination.py`](../tests/test_constraint_elimination.py)
   - CALPHAD symbolic reduction behavior.
+- [`../tests/test_optimizer_helpers.py`](../tests/test_optimizer_helpers.py)
+  - shared MINLP helper coverage.
 - [`../tests/test_runtime_controls.py`](../tests/test_runtime_controls.py)
   - convergence and sampling helpers.
 - [`../tests/test_minlp.py`](../tests/test_minlp.py)
   - MINLP loop behavior and benchmark encodings.
+- [`../tests/test_minlp_examples_catalog.py`](../tests/test_minlp_examples_catalog.py)
+  - curated MINLPLib catalog consistency checks.
 
 ## Working Mental Model
 

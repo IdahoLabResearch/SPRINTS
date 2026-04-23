@@ -160,40 +160,10 @@ def test_resolve_constraint_dependency_mask_uses_affine_rows():
     assert torch.equal(mask, torch.tensor([[True, False], [False, True]]))
 
 
-def test_continuous_cut_and_resolve_split_points_validate_strategy():
-    with pytest.raises(ValueError, match="Unsupported split strategy"):
-        minlp_module._continuous_cut(
-            torch.tensor([0.0]),
-            torch.tensor([1.0]),
-            strategy="bad",
-        )
-
-    with pytest.raises(ValueError, match="must be 1 when split strategy is 'golden'"):
-        minlp_module._resolve_split_points(
-            strategy="golden",
-            split_points=2,
-            argument_name="split_points",
-        )
-
-
-def test_gradient_smear_scores_handles_tuple_gradients():
-    lower = torch.tensor([[0.0, 0.0], [1.0, 2.0]])
-    upper = torch.tensor([[2.0, 4.0], [3.0, 6.0]])
-
-    def grad_fn(*_args):
-        return (
-            torch.tensor([1.0, -3.0]),
-            torch.tensor([2.0, 1.0]),
-        )
-
-    scores = minlp_module._gradient_smear_scores(
-        lower,
-        upper,
-        grad_fn=grad_fn,
-    )
-
-    expected = torch.tensor([[2.0, 8.0], [6.0, 4.0]])
-    assert torch.allclose(scores, expected)
+def test_resolve_split_points_clamps_to_positive_segment_count():
+    assert minlp_module._resolve_split_points(split_points=3) == 3
+    assert minlp_module._resolve_split_points(split_points=0) == 1
+    assert minlp_module._resolve_split_points(split_points=-5) == 1
 
 
 def test_compute_mccormick_lower_bounds_with_fallback_uses_single_box_recovery():

@@ -20,10 +20,7 @@ from utilities.utils import (
     build_constraint_bundle,
     build_constraint_dependency_mask,
     propagate_constraint_boxes,
-    sympy_constraint_hessian_lambdas,
-    sympy_constraint_jacobian_lambdas,
     sympy_grad_lambdas,
-    sympy_hessian_lambdas,
 )
 if __package__ in (None, ""):
     from calphad.tdb import CalphadGibbsProblem
@@ -34,7 +31,7 @@ DEFAULT_TDB_PATH = "CrFe_Jacob.tdb"
 
 COMPONENTS = ["CR", "FE", "VA"]
 PHASES = ["FCC_A1", "BCC_A2","SIGMA"]
-X_TARGET = {"CR": 0.4}
+X_TARGET = {"CR": 0.2}
 
 T = 800.0
 P = 1.0
@@ -47,14 +44,11 @@ CONSTRAINT_EPS = 5e-11
 PHASE_RULE_MODE = "off"
 COMPOSITION_HULL_MODE = "binary_attainable"
 OBJECTIVE_RELAXATION_MODE = "on"
-OPTIMIZER_RULE = "points"
 EPSILON = 1e-2
 MAX_CONSTRAINT_VIOLATION = 5e-11
 SPLIT_POINTS = 6
 BOUND_METHOD = "mccormick"
 MC_BACKEND = "compiled"
-INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "uniform"
 MAX_ITERATIONS = 5000
 
 # GPU saturation targets — computed at runtime from hardware capabilities.
@@ -258,15 +252,6 @@ def _build_cached_problem_artifacts(
         constraint_eps,
     )
     _, grad_fn = sympy_grad_lambdas(sp_function, sp_symbols)
-    _, hessian_fn = sympy_hessian_lambdas(sp_function, sp_symbols)
-    _, constraint_jacobian_fn = sympy_constraint_jacobian_lambdas(
-        constraint_exprs,
-        sp_symbols,
-    )
-    _, constraint_hessian_fn = sympy_constraint_hessian_lambdas(
-        constraint_exprs,
-        sp_symbols,
-    )
     return {
         "problem": problem,
         "interval_cost": interval_cost,
@@ -277,9 +262,6 @@ def _build_cached_problem_artifacts(
         "constraint_exprs": constraint_exprs,
         "constraint_map": constraint_map,
         "grad_fn": grad_fn,
-        "hessian_fn": hessian_fn,
-        "constraint_jacobian_fn": constraint_jacobian_fn,
-        "constraint_hessian_fn": constraint_hessian_fn,
         "calphad_runtime_template": _build_calphad_runtime_template(problem, sp_symbols),
     }
 
@@ -373,9 +355,6 @@ def build_problem_setup(
         "constraint_exprs": constraint_exprs,
         "constraint_map": constraint_map,
         "grad_fn": artifacts["grad_fn"],
-        "hessian_fn": artifacts["hessian_fn"],
-        "constraint_jacobian_fn": artifacts["constraint_jacobian_fn"],
-        "constraint_hessian_fn": artifacts["constraint_hessian_fn"],
         "constraint_dependency_mask": constraint_dependency_mask,
         "calphad_runtime": calphad_runtime,
     }
@@ -403,28 +382,10 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--optimizer-rule",
-        choices=("points", "newton"),
-        default=os.environ.get("OPTIMIZER_RULE", OPTIMIZER_RULE),
-        help="Local incumbent selection rule used inside branch-and-bound.",
-    )
-    parser.add_argument(
         "--epsilon",
         type=float,
         default=float(os.environ.get("EPSILON", EPSILON)),
         help="Tolerance used by the combined GUB-or-width convergence rule.",
-    )
-    parser.add_argument(
-        "--initial-split-strategy",
-        choices=("golden", "uniform"),
-        default=os.environ.get("INITIAL_SPLIT_STRATEGY", INITIAL_SPLIT_STRATEGY),
-        help="Box splitting strategy used only for the initial/root split.",
-    )
-    parser.add_argument(
-        "--split-strategy",
-        choices=("golden", "uniform"),
-        default=os.environ.get("SPLIT_STRATEGY", SPLIT_STRATEGY),
-        help="Box splitting strategy used after the initial/root split.",
     )
     parser.add_argument(
         "--catch-feasible",
@@ -855,34 +816,16 @@ def _build_sub_artifacts(
 ):
     """Compile ALL per-sub-problem artifacts for the reduced-dimension problem.
 
-    Returns a dict containing: interval_cost, grad_fn, hessian_fn,
-    constraint_jacobian_fn, constraint_hessian_fn, constraint_map,
-    constraint_dependency_mask, constraints, calphad_runtime,
-    sp_function, sp_symbols.
+    Returns a dict containing the reduced objective, gradient, constraint
+    bundle, dependency mask, runtime metadata, and reduced symbols.
     """
     # Compile reduced objective.
     interval_cost = problem._compile_scalar_from_sympy(
         reduced_expr, reduced_symbols, normalize=False,
     )
 
-    # Gradient and Hessian of the reduced objective.
+    # Gradient of the reduced objective.
     _, grad_fn = sympy_grad_lambdas(reduced_expr, reduced_symbols)
-    _, hessian_fn = sympy_hessian_lambdas(reduced_expr, reduced_symbols)
-
-    # Constraint Jacobian and Hessian (against the reduced constraint exprs).
-    if constraint_exprs:
-        _, constraint_jacobian_fn = sympy_constraint_jacobian_lambdas(
-            constraint_exprs, reduced_symbols,
-        )
-        _, constraint_hessian_fn = sympy_constraint_hessian_lambdas(
-            constraint_exprs, reduced_symbols,
-        )
-    else:
-        # No constraints — provide trivial callables.
-        def constraint_jacobian_fn(*x):
-            return None
-        def constraint_hessian_fn(*x):
-            return None
 
     # Constraint dependency mask in reduced dimensions.
     constraint_dependency_mask = build_constraint_dependency_mask(
@@ -911,9 +854,6 @@ def _build_sub_artifacts(
         "sp_symbols": reduced_symbols,
         "interval_cost": interval_cost,
         "grad_fn": grad_fn,
-        "hessian_fn": hessian_fn,
-        "constraint_jacobian_fn": constraint_jacobian_fn,
-        "constraint_hessian_fn": constraint_hessian_fn,
         "constraint_map": constraint_map,
         "constraint_dependency_mask": constraint_dependency_mask,
         "constraints": constraints,
@@ -1106,7 +1046,7 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
     one phase amount was eliminated from the free variable vector).
 
     ``artifacts_override``, when provided, supplies per-sub-problem compiled
-    artifacts (interval_cost, grad_fn, hessian_fn, etc.) that operate on the
+    artifacts (interval_cost, grad_fn, constraints, etc.) that operate on the
     reduced-dimension symbol vector.  This is the primary mechanism for the
     per-sub-problem symbolic substitution path.
 
@@ -1133,18 +1073,12 @@ def _run_optimize(setup, args, domain, initial_gub=float("inf"), constraints_ove
         constraints=constraints,
         constraint_map=src.get("constraint_map", setup["constraint_map"]),
         grad_fn=src.get("grad_fn", setup["grad_fn"]),
-        hessian_fn=src.get("hessian_fn", setup["hessian_fn"]),
-        constraint_jacobian_fn=src.get("constraint_jacobian_fn", setup["constraint_jacobian_fn"]),
-        constraint_hessian_fn=src.get("constraint_hessian_fn", setup["constraint_hessian_fn"]),
         constraint_dependency_mask=src.get("constraint_dependency_mask", setup["constraint_dependency_mask"]),
-        optimizer_rule=args.optimizer_rule,
         epsilon=args.epsilon,
         max_constraint_violation=MAX_CONSTRAINT_VIOLATION,
         split_dimensions=params["split_dimensions"],
         split_points=params["split_points"],
         initial_split_points=params["initial_split_points"],
-        initial_split_strategy=args.initial_split_strategy,
-        split_strategy=args.split_strategy,
         top_k_boxes=params["top_k_boxes"],
         npoints=params["npoints"],
         bound_method=args.bound_method,

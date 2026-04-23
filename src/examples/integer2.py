@@ -67,8 +67,6 @@ INITIAL_SPLIT_DIMENSIONS = 17
 SPLIT_DIMENSIONS = 3
 SPLIT_POINTS = 1
 INITIAL_SPLIT_POINTS = 1
-INITIAL_SPLIT_STRATEGY = "uniform"
-SPLIT_STRATEGY = "uniform"
 TOP_K_BOXES = 9000
 NPOINTS = 1000
 MAX_ITERATIONS = 50000
@@ -201,45 +199,6 @@ def pure_integer_objective(x):
         raise ValueError(
             f"`pure_integer_objective` expects shape (dim,) or (dim, batch), got {tuple(x.shape)}."
         )
-    if len(x) == NUM_VARIABLES and isinstance(x[0], IntervalTensor):
-        lower = torch.stack(tuple(component.lower for component in x), dim=0)
-        upper = torch.stack(tuple(component.upper for component in x), dim=0)
-        target, quadratic, quartic, pair_weights, pair_shifts = _objective_tensors(
-            dtype=lower.dtype,
-            device=lower.device,
-        )
-        quadratic_interval = IntervalTensor(
-            quadratic.unsqueeze(1).expand_as(lower),
-            quadratic.unsqueeze(1).expand_as(upper),
-        )
-        quartic_interval = IntervalTensor(
-            quartic.unsqueeze(1).expand_as(lower),
-            quartic.unsqueeze(1).expand_as(upper),
-        )
-        pair_weights_interval = IntervalTensor(
-            pair_weights.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
-            pair_weights.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
-        )
-        pair_shifts_interval = IntervalTensor(
-            pair_shifts.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
-            pair_shifts.unsqueeze(1).expand(lower.shape[0] - 1, lower.shape[1]),
-        )
-        delta = IntervalTensor(
-            lower - target.unsqueeze(1),
-            upper - target.unsqueeze(1),
-        )
-        quadratic_term = quadratic_interval * (delta * delta)
-        quartic_term = quartic_interval * ((delta * delta) * (delta * delta))
-        delta_head = IntervalTensor(delta.lower[:-1], delta.upper[:-1])
-        delta_tail = IntervalTensor(delta.lower[1:], delta.upper[1:])
-        pair_delta = delta_head + pair_shifts_interval * delta_tail
-        pair_term = pair_weights_interval * (pair_delta * pair_delta)
-        return (
-            IntervalTensor(
-                IntervalTensor._down(quadratic_term.lower.sum(dim=0) + quartic_term.lower.sum(dim=0) + pair_term.lower.sum(dim=0)),
-                IntervalTensor._up(quadratic_term.upper.sum(dim=0) + quartic_term.upper.sum(dim=0) + pair_term.upper.sum(dim=0)),
-            )
-        )
 
     value = 0.0
     deltas = []
@@ -328,12 +287,13 @@ def build_problem_setup(
     pure_integer_constraints.affine_covers_all_constraints = True
     _objective_tensors(dtype=lower.dtype, device=lower.device)
     domain = IntervalTensor(lower, upper)
+    known_solution = torch.as_tensor(KNOWN_GLOBAL_SOLUTION, **tensor_kwargs)
     return {
         "domain": domain,
         "interval_cost": pure_integer_objective,
         "constraints": pure_integer_constraints,
         "integer_indices": INTEGER_INDICES,
-        "known_solution": KNOWN_GLOBAL_SOLUTION,
+        "known_solution": known_solution,
         "known_objective": KNOWN_GLOBAL_OBJECTIVE,
     }
 
@@ -350,8 +310,6 @@ def solve_integer2(
     split_dimensions: int = SPLIT_DIMENSIONS,
     split_points: int = SPLIT_POINTS,
     initial_split_points: int = INITIAL_SPLIT_POINTS,
-    initial_split_strategy: str = INITIAL_SPLIT_STRATEGY,
-    split_strategy: str = SPLIT_STRATEGY,
     top_k_boxes: int = TOP_K_BOXES,
     npoints: int = NPOINTS,
     max_iterations: int = MAX_ITERATIONS,
@@ -390,8 +348,6 @@ def solve_integer2(
         split_points=split_points,
         initial_split_dimensions=initial_split_dimensions,
         initial_split_points=initial_split_points,
-        initial_split_strategy=initial_split_strategy,
-        split_strategy=split_strategy,
         top_k_boxes=top_k_boxes,
         npoints=npoints,
         sampling_batch_target_bytes=resolved_sampling_batch_target_bytes,
@@ -419,7 +375,7 @@ def solve_integer2(
     return point, value, info
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     """Parse runtime configuration for the wide-bound pure-integer benchmark entrypoint."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="auto")
@@ -428,20 +384,18 @@ def parse_args():
     parser.add_argument("--box-width-tolerance", type=float, default=BOX_WIDTH_TOLERANCE)
     parser.add_argument("--frontier-span-tolerance", type=float, default=FRONTIER_SPAN_TOLERANCE)
     parser.add_argument("--max-constraint-violation", type=float, default=MAX_CONSTRAINT_VIOLATION)
-    parser.add_argument("--bound-method", choices=("interval", "mccormick"), default=BOUND_METHOD)
+    parser.add_argument("--bound-method", choices=("interval", "affine", "mccormick"), default=BOUND_METHOD)
     parser.add_argument("--initial-split-dimensions", type=int, default=INITIAL_SPLIT_DIMENSIONS)
     parser.add_argument("--split-dimensions", type=int, default=SPLIT_DIMENSIONS)
     parser.add_argument("--split-points", type=int, default=SPLIT_POINTS)
     parser.add_argument("--initial-split-points", type=int, default=INITIAL_SPLIT_POINTS)
-    parser.add_argument("--initial-split-strategy", choices=("uniform", "golden"), default=INITIAL_SPLIT_STRATEGY)
-    parser.add_argument("--split-strategy", choices=("uniform", "golden"), default=SPLIT_STRATEGY)
     parser.add_argument("--top-k-boxes", type=int, default=TOP_K_BOXES)
     parser.add_argument("--npoints", type=int, default=NPOINTS)
     parser.add_argument("--max-iterations", type=int, default=MAX_ITERATIONS)
     parser.add_argument("--sampling-batch-target-bytes", type=int, default=SAMPLING_BATCH_TARGET_BYTES)
     parser.add_argument("--log-every", type=int, default=LOG_EVERY)
     parser.add_argument("--log-full-variable-spans", action="store_true", default=LOG_FULL_VARIABLE_SPANS)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _format_named_point(point: torch.Tensor) -> str:
@@ -497,8 +451,6 @@ def main():
         split_dimensions=args.split_dimensions,
         split_points=args.split_points,
         initial_split_points=args.initial_split_points,
-        initial_split_strategy=args.initial_split_strategy,
-        split_strategy=args.split_strategy,
         top_k_boxes=args.top_k_boxes,
         npoints=args.npoints,
         max_iterations=args.max_iterations,

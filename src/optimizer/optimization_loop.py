@@ -12,12 +12,8 @@ from utilities.utils import (
     propagate_constraint_boxes,
     select_local_min_candidate,
     split_boxes_multidim,
-    split_boxes_multidim_golden,
     stack_constraint_values,
     sympy_grad_lambdas,
-    sympy_constraint_hessian_lambdas,
-    sympy_constraint_jacobian_lambdas,
-    sympy_hessian_lambdas,
 )
 
 
@@ -28,22 +24,16 @@ def optimize(
     interval_cost,
     constraints,
     constraint_map,
-    optimizer_rule="points",
     epsilon=1e-4,
     max_constraint_violation=0,
     split_dimensions: int = 5,
     split_points: int = 1,
     initial_split_points: int | None = None,
-    initial_split_strategy: str = "uniform",
-    split_strategy: str = "golden",
     top_k_boxes: int = 2000,
     npoints: int = 100,
     bound_method: str = "mccormick",
     mc_backend: str = "auto",
     grad_fn=None,
-    hessian_fn=None,
-    constraint_jacobian_fn=None,
-    constraint_hessian_fn=None,
     constraint_dependency_mask: torch.Tensor | None = None,
     catch_feasible: bool = False,
     return_lower_bound: bool = False,
@@ -59,24 +49,6 @@ def optimize(
 
     if grad_fn is None:
         _, grad_fn = sympy_grad_lambdas(sp_function, sp_symbols)
-    if hessian_fn is None:
-        _, hessian_fn = sympy_hessian_lambdas(sp_function, sp_symbols)
-    if constraints is not None and constraint_jacobian_fn is None:
-        constraint_exprs = getattr(constraints, "constraint_exprs", None)
-        constraint_symbols = getattr(constraints, "constraint_symbols", None)
-        if constraint_exprs is not None and constraint_symbols is not None:
-            _, constraint_jacobian_fn = sympy_constraint_jacobian_lambdas(
-                constraint_exprs,
-                constraint_symbols,
-            )
-    if constraints is not None and constraint_hessian_fn is None:
-        constraint_exprs = getattr(constraints, "constraint_exprs", None)
-        constraint_symbols = getattr(constraints, "constraint_symbols", None)
-        if constraint_exprs is not None and constraint_symbols is not None:
-            _, constraint_hessian_fn = sympy_constraint_hessian_lambdas(
-                constraint_exprs,
-                constraint_symbols,
-            )
     if constraint_dependency_mask is None:
         constraint_dependency_mask = build_constraint_dependency_mask(
             constraint_map,
@@ -115,23 +87,11 @@ def optimize(
         mc_stats=mc_stats,
         grad_fn=grad_fn,
     )
-    def _resolve_splitter(strategy: str):
-        if strategy == "uniform":
-            return split_boxes_multidim
-        if strategy == "golden":
-            return split_boxes_multidim_golden
-        raise ValueError(
-            f"Unsupported split strategy {strategy!r}. Expected 'golden' or 'uniform'."
-        )
-
-    root_split_boxes = _resolve_splitter(initial_split_strategy)
-    split_boxes = _resolve_splitter(split_strategy)
-
     root_split_points = (
         split_points if initial_split_points is None else initial_split_points
     )
 
-    A, B = root_split_boxes(
+    A, B = split_boxes_multidim(
         mins,
         maxes,
         n=split_dimensions,
@@ -139,6 +99,10 @@ def optimize(
     )
     A, B = _normalize_box_batch_2d(A, B, dim=dim)
     A, B = prune_domains(A, B)
+    if len(A) > 0 and constraints is not None:
+        prop_lower, prop_upper, prop_feasible = propagate_constraint_boxes(A, B, constraints)
+        A = prop_lower[prop_feasible]
+        B = prop_upper[prop_feasible]
 
     C = lower_bound_fn(A, B)
 
@@ -219,7 +183,6 @@ def optimize(
         selected_upper = B[selected_indices]
 
         local_result = select_local_min_candidate(
-            optimizer_rule=optimizer_rule,
             selected_lower=selected_lower,
             selected_upper=selected_upper,
             interval_cost=interval_cost,
@@ -228,9 +191,6 @@ def optimize(
             npoints=npoints,
             catch_feasible=catch_feasible,
             grad_fn=grad_fn,
-            hessian_fn=hessian_fn,
-            constraint_jacobian_fn=constraint_jacobian_fn,
-            constraint_hessian_fn=constraint_hessian_fn,
             integer_mask=None,
             sampling_batch_target_bytes=None,
         )
@@ -276,7 +236,7 @@ def optimize(
             except Exception:
                 pass
 
-        new_A, new_B = split_boxes(
+        new_A, new_B = split_boxes_multidim(
             selected_lower,
             selected_upper,
             split_dimensions,
