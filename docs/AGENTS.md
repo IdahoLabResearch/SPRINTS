@@ -1,245 +1,157 @@
 # AGENTS.md
 
-# Coding Agents Playbook
+Keep the repository-facing docs aligned with the code that actually exists today:
 
-This file defines roles, prompts, inputs/outputs, and acceptance criteria for autonomous or semi-autonomous coding agents contributing to this repo. Each agent operates within the constraints of **PyTorch numerics, OOP architecture, and deterministic behavior**.
+- [`../README.md`](../README.md)
+- [`STATUS.md`](STATUS.md)
+- [`HOW_TO_USE.md`](HOW_TO_USE.md)
+- [`../CONTRIBUTING.md`](../CONTRIBUTING.md)
+- [`DESIGN.md`](DESIGN.md)
+- [`CALPHAD.md`](CALPHAD.md)
+- [`MINLP.md`](MINLP.md)
+- [`PYOMO.md`](PYOMO.md)
+- [`BENCHMARKS.md`](BENCHMARKS.md)
+- [`REPO_LAYOUT.md`](REPO_LAYOUT.md)
+- [`TESTING.md`](TESTING.md)
+- this file
 
----
+Do not describe workflows, packaging, or abstractions that are not present in `src/`.
+
+## Repository Truths
+
+This codebase has two solver-facing paths:
+
+- a reduced CALPHAD workflow built around [`../src/calphad/main.py`](../src/calphad/main.py), [`../src/calphad/tdb.py`](../src/calphad/tdb.py), and [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py),
+- a generic MINLP workflow built around [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py), the problem scripts in [`../src/examples`](../src/examples), and the adapter-backed suite in [`../src/minlp_examples`](../src/minlp_examples).
+
+Both paths reuse:
+
+- [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
+- [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
+- [`../src/utilities/utils.py`](../src/utilities/utils.py)
+
+Pyomo is only used in the MINLPLib adapter bridge. It is not the repository's primary optimizer interface.
 
 ## Global Guardrails
 
-- **Deterministic numerics:** Use `float64`. Avoid fast-math and nondeterministic reductions. For interval ops, always call `inflate()` (outward rounding via `torch.nextafter`).
-- **API stability:** Don’t change public signatures without updating tests and DESIGN.md.
-- **Tests first:** Each change ships with unit tests and, where relevant, micro-benchmarks.
-- **Docs:** Update docstrings and this file when behavior changes.
+- Use `torch.float64` unless there is a strong reason not to.
+- Preserve deterministic behavior in benchmark scripts that currently seed torch and enable deterministic algorithms.
+- Keep pruning conservative. A lower bound must remain valid before a box is discarded.
+- Keep symbolic CALPHAD logic in [`../src/calphad/tdb.py`](../src/calphad/tdb.py), not in the optimizer loops.
+- Keep benchmark formulations auditable inside their own files.
+- Update the docs when solver behavior, file layout, or user-facing workflow changes.
 
----
+## What Each Area Owns
 
-## Agent Roster
+### CALPHAD
 
-### 1) Spec Agent
-**Goal:** Keep `DESIGN.md` and interfaces synchronized with code.
+- [`../src/calphad/main.py`](../src/calphad/main.py)
+  - runtime configuration, fixed thermodynamic constants, problem setup, and CLI.
+- [`../src/calphad/tdb.py`](../src/calphad/tdb.py)
+  - symbolic CALPHAD model construction, `T,P,R` freezing, and conservative elimination.
+- [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
+  - continuous branch-and-bound loop for the reduced CALPHAD problem.
 
-- **Input:** Proposed changes, architectural notes, new operators.
-- **Output:** Updated `DESIGN.md`, interface diffs, migration notes.
-- **Checklist:**  
-  - [ ] Capture new classes/methods.  
-  - [ ] Document invariants & shapes.  
-  - [ ] Add/adjust milestones.
+### Generic MINLP
 
-**Prompt starter:**  
-> “Given the following interface change, update DESIGN.md sections (Architecture, Algorithms, Public API). Generate concise diff-ready text and a migration checklist.”
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py)
+  - mixed-integer branch-and-bound, branching, termination, and lower-bound selection.
+- benchmark/problem files in [`../src/examples`](../src/examples)
+  - explicit benchmark encodings, reference metadata, and script-local solver defaults.
+- adapter-backed catalog in [`../src/minlp_examples`](../src/minlp_examples)
+  - official MINLPLib export loading, reference-model metadata, and suite-level runners.
 
----
+### Shared numerical layer
 
-### 2) IntervalOps Agent
-**Goal:** Implement and verify outward-rounded primitives.
+- [`../src/utilities/utils.py`](../src/utilities/utils.py)
+  - numerical glue and correctness-sensitive helpers.
+- [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
+  - interval arithmetic primitives.
+- [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
+  - McCormick primitives and compiled relaxations.
 
-- **Input:** Operator spec (e.g., `mul`, `div`, `exp`, `sin`).
-- **Output:** Functions in `interval_ops.py`, plus unit tests.
-- **Acceptance:**  
-  - [ ] Property tests vs. high-precision reference (random boxes).  
-  - [ ] Edge cases (zeros, sign flips, domain restrictions) covered.  
-  - [ ] Deterministic results across repeated runs.
+## Doc Update Rules
 
-**Prompt starter:**  
-> “Implement `IntervalOps.mul(a: Interval, b: Interval) → Interval` and tests: random boxes (1000), compare against reference intervals inflated by 1 ULP.”
+When code changes, update the matching docs:
 
----
+- repository shape or install instructions: [`../README.md`](../README.md)
+- current repo status and known workflow limits: [`STATUS.md`](STATUS.md)
+- onboarding flow and example-authoring pattern: [`HOW_TO_USE.md`](HOW_TO_USE.md)
+- contributor checklist and PR guidance: [`../CONTRIBUTING.md`](../CONTRIBUTING.md)
+- architecture or file responsibilities: [`DESIGN.md`](DESIGN.md)
+- CALPHAD workflow or runtime controls: [`CALPHAD.md`](CALPHAD.md)
+- `optimizer.MINLP.optimize(...)` contract or benchmark-authoring pattern: [`MINLP.md`](MINLP.md)
+- MINLPLib/Pyomo bridge behavior: [`PYOMO.md`](PYOMO.md)
+- added or changed problem scripts: [`BENCHMARKS.md`](BENCHMARKS.md)
+- moved files or changed responsibilities: [`REPO_LAYOUT.md`](REPO_LAYOUT.md)
+- changed validation guidance: [`TESTING.md`](TESTING.md)
 
-### 3) Expression Agent
-**Goal:** Expression DAG and evaluators for point & interval modes.
+## Correctness-Sensitive Areas
 
-- **Input:** Operator set and serialization format.
-- **Output:** `expression.py` with DAG, CSE, `eval_point`, `eval_interval`.
-- **Acceptance:**  
-  - [ ] Supports core ops {+, −, ×, ÷, exp, log, sqrt, sin, cos}.  
-  - [ ] Unit tests on named problems (Branin) match known values.  
-  - [ ] Vectorized evaluation over B boxes.
+### `src/calphad/tdb.py`
 
-**Prompt starter:**  
-> “Implement a factorable Expression DAG with topological eval. Provide `eval_point(x: [n])` and `eval_interval(box: Box)`. Include tests on Branin nodes.”
+- Preserve deterministic reduced-symbol ordering.
+- Be cautious with symbolic simplification in setup paths.
+- Re-check deferred constraints, senses, and reduced variable order after elimination changes.
 
----
+### `src/utilities/utils.py`
 
-### 4) Evaluator Agent
-**Goal:** Wire `Expression` with `IntervalOps` and add gradient for point mode.
+- Treat this as the main conservative-pruning layer.
+- Be careful with:
+  - `propagate_affine_box_domains(...)`
+  - `rule_out_domains(...)`
+  - `compute_mc_lower_bounds(...)`
+  - `build_constraint_bundle(...)`
+  - `select_local_min_candidate(...)`
 
-- **Input:** `Expression` API.
-- **Output:** `evaluator.py` with `IntervalEvaluator`.
-- **Acceptance:**  
-  - [ ] Interval evaluation consistent with IntervalOps tests.  
-  - [ ] Point evaluation differentiable (autograd) for local UB steps (no autograd inside interval routines).
+### `src/optimizer/optimization_loop.py`
 
-**Prompt starter:**  
-> “Create `IntervalEvaluator` with `interval_f(node)` and `point_f(x)`. Ensure float64 and device propagation.”
+- Keep `A`, `B`, and `C` aligned.
+- Preserve incumbent and convergence semantics.
+- Avoid extra host synchronization in hot loops.
 
----
+### `src/optimizer/MINLP.py`
 
-### 5) Contractor Agent (v1)
-**Goal:** Implement HC4 contractor and a `ContractorStack`.
+- Keep integer canonicalization and branching semantics stable unless the benchmark tests are updated with a clear reason.
+- Preserve the documented callable contract for objectives and constraints.
+- Be explicit about sign conventions when a source problem is originally a maximization model.
 
-- **Input:** Constraints \(g\le0, h=0\); Expression DAG.
-- **Output:** `contractor.py`.
-- **Acceptance:**  
-  - [ ] Shrinks boxes or certifies emptiness.  
-  - [ ] Termination after ≤3 passes when no change.  
-  - [ ] Tests on toy constraints and HS071-like forms.
+### `src/interval_analysis/interval_tensor.py`
 
-**Prompt starter:**  
-> “Implement HC4 forward/backward contraction for scalar constraints. Provide tests that reduce box width by ≥ X% on standard cases.”
+- Conservative enclosures matter more than cosmetically tight intervals.
+- Keep domain-edge and NaN handling conservative.
 
----
+### `src/mccormick/mccormick.py`
 
-### 6) Bounder Agent
-**Goal:** Implement `IntervalBounder` (v0) and `McCormickBounder` (v1).
+- Lower-bound validity matters more than aggressive cuts.
+- Any new compiled or traced path must preserve certification or fall back safely.
 
-- **Input:** Evaluator and Expression.
-- **Output:** `bounder.py`.
-- **Acceptance (Interval):**  
-  - [ ] LB = interval lower endpoint; UB = midpoint eval (optionally + few gradient steps).  
-  - [ ] Consistent with evaluator tests.
-- **Acceptance (McCormick v1):**  
-  - [ ] Propagate convex/concave relaxations; return valid global LB.  
-  - [ ] Unit tests on bilinear/exp-composition cases.
+## Safe Change Patterns
 
-**Prompt starter:**  
-> “Add `McCormickBounder.lower(node)` using recursive envelope rules for +, ×, and monotone compositions. Include tests on bilinear and exp-of-affine.”
+- documentation, benchmark cataloging, and PR tooling,
+- better validation around shapes, devices, and tolerances,
+- vectorization or batching improvements that do not change solver semantics,
+- clearer benchmark metadata and runtime diagnostics.
 
----
+## High-Risk Change Patterns
 
-### 7) Brancher & NodeStore Agent
-**Goal:** Branching policy and frontier management.
+- symbolic elimination policy in [`../src/calphad/tdb.py`](../src/calphad/tdb.py)
+- deferred-constraint semantics
+- pruning rules that could discard feasible domains
+- active-set bookkeeping in either optimizer loop
+- McCormick lower-bound validity
 
-- **Input:** Node definition, policies.
-- **Output:** `brancher.py`, `nodestore.py`.
-- **Acceptance:**  
-  - [ ] Largest-width split; stable tie-breaking.  
-  - [ ] Best-first pop by LB; deterministic ordering.  
-  - [ ] Batch `pop_batch(k)` API with reproducible selection.
+## Suggested Validation
 
-**Prompt starter:**  
-> “Implement `LargestWidthBrancher` and a best-first `NodeStore` backed by a heap. Add tests for ordering and idempotent pushes.”
-
----
-
-### 8) Scheduler Agent
-**Goal:** Vectorized GPU batch processing.
-
-- **Input:** Nodes, Evaluator, Contractor, Bounder, IncumbentManager.
-- **Output:** `scheduler.py`.
-- **Acceptance:**  
-  - [ ] Builds `Lo, Hi ∈ ℝ^{B×n}`; runs interval eval; computes LB/UB; prunes; compacts.  
-  - [ ] Deterministic compaction; returns survivors and best UB.  
-  - [ ] Microbenchmarks show speedup vs. single-node loop.
-
-**Prompt starter:**  
-> “Implement `process_batch(nodes)` for interval evaluation and pruning. Ensure determinism by stable sorting on (LB, depth, idx) before compaction.”
-
----
-
-### 9) Solver Agent
-**Goal:** Glue everything into `GlobalSolver`.
-
-- **Input:** All components; tolerances; limits.
-- **Output:** `solver.py`, `minimize` API.
-- **Acceptance:**  
-  - [ ] Terminates with certified gap on Branin and Six-Hump.  
-  - [ ] Honors `eps_f`, `eps_x`, `max_nodes`, `time_limit_s`.  
-  - [ ] Returns result dict and (optional) certificate path.
-
-**Prompt starter:**  
-> “Create `GlobalSolver.solve()` with main loop: pop→contract→bound→prune→branch. Add stats (nodes, time, gap). Pass tests on starter pack.”
-
----
-
-### 10) Bench Agent
-**Goal:** Reproducible benchmarking.
-
-- **Input:** Named problems; GKLS seeds.
-- **Output:** `/bench/problems.py`, `/bench/run_bench.py`.
-- **Acceptance:**  
-  - [ ] CSV output: nodes, time, bestUB, minLB, gap.  
-  - [ ] Deterministic runs produce identical CSV rows (given seed).
-
-**Prompt starter:**  
-> “Write `run_bench.py` to execute a suite (Branin, Six-Hump, Hartmann6) at two tolerances. Save results CSV with metadata.”
-
----
-
-### 11) Docs Agent
-**Goal:** Keep README/API docs updated.
-
-- **Input:** Public API changes, new features.
-- **Output:** README sections, examples, code snippets.
-- **Acceptance:**  
-  - [ ] Working example solving Branin on GPU.  
-  - [ ] API signatures match code.
-
----
-
-### 12) Verifier Agent
-**Goal:** Cross-check soundness.
-
-- **Input:** Random test boxes, reference intervals.
-- **Output:** Property tests; “certificate hash” reproducibility test.
-- **Acceptance:**  
-  - [ ] Fuzz random intervals; check our result encloses reference.  
-  - [ ] Certificate JSONL normalized & hashed equals across runs.
-
-**Prompt starter:**  
-> “Generate 500 random boxes and compare interval results with a reference implementation (with 1-ULP inflation). Report any counterexamples.”
-
----
-
-## Workflow Templates
-
-### PR Checklist (all agents)
-- [ ] Unit tests added/updated and pass locally.
-- [ ] Determinism test (`pytest -k determinism`) passes twice.
-- [ ] Public docs updated (`README`, `DESIGN.md`, `AGENTS.md` if needed).
-- [ ] Bench smoke test (`bench/run_bench.py --quick`) shows no regressions.
-
-### Commit Message Style
-```
-[component]: short summary
-
-- What changed
-- Why (design intent)
-- Tests & benchmarks
-- Notes on determinism / rounding
+```bash
+python -m py_compile \
+  src/calphad/main.py \
+  src/optimizer/MINLP.py \
+  src/utilities/utils.py \
+  src/calphad/tdb.py \
+  src/optimizer/optimization_loop.py \
+  src/interval_analysis/interval_tensor.py \
+  src/mccormick/mccormick.py
 ```
 
----
-
-## Example Tasks Backlog
-
-- [ ] M1: Implement `IntervalOps.div` with zero-crossing handling + tests.
-- [ ] M1: Expression DAG with ops {+, −, ×, ÷, exp, log, sin, cos, sqrt}.
-- [ ] M1: IntervalEvaluator + IntervalBounder + LargestWidthBrancher.
-- [ ] M2: Scheduler batching + deterministic compaction.
-- [ ] M3: HC4 contractor + stack with 3-pass fixed point.
-- [ ] M4: McCormickBounder for bilinear & exp-of-affine; unit tests.
-- [ ] M5: CertificateLogger JSONL; final proof summary & hash.
-
----
-
-## Ready-to-Run Example (Branin)
-
-```python
-# Pseudocode for constructing the Expression DAG for Branin and calling minimize()
-domain = Box(
-    lo=torch.tensor([-5.0, 0.0], dtype=torch.float64),
-    hi=torch.tensor([10.0, 15.0], dtype=torch.float64),
-)
-
-f = Expression.from_ops(
-    inputs=["x0","x1"],
-    ops=[
-      # ... node specifications describing Branin ...
-    ]
-)
-
-res = minimize(f_expr=f, domain=domain, device="cuda", eps_f=1e-6, eps_x=1e-6)
-print(res["f"], res["gap"])
-```
+Run `pytest` after numerical changes.

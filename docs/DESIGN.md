@@ -1,220 +1,152 @@
-# DESIGN.md
+# Design
 
-# Deterministic Global Optimization Solver (PyTorch, OOP)
+This repository has one shared numerical core and two solver-facing workflows built on top of it.
 
-## 0) Purpose
-A deterministic global optimizer for factorable functions on a bounded box. It uses interval analysis and (optionally) McCormick relaxations within a branch–contract–bound framework. PyTorch is used for all numerics and tensor orchestration; the design is modular and GPU-friendly.
+## Architectural Split
 
----
+### Shared numerical core
 
-## 1) Problem Statement
+These modules support both workflows:
 
-We solve
-\[
-\min_{x\in X} f(x)\quad\text{s.t.}\quad g_i(x)\le 0,\; h_j(x)=0,
-\]
-where \(X=\prod_{k=1}^n [\ell_k,u_k]\) is a bounded box. Functions are **factorable** (composition of a finite set of elemental operations). We aim to produce:
-- A candidate solution \(x^\star\) and value \(f^\star\).
-- A **rigorous certificate** that \(f^\star - f_{\text{global}} \le \varepsilon_f\) (and optionally diameter ≤ \(\varepsilon_x\)).
+- [`../src/interval_analysis/interval_tensor.py`](../src/interval_analysis/interval_tensor.py)
+  - outward-rounded interval arithmetic over torch tensors.
+- [`../src/mccormick/mccormick.py`](../src/mccormick/mccormick.py)
+  - McCormick convex/concave relaxation machinery and compiled cut support.
+- [`../src/utilities/utils.py`](../src/utilities/utils.py)
+  - shared helpers for constraint bundling, affine propagation, lower bounds, point sampling, and local optimization.
 
-Out-of-scope (for v0): discrete variables, stochastic/noisy objectives, unbounded domains, black-box functions lacking a factorable representation.
+### Workflow 1: reduced CALPHAD optimization
 
----
+This path is centered on:
 
-## 2) Design Principles
+- [`../src/calphad/main.py`](../src/calphad/main.py)
+- [`../src/calphad/tdb.py`](../src/calphad/tdb.py)
+- [`../src/optimizer/optimization_loop.py`](../src/optimizer/optimization_loop.py)
 
-- **Determinism & Soundness:** outward rounding for interval ops; reproducible reductions; documented tolerances.
-- **PyTorch-first:** all numerics are `torch.float64` tensors on a chosen `device` (CPU/GPU). Avoid fast-math that could break guarantees.
-- **OOP & Swap-ability:** clear interfaces for `Evaluator`, `Contractor`, `Bounder`, `Brancher`, `NodeStore`, `Scheduler`. Components can be replaced without touching the main loop.
-- **Vectorized Batching:** process thousands of boxes per pass on GPU; compact survivors; minimize Python overhead.
-- **Certificates:** every prune is justified (empty, lower-bound dominated, existence tests, etc.).
+It builds a fixed-`T,P` Gibbs-energy problem from a TDB file, performs conservative symbolic elimination, then solves the reduced continuous problem with interval or McCormick lower bounds.
 
----
+### Workflow 2: generic MINLP and benchmark scripts
 
-## 3) Architecture Overview
+This path is centered on:
 
-```
-GlobalSolver
- ├─ Problem                # objective/constraints, domain, expression DAG
- ├─ NodeStore              # frontier queues, best-first/hybrid policies
- ├─ Evaluator              # point + interval evaluation (forward mode)
- ├─ ContractorStack        # HC4, Newton–Krawczyk (v1)
- ├─ Bounder                # IntervalBounder (v0), McCormickBounder (v1)
- ├─ Brancher               # LargestWidth, Smear, etc.
- ├─ Scheduler              # batching to GPU, compaction, stats
- ├─ IncumbentManager       # best UB and candidate x
- └─ CertificateLogger      # JSONL ledger of pruning justifications
-```
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py)
+- the problem scripts in [`../src/examples`](../src/examples)
+- the adapter-backed suite in [`../src/minlp_examples`](../src/minlp_examples)
 
-### Module Responsibilities
+It packages benchmark problems as explicit objective/constraint files and solves them with a correctness-first mixed-integer branch-and-bound loop.
 
-- **Problem**: Holds `Expression` DAGs for \(f, g, h\), and the initial box.
-- **Expression**: Factorable DAG with common-subexpression elimination; supports `eval_point`, `eval_interval`.
-- **Evaluator**: Implements interval and point evaluation using `IntervalOps`.
-- **IntervalOps**: Outward-rounded arithmetic and elementary functions (`exp`, `log`, `sin`, …) built from PyTorch + `torch.nextafter`.
-- **ContractorStack** (v1): Applies HC4 / Newton–Krawczyk passes to shrink boxes.
-- **Bounder**: Computes rigorous LBs and heuristic UBs (midpoint or short local descent).
-- **Brancher**: Splits a node’s box into children (largest width by default).
-- **Scheduler**: Vectorizes a whole batch of nodes; runs on `device`; compacts survivors.
-- **NodeStore**: Priority/heap for best-first; supports `pop_batch` and `push`.
-- **CertificateLogger**: Records prune reasons and final proof summary.
+## CALPHAD Workflow
 
----
+The CALPHAD execution path is:
 
-## 4) Key Data Classes (PyTorch)
+1. [`build_problem_setup(...)`](../src/calphad/main.py) resolves the TDB path and thermodynamic constants.
+2. [`CalphadGibbsProblem`](../src/calphad/tdb.py) builds symbolic phase expressions with `pycalphad`, freezes `T`, `P`, and `R`, and performs conservative symbolic elimination.
+3. [`build_constraint_bundle(...)`](../src/utilities/utils.py) converts deferred equalities into paired inequalities and extracts any affine rows for propagation.
+4. [`../src/calphad/main.py`](../src/calphad/main.py) constructs the reduced unit box and a constraint-dependency mask.
+5. [`optimize(...)`](../src/optimizer/optimization_loop.py) runs batched branch-and-bound with:
+   - interval feasibility checks,
+   - derivative-based pruning for continuous variables,
+   - scalar interval or McCormick lower bounds,
+   - point sampling or local search for incumbents.
 
-```python
-from dataclasses import dataclass, field
-from typing import Dict, Optional, List, Tuple
-import torch
+Important design choices:
 
-@dataclass
-class Box:
-    lo: torch.Tensor  # [n], float64
-    hi: torch.Tensor  # [n], float64
+- Symbolic elimination is conservative by default. Cheap internal normalizations and selected affine equalities are substituted; harder constraints remain deferred.
+- Affine constraint rows are compiled as metadata in [`../src/utilities/utils.py`](../src/utilities/utils.py), and the CALPHAD setup uses shared constraint tightening once on the root box. The current shipped CALPHAD loop does not repeatedly call affine propagation after branching.
+- Nonlinear deferred constraints are enforced numerically, not symbolically propagated.
+- The active set carries scalar lower bounds, not a growing cut bundle per box.
 
-@dataclass
-class Interval:
-    lo: torch.Tensor  # broadcastable
-    hi: torch.Tensor
+## MINLP Workflow
 
-@dataclass
-class Node:
-    box: Box
-    lower_bound: torch.Tensor   # scalar
-    upper_bound: torch.Tensor   # scalar
-    depth: int
-    meta: Dict[str, torch.Tensor] = field(default_factory=dict)
-```
+The MINLP execution path is:
 
----
+1. A problem file creates an [`IntervalTensor`](../src/interval_analysis/interval_tensor.py) root domain and objective/constraint callables.
+2. The problem file provides integer-variable metadata and any benchmark-specific reference values.
+3. [`optimize(...)`](../src/optimizer/MINLP.py) canonicalizes integer bounds, optionally prunes with interval constraints and gradient information, and performs mixed-variable branching.
+4. Lower bounds come from either:
+   - direct interval evaluation,
+   - or McCormick relaxations with fallback to interval bounds when needed.
+5. The solver stops on explicit termination criteria:
+   - relative incumbent gap,
+   - per-box width tolerance,
+   - active-frontier span tolerance,
+   - or iteration limit.
 
-## 5) Interval Arithmetic Policy (Soundness)
+Compared with the CALPHAD loop, the MINLP loop currently favors explicit problem definitions and correctness over aggressive propagation.
 
-- **Data type:** `float64` everywhere for intervals.
-- **Outward rounding:** After each operation, *inflate* bounds with `torch.nextafter(lo, -inf)` and `torch.nextafter(hi, +inf)`. Encapsulate this in `IntervalOps.inflate`.
-- **Elementary functions:** Implement safe interval extensions with monotonicity checks and critical point handling (e.g., `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `pow` for limited exponents).
-- **No fused fast-math:** Keep compound ops explicit.
+## Benchmark Layer
 
----
+The files in [`../src`](../src) are not all equivalent.
 
-## 6) Algorithms
+- [`../src/calphad/main.py`](../src/calphad/main.py) is the CALPHAD example/entrypoint.
+- [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py) is the generic MINLP solver.
+- The remaining top-level problem scripts define benchmark instances or reconstructed published problems and usually expose:
+  - `build_problem_setup(...)`
+  - `solve_*`
+  - `main()`
 
-### 6.1 Branch–Contract–Bound Loop (MVP)
-1. **Pop batch** of nodes from `NodeStore` (best-first by LB).
-2. **Contract** (optional in v0): Run `ContractorStack` for a small number of passes; drop empty boxes.
-3. **Bound:**
-   - Compute interval range of \(f\) → **LB** = interval lower endpoint.
-   - Compute quick **UB**: evaluate at midpoint; optionally a few gradient steps (point arithmetic).
-4. **Prune**:
-   - Remove nodes with `LB ≥ bestUB`.
-   - Update `bestUB` with any improved UB.
-5. **Branch** survivors (largest-width split).
-6. **Stop** when `bestUB - min(LB_frontier) ≤ eps_f` **and** max box width ≤ `eps_x`.
+The benchmark catalog lives in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-### 6.2 Contractors (v1)
-- **HC4**: Forward/backward constraint propagation on the expression DAG.
-- **Interval Newton / Krawczyk**: Existence/uniqueness or infeasibility tests to certify emptiness or reduce boxes.
+## Pyomo Validation Layer
 
-### 6.3 Better Lower Bounds (v1)
-- **McCormickBounder**: Convex underestimators bottom-up on the expression DAG; combine with OBBT.
+Pyomo is used only as a reference-model bridge for the curated MINLPLib workflow:
 
----
+- [`../src/minlp_examples/adapter.py`](../src/minlp_examples/adapter.py)
+- [`../src/minlp_examples/catalog.py`](../src/minlp_examples/catalog.py)
+- [`../src/minlp_examples/main.py`](../src/minlp_examples/main.py)
 
-## 7) GPU Batching & Scheduler
+That code loads official MINLPLib `py` exports, reconstructs reference models, and cross-checks official `p1.sol` solution files. It is validation tooling, not a generic Pyomo frontend for the repository.
 
-- Stack a batch of `B` nodes into `Lo∈ℝ^{B×n}`, `Hi∈ℝ^{B×n}` (device tensors).
-- Vectorized interval evaluation over the DAG (re-using subresults per node where possible).
-- Boolean mask for pruning; stream-compaction via tensor indexing.
-- Determinism: pairwise reductions; stable sort `(LB, depth, index)` before compaction when needed.
+## Runtime Philosophy
 
----
+The current codebase prefers:
 
-## 8) Public API
+- `torch.float64`,
+- deterministic settings in most benchmark scripts,
+- vectorized tensor operations in hot paths,
+- explicit benchmark definitions over heavy abstraction.
 
-```python
-result = minimize(
-    f_expr: Expression,
-    domain: Box,
-    g: Optional[List[Expression]] = None,
-    h: Optional[List[Expression]] = None,
-    device: str = "cuda",
-    method: str = "interval",     # "interval" | "mccormick"
-    eps_f: float = 1e-6,
-    eps_x: float = 1e-6,
-    max_nodes: int = 1_000_000,
-    time_limit_s: Optional[float] = None,
-    log_certificate: bool = True,
-)
-# => dict: {'x', 'f', 'gap', 'stats', 'certificate_path'}
+The repository does not yet provide:
+
+- a single unified CLI,
+- a packaging layer with stable public APIs,
+- or a configuration system that covers every script.
+
+## File Responsibilities
+
+```text
+src/
+  calphad/main.py             CALPHAD entrypoint and runtime configuration
+  calphad/tdb.py              symbolic CALPHAD model construction and elimination
+  calphad/CrFe_Jacob.tdb      sample thermodynamic database
+  optimizer/optimization_loop.py
+                              CALPHAD branch-and-bound loop
+  optimizer/MINLP.py          generic mixed-integer branch-and-bound solver
+  minlp_examples/             curated MINLPLib adapter, catalog, and CLI runner
+  interval_analysis/interval_tensor.py
+                              interval primitives
+  mccormick/mccormick.py      McCormick primitives
+  utilities/utils.py          shared numerical helpers
+  examples/                   benchmark definitions and benchmark-specific drivers
 ```
 
----
+## Validation Expectations
 
-## 9) Repository Layout
+After documentation or structural changes:
 
-```
-/optimizer
-  /core
-    box.py
-    interval.py
-    expression.py
-    evaluator.py
-    contractor.py
-    bounder.py
-    brancher.py
-    nodestore.py
-    scheduler.py
-    incumbent.py
-    solver.py
-    certificates.py
-  /ops
-    interval_ops.py          # outward-rounded primitives
-    mccormick_ops.py         # v1
-  /tests
-    test_interval_ops.py
-    test_expression.py
-    test_solver_branin.py
-    test_determinism.py
-  /bench
-    problems.py              # named problems (Branin, Hartmann6, ...)
-    run_bench.py
-  DESIGN.md
-  AGENTS.md
+```bash
+python -m py_compile \
+  src/calphad/main.py \
+  src/optimizer/MINLP.py \
+  src/utilities/utils.py \
+  src/calphad/tdb.py \
+  src/optimizer/optimization_loop.py \
+  src/interval_analysis/interval_tensor.py \
+  src/mccormick/mccormick.py
 ```
 
----
+After numerical or solver changes:
 
-## 10) Milestones & Deliverables
-
-- **M0 (Scaffold):** data classes, `NodeStore`, `Brancher`, skeleton, unit tests.
-- **M1 (Interval MVP):** `IntervalOps`, `Expression.eval_interval`, `Evaluator`, `Bounder`, `Scheduler`, `GlobalSolver`. Pass Branin/SixHump with certified gaps.
-- **M2 (Perf/Determinism):** vectorized batches, compaction, deterministic reductions, profiling.
-- **M3 (Contractors):** HC4 + stack; prune-to-empty and tighten tests; simple constraints.
-- **M4 (McCormick):** underestimators on DAG, OBBT.
-- **M5 (Certificates & Harness):** JSONL ledger, summary, benchmark scripts.
-
----
-
-## 11) Testing & Benchmarks
-
-- **Correctness:** Branin, Six-Hump Camel, Goldstein–Price, Hartmann-6.
-- **Scaling:** GKLS (dims 2,5,10; easy→hard).
-- **Regression:** node expansions, contraction rate, LB tightness, wall time, determinism hash of certificate.
-
----
-
-## 12) Risks & Mitigations
-
-- **Rounding soundness in PyTorch:** property tests vs. a CPU interval reference; optional extra-ULP inflation.
-- **Expression DAG complexity:** start small; add operators as needed; cache subresults.
-- **GPU underutilization:** enforce minimum batch size; pre-split when frontier is small.
-
----
-
-## 13) Coding Standards
-
-- `torch.float64` for intervals; explicit `dtype`/`device` on construction.
-- No implicit broadcasting that masks dimension errors; assert shapes.
-- No global mutable state; central RNG seeding.
-- Docstrings and type hints; high unit-test coverage on `ops` and `evaluator`.
+```bash
+pytest
+```
