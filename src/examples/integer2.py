@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """High-dimensional pure-integer benchmark with wider variable bounds."""
 
 from __future__ import annotations

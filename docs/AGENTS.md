@@ -1,3 +1,4 @@
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 # AGENTS.md
 
 Keep the repository-facing docs aligned with the code that actually exists today:

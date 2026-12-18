@@ -1,5 +1,5 @@
 # Repository Status
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This file records the current state of the codebase after the solver-surface
 cleanup: what is working well, what is still weak, and where the next research
 effort is most likely to pay off.

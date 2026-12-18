@@ -1,5 +1,5 @@
 # Curated MINLPLib Suite
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This directory contains the adapter-backed MINLPLib workflow: official `py` exports, official `p1.sol` reference points, and the CLI runner that executes the currently curated catalog.
 
 ## Main Entry Points

@@ -1,5 +1,5 @@
 import torch
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from interval_analysis.interval_tensor import IntervalTensor
 from utilities.utils import (
     feasibility_via_points,

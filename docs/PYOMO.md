@@ -1,5 +1,5 @@
 # Pyomo Bridge
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 Pyomo is used in this repository only as a reference-model bridge for the curated MINLPLib workflow in [`../src/minlp_examples`](../src/minlp_examples).
 
 ## Relevant Files

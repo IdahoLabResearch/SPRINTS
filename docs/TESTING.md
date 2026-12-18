@@ -1,5 +1,5 @@
 # Testing
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This repository has a small but focused test layout. The tests are intended to
 protect conservative behavior, live solver contracts, and benchmark/problem
 encodings without keeping coverage for deleted solver modes or redundant branch

@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """Entry point for the interval Gibbs-energy optimizer."""
 
 import argparse

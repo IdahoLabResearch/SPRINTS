@@ -6,7 +6,7 @@ adds integer-aware branching, and can opportunistically apply interval
 constraint pruning plus derivative-based domain pruning on continuous
 coordinates when the problem definition supports it.
 """
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from __future__ import annotations
 
 from typing import Callable, Sequence

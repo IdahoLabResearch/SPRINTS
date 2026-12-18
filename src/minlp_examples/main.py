@@ -1,5 +1,5 @@
 """Run the curated minlp_examples benchmark suite."""
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from __future__ import annotations
 
 import argparse

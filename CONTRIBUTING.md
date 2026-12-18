@@ -1,5 +1,5 @@
 # Contributing
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This repository is a research codebase, so good contributions are usually a mix of careful numerical changes, honest documentation, and reproducible validation.
 
 ## Setup

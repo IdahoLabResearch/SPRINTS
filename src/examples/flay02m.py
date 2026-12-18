@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """Entry point for the MINLPLib `flay02m` benchmark with one binary eliminated."""
 
 from __future__ import annotations

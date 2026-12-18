@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """Entry point for the published OR-Library set partitioning benchmark `sppnw41`."""
 
 from __future__ import annotations

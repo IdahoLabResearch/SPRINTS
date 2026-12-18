@@ -3,7 +3,7 @@ import io
 import math
 from decimal import Decimal, getcontext
 from pathlib import Path
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 import calphad.main as main_module
 import interval_analysis.interval_tensor as interval_tensor_module
 import pytest

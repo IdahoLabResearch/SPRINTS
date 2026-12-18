@@ -1,5 +1,5 @@
 """Catalog of curated discrete MINLPLib examples."""
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from __future__ import annotations
 
 from dataclasses import dataclass

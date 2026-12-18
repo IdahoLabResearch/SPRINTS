@@ -1,5 +1,5 @@
 """Curated MINLPLib examples sourced from official Pyomo exports."""
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from minlp_examples.catalog import (
     BENCHMARK_SPECS,
     benchmark_by_name,

@@ -3,7 +3,7 @@
 Verifies that the affine form tracking produces provably tighter (and always
 valid) interval enclosures compared to standard natural interval extension.
 """
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 import math
 import torch
 import pytest

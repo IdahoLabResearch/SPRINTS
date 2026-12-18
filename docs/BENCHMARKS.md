@@ -1,5 +1,5 @@
 # Benchmarks
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This repository exposes two ways to run optimization problems:
 
 1. standalone benchmark scripts in [`../src/examples`](../src/examples)

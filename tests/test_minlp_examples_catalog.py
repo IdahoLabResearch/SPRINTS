@@ -1,6 +1,6 @@
 import pytest
 import torch
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 import minlp_examples.main as main_module
 from minlp_examples.catalog import BENCHMARK_SPECS, benchmark_by_name, load_curated_benchmarks
 

@@ -1,5 +1,5 @@
 """Shared numerical utilities for interval and constrained optimization."""
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 import math
 import time
 from functools import lru_cache, partial, reduce

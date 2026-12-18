@@ -1,5 +1,5 @@
 # How To Use
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This is the shortest path from clone to running a problem in this repository, plus the template to follow when you want to add a new MINLP-style benchmark under [`../src/examples`](../src/examples).
 
 ## Install

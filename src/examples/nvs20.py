@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """Entry point for the MINLPLib `nvs20` benchmark."""
 
 from __future__ import annotations

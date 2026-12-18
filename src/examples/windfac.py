@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """Entry point for the MINLPLib `windfac` benchmark with equality substitutions."""
 
 from __future__ import annotations

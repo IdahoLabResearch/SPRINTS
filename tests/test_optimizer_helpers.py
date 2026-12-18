@@ -1,6 +1,6 @@
 import pytest
 import torch
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from interval_analysis import IntervalTensor
 import optimizer.MINLP as minlp_module
 import utilities.utils as utils_module

@@ -1,5 +1,5 @@
 # IntervalAnalysis
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 IntervalAnalysis is a research codebase for deterministic global optimization with interval methods in PyTorch. It currently combines two related solver tracks:
 
 - a continuous CALPHAD Gibbs-energy workflow that reduces fixed-`T,P` thermodynamic models from TDB files

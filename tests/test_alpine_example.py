@@ -1,5 +1,5 @@
 import os
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl-cache")
 os.environ.setdefault("KMP_USE_SHM", "0")
 os.environ.setdefault("OMP_NUM_THREADS", "1")

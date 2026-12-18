@@ -1,5 +1,5 @@
 # Design
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This repository has one shared numerical core and two solver-facing workflows built on top of it.
 
 ## Architectural Split

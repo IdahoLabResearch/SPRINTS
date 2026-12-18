@@ -1,5 +1,5 @@
 # Standalone Examples
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This directory contains the hand-maintained benchmark and demonstration scripts that run directly against [`../optimizer/MINLP.py`](../optimizer/MINLP.py).
 
 Run any example from the repository root with:

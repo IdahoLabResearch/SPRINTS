@@ -1,5 +1,5 @@
 # MINLP Workflow
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This document covers the generic mixed-integer branch-and-bound solver in [`../src/optimizer/MINLP.py`](../src/optimizer/MINLP.py) and the problem-definition pattern used by the benchmark scripts in [`../src/examples`](../src/examples).
 
 ## Relevant Files

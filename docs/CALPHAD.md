@@ -1,5 +1,5 @@
 # CALPHAD Workflow
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This document covers the thermodynamic side of the repository: building a reduced fixed-`T,P` Gibbs-energy problem from a TDB file, compiling torch-callable objectives and constraints, and solving the reduced problem with interval branch-and-bound.
 
 ## Relevant Files

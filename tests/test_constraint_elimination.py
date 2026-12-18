@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 import pytest
 import sympy as sp
 import torch

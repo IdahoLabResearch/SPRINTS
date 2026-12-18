@@ -1,5 +1,5 @@
 """Core branch-and-bound optimization loop."""
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 import torch
 
 from utilities.utils import (

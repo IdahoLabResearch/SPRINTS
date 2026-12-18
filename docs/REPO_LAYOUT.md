@@ -1,5 +1,5 @@
 # Repository Layout
-
+Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This repository is organized by solver responsibility rather than by Python package boundaries alone.
 
 ## Top Level

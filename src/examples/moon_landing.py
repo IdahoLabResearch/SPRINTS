@@ -1,3 +1,4 @@
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 """Continuous launch-vehicle benchmark from the local GPU global-opt paper.
 
 The requested local paper does not contain a moon-landing problem. Its case

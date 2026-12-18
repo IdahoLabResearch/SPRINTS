@@ -1,5 +1,5 @@
 """Generic adapter for official MINLPLib Pyomo-exported benchmark files."""
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 from __future__ import annotations
 
 import ast

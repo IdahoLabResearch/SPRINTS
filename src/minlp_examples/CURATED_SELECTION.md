@@ -1,5 +1,5 @@
 # Curated Discrete MINLPLib Selection
-
+#Copyright 2026, Battelle Energy Alliance, LLC, ALL RIGHTS RESERVED
 This file documents the active adapter-backed MINLPLib catalog on the current branch.
 
 The source of truth is the uncommented `BenchmarkSpec(...)` list in [`catalog.py`](catalog.py). If this file and `catalog.py` ever disagree, `catalog.py` wins.
