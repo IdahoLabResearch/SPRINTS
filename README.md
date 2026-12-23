@@ -141,4 +141,3 @@ pytest -q tests/test_minlp_examples_catalog.py
 - The mixed-integer path in [`src/optimizer/MINLP.py`](src/optimizer/MINLP.py) is the more fully documented and instrumented solver surface today.
 - Pyomo is used only for reference-model construction and objective cross-checking in the adapter-backed MINLPLib path; it is not the optimization backend for the repo.
 - The CALPHAD setup now tightens the initial reduced box once through the shared constraint-tightening helper in [`src/utilities/utils.py`](src/utilities/utils.py), but [`src/optimizer/optimization_loop.py`](src/optimizer/optimization_loop.py) does not repeatedly apply affine propagation after branching.
-- The repository no longer carries the unused LBFGS-B, golden-section branching, or interval-Newton solver modes; the active solver surface is now the one documented in the workflow guides.
